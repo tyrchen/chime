@@ -329,7 +329,7 @@ public final class ChimeVoiceController {
         case finishing
     }
 
-    private static let holdThreshold: Duration = .milliseconds(280)
+    private static let holdThreshold: Duration = .milliseconds(220)
     private static let escKeyCode: UInt16 = 0x35
 
     private let handle: OpaquePointer?
@@ -682,7 +682,7 @@ public final class ChimeVoiceController {
         pollTask?.cancel()
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(60))
+                try? await Task.sleep(for: .milliseconds(33))
                 guard let self, !Task.isCancelled else { return }
                 if !self.tick() {
                     return
