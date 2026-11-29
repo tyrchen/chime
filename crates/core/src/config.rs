@@ -72,7 +72,8 @@ pub enum ShiftCommitMode {
 pub struct VoiceConfig {
     /// Master switch for hold-to-talk offline voice dictation (default `false`).
     pub enabled: bool,
-    /// Modifier held to dictate (`right_option`, `right_command`, `right_control`, `fn`).
+    /// Modifier held to dictate (`right_option`, `left_option`, `any_option`, `right_command`,
+    /// `right_control`, `fn`).
     pub hotkey: String,
     /// Stream incremental live previews while speaking (default `true`, toggleable).
     pub live_preview: bool,

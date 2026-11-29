@@ -17,6 +17,7 @@ use crate::{
     VoiceError,
     mel::{SAMPLE_RATE, find_low_energy_split, has_speech_energy},
     model::Qwen3AsrEngine,
+    postprocess::clean_transcript,
     protocol::{HostMsg, InboundHostFrame, WorkerMsg, read_host_frame, write_json_frame},
 };
 
@@ -218,7 +219,8 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         if has_speech_energy(head)
                             && let Ok(seg_text) = eng.transcribe(head, &utt.system_prompt, 192)
                         {
-                            utt.committed_prefix = utt.join_with_prefix(&seg_text);
+                            utt.committed_prefix =
+                                clean_transcript(&utt.join_with_prefix(&seg_text));
                         }
                         utt.active_pcm.drain(..split);
                         utt.last_preview_samples = 0;
@@ -236,7 +238,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         utt.last_preview_at = Instant::now();
                         match eng.transcribe(&utt.active_pcm, &utt.system_prompt, 160) {
                             Ok(tail) => {
-                                let combined = utt.join_with_prefix(&tail);
+                                let combined = clean_transcript(&utt.join_with_prefix(&tail));
                                 if combined != utt.last_emitted {
                                     utt.last_emitted.clone_from(&combined);
                                     write_json_frame(
@@ -307,7 +309,7 @@ fn finish_utterance<W: io::Write>(
         write_json_frame(
             stdout,
             &WorkerMsg::Final {
-                text: utt.committed_prefix,
+                text: clean_transcript(&utt.committed_prefix),
             },
         )?;
         return Ok(());
@@ -319,7 +321,7 @@ fn finish_utterance<W: io::Write>(
 
     match eng.transcribe(&final_pcm, &utt.system_prompt, 384) {
         Ok(tail) => {
-            let combined = utt.join_with_prefix(&tail);
+            let combined = clean_transcript(&utt.join_with_prefix(&tail));
             write_json_frame(stdout, &WorkerMsg::Final { text: combined })?;
         }
         Err(e) => {

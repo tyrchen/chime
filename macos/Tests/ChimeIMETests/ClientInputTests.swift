@@ -210,4 +210,30 @@ final class ClientInputTests: XCTestCase {
         XCTAssertFalse(pack.isInstalled)
         XCTAssertEqual(pack.totalDiskUsageBytes, 0)
     }
+
+    func testVoiceHotkeySpecDistinguishesLeftRightAnyOptionAndStrippedImkFlags() {
+        let rightOpt = VoiceHotkeySpec.spec(for: "right_option")
+        let leftOpt = VoiceHotkeySpec.spec(for: "left_option")
+        let anyOpt = VoiceHotkeySpec.spec(for: "any_option")
+
+        let rightFlags = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | 0x40)
+        let leftFlags = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | 0x20)
+        let strippedFlags = NSEvent.ModifierFlags.option
+
+        XCTAssertTrue(rightOpt.isDown(keyCode: 0x3D, flags: rightFlags))
+        XCTAssertFalse(rightOpt.isDown(keyCode: 0x3A, flags: leftFlags))
+        XCTAssertTrue(leftOpt.isDown(keyCode: 0x3A, flags: leftFlags))
+        XCTAssertFalse(leftOpt.isDown(keyCode: 0x3D, flags: rightFlags))
+        XCTAssertTrue(anyOpt.isDown(keyCode: 0x3A, flags: leftFlags))
+        XCTAssertTrue(anyOpt.isDown(keyCode: 0x3D, flags: rightFlags))
+
+        // When IMK IPC strips low NX device bits and sends keyCode 0, hardware flags resolve side.
+        XCTAssertTrue(rightOpt.isDown(keyCode: 0, flags: strippedFlags, hardwareRawFlags: rightFlags.rawValue))
+        XCTAssertFalse(rightOpt.isDown(keyCode: 0, flags: strippedFlags, hardwareRawFlags: leftFlags.rawValue))
+        XCTAssertTrue(anyOpt.isDown(keyCode: 0, flags: strippedFlags, hardwareRawFlags: 0))
+
+        // Chord combinations must not trigger hold-to-talk.
+        XCTAssertTrue(rightOpt.hasOtherChordModifiers([.option, .command]))
+        XCTAssertFalse(rightOpt.hasOtherChordModifiers([.option]))
+    }
 }

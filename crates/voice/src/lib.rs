@@ -13,6 +13,7 @@
 mod error;
 mod mel;
 mod model;
+mod postprocess;
 mod protocol;
 mod session;
 mod tokenizer;
@@ -27,6 +28,7 @@ pub use crate::{
     model::{
         AudioTowerConfig, Qwen3AsrEngine, TextDecoderConfig, VoiceModelConfig, VoiceQuantConfig,
     },
+    postprocess::clean_transcript,
     protocol::{HostMsg, WorkerMsg},
     session::{StartSessionRequest, VoiceCoordinator, VoiceSnapshot, VoiceState},
     tokenizer::{Qwen3Tokenizer, parse_asr_output},

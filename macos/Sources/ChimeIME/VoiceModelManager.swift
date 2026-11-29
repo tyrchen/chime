@@ -130,10 +130,11 @@ public struct VoiceModelPack: Sendable {
         defer { try? fm.removeItem(at: tmpZip) }
 
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             throw NSError(
                 domain: "ChimeVoice",
                 code: 11,
-                userInfo: [NSLocalizedDescriptionKey: "语音模型下载失败（服务器未返回 200 OK），请稍后重试或选择本地目录导入。"]
+                userInfo: [NSLocalizedDescriptionKey: "语音模型下载失败（HTTP \(status)），请稍后重试或选择本地目录导入。"]
             )
         }
         try Task.checkCancellation()

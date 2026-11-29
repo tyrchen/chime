@@ -537,6 +537,8 @@ struct ChimeSettingsView: View {
 
                 Picker("按住快捷键", selection: $config.voice.hotkey) {
                     Text("右 Option ⌥（推荐）").tag("right_option")
+                    Text("左 Option ⌥").tag("left_option")
+                    Text("任意 Option ⌥（左 / 右）").tag("any_option")
                     Text("右 Command ⌘").tag("right_command")
                     Text("右 Control ⌃").tag("right_control")
                     Text("Fn / 🌐").tag("fn")
