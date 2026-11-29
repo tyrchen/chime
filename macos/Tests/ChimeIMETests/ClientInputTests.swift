@@ -167,4 +167,47 @@ final class ClientInputTests: XCTestCase {
         XCTAssertFalse(layoutId.isEmpty)
         XCTAssertTrue(layoutId.contains("keylayout") || layoutId == "com.apple.keylayout.ABC")
     }
+
+    func testVoiceConfigDefaultsOffAndBackwardsCompatible() throws {
+        let legacy = try JSONDecoder().decode(ChimeConfigDTO.self, from: Data("{}".utf8))
+        XCTAssertFalse(legacy.voice.enabled)
+        XCTAssertTrue(legacy.voice.live_preview)
+        XCTAssertTrue(legacy.voice.context_biasing)
+        XCTAssertEqual(legacy.voice.hotkey, "right_option")
+        XCTAssertEqual(legacy.voice.max_record_secs, 180)
+
+        let customJSON = """
+        {"voice":{"enabled":true,"hotkey":"fn","live_preview":false,"context_biasing":false,"max_record_secs":90}}
+        """
+        let custom = try JSONDecoder().decode(ChimeConfigDTO.self, from: Data(customJSON.utf8))
+        XCTAssertTrue(custom.voice.enabled)
+        XCTAssertEqual(custom.voice.hotkey, "fn")
+        XCTAssertFalse(custom.voice.live_preview)
+        XCTAssertFalse(custom.voice.context_biasing)
+        XCTAssertEqual(custom.voice.max_record_secs, 90)
+    }
+
+    func testVoiceModelPackInstallAndFullCleanup() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("chime-voice-pack-test-\(UUID().uuidString)", isDirectory: true)
+        let src = tmp.appendingPathComponent("source", isDirectory: true)
+        let root = tmp.appendingPathComponent("voice-models", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        try fm.createDirectory(at: src, withIntermediateDirectories: true)
+        let pack = VoiceModelPack(rootDirectory: root)
+        XCTAssertFalse(pack.isInstalled)
+        XCTAssertEqual(pack.totalDiskUsageBytes, 0)
+
+        for name in VoiceModelPack.requiredFiles {
+            try Data("dummy-\(name)".utf8).write(to: src.appendingPathComponent(name))
+        }
+        try pack.installFromLocalDirectory(src)
+        XCTAssertTrue(pack.isInstalled)
+        XCTAssertGreaterThan(pack.totalDiskUsageBytes, 0)
+
+        try pack.removeAll()
+        XCTAssertFalse(pack.isInstalled)
+        XCTAssertEqual(pack.totalDiskUsageBytes, 0)
+    }
 }
