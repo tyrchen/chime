@@ -27,9 +27,7 @@ pub use crate::{
     },
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
-    transformer::{
-        ModelConfig, PrefixKvCache, QuantizationConfig, TinyModelBuilder, TransformerWeights,
-    },
+    transformer::{ModelConfig, QuantizationConfig, TinyModelBuilder},
     worker::{
         AsyncRerankHandle, GhostJob, GhostResult, RerankJob, RerankResult, RouteADecodeRequest,
         RouteAResult,
@@ -64,6 +62,12 @@ pub enum NeuralError {
     /// Invalid or missing tensor in `model.safetensors` or MLX runtime failure.
     #[error("safetensors / MLX error: {0}")]
     Safetensors(String),
+}
+
+impl From<chime_mlx::MlxError> for NeuralError {
+    fn from(err: chime_mlx::MlxError) -> Self {
+        Self::Safetensors(err.to_string())
+    }
 }
 
 /// Compact vocabulary mapping UTF-8 word/character/subword pieces to token indices
@@ -178,31 +182,7 @@ impl SafetensorsReranker {
         model_dir: &Path,
         loras: &[LoraMountSpec],
     ) -> Result<Self, NeuralError> {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf));
-        let bundle_resources_metallib = exe_dir
-            .as_ref()
-            .and_then(|d| d.parent())
-            .map(|c| c.join("Resources").join("mlx.metallib"));
-        let exe_sibling_metallib = exe_dir.map(|d| d.join("mlx.metallib"));
-
-        for candidate in [
-            bundle_resources_metallib,
-            exe_sibling_metallib,
-            Some(model_dir.join("mlx.metallib")),
-            model_dir.parent().map(|p| p.join("mlx.metallib")),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if candidate.is_file()
-                && let Some(path_str) = candidate.to_str()
-            {
-                let _ = mlx_rs::metal::set_metallib_path(path_str);
-                break;
-            }
-        }
+        chime_mlx::configure_metallib(model_dir);
 
         let cfg_bytes = std::fs::read(model_dir.join("config.json"))?;
         let config: ModelConfig = serde_json::from_slice(&cfg_bytes)?;

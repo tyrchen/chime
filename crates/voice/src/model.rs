@@ -10,6 +10,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use chime_mlx::{
+    ChunkedKvCache as KvCache, Embedding, Linear, LoraOverlay, QuantConfig, configure_metallib,
+    eval_batch, take_tensor,
+};
 use mlx_rs::{
     Array, Dtype,
     fast::{
@@ -17,9 +21,9 @@ use mlx_rs::{
     },
     nn::{gelu, silu},
     ops::{
-        DequantizeOptions, QuantizedMatmulOptions, concatenate, conv2d, dequantize,
-        indexing::{TryIndexMutOp, TryIndexOp, argmax_axis},
-        pad, quantized_matmul, stack, zeros,
+        concatenate, conv2d,
+        indexing::{TryIndexOp, argmax_axis},
+        pad, stack,
     },
     transforms::{async_eval, eval},
 };
@@ -152,33 +156,13 @@ struct LoraAdapterConfig {
     rank: Option<usize>,
 }
 
-/// Pre-transposed FP16 low-rank adapter overlay (`delta = (x @ a_t) @ b_t_scaled`) stacked
-/// dynamically on top of an immutable FP16 or 4-bit/8-bit quantized linear layer with zero
-/// duplication of the base model weights.
+/// Linear projection backed by shared [`chime_mlx::Linear`] plus optional bias and static FP16
+/// `LoRA` overlays.
 #[derive(Debug)]
-struct LoraOverlay {
-    /// Transposed down-projection `[in_dim, rank]` in FP16.
-    a_t: Array,
-    /// Transposed & pre-scaled up-projection `[rank, out_dim]` in FP16 (`scale * B^T`).
-    b_t_scaled: Array,
-}
-
-#[derive(Debug)]
-enum LinearWeight {
-    Dense {
-        weight_t: Array,
-        bias: Option<Array>,
-        loras: Vec<LoraOverlay>,
-    },
-    Quantized {
-        weight: Array,
-        scales: Array,
-        biases: Array,
-        bias: Option<Array>,
-        group_size: i32,
-        bits: i32,
-        loras: Vec<LoraOverlay>,
-    },
+struct LinearWeight {
+    inner: Linear,
+    bias: Option<Array>,
+    loras: Vec<LoraOverlay>,
 }
 
 impl LinearWeight {
@@ -189,79 +173,20 @@ impl LinearWeight {
         group_size: i32,
         quant_bits: i32,
     ) -> Result<Self, VoiceError> {
-        let w_key = format!("{prefix}.weight");
-        let weight = take_tensor(raw, &w_key)?;
+        let qcfg = Some(QuantConfig {
+            group_size,
+            bits: quant_bits,
+        });
+        let inner = Linear::load(raw, prefix, qcfg)?;
         let bias = raw.remove(&format!("{prefix}.bias"));
         let loras = lora_map.remove(prefix).unwrap_or_default();
-        let scales_key = format!("{prefix}.scales");
-        if let Some(scales) = raw.remove(&scales_key) {
-            let biases = take_tensor(raw, &format!("{prefix}.biases"))?;
-            Ok(Self::Quantized {
-                weight,
-                scales,
-                biases,
-                bias,
-                group_size,
-                bits: quant_bits,
-                loras,
-            })
-        } else {
-            let weight_t = weight
-                .transpose_axes(&[1, 0])
-                .map_err(|e| VoiceError::Mlx(format!("transpose {w_key} failed: {e}")))?;
-            Ok(Self::Dense {
-                weight_t,
-                bias,
-                loras,
-            })
-        }
+        Ok(Self { inner, bias, loras })
     }
 
     fn forward(&self, x: &Array) -> Result<Array, VoiceError> {
-        let mut out = match self {
-            Self::Dense { weight_t, .. } => x
-                .matmul(weight_t)
-                .map_err(|e| VoiceError::Mlx(format!("dense matmul failed: {e}")))?,
-            Self::Quantized {
-                weight,
-                scales,
-                biases,
-                group_size,
-                bits,
-                ..
-            } => {
-                let opts = QuantizedMatmulOptions {
-                    transpose: true,
-                    group_size: Some(*group_size),
-                    bits: Some(*bits),
-                    ..Default::default()
-                };
-                quantized_matmul(x, weight, scales, Some(biases), opts)
-                    .map_err(|e| VoiceError::Mlx(format!("quantized_matmul failed: {e}")))?
-            }
-        };
-        let (bias, loras) = match self {
-            Self::Dense { bias, loras, .. } | Self::Quantized { bias, loras, .. } => {
-                (bias.as_ref(), loras.as_slice())
-            }
-        };
-        for lora in loras {
-            let low = x
-                .matmul(&lora.a_t)
-                .map_err(|e| VoiceError::Mlx(format!("lora A matmul failed: {e}")))?;
-            let delta = low
-                .matmul(&lora.b_t_scaled)
-                .map_err(|e| VoiceError::Mlx(format!("lora B matmul failed: {e}")))?;
-            out = out
-                .add(&delta)
-                .map_err(|e| VoiceError::Mlx(format!("lora residual add failed: {e}")))?;
-        }
-        if let Some(b) = bias {
-            out.add(b)
-                .map_err(|e| VoiceError::Mlx(format!("linear bias add failed: {e}")))
-        } else {
-            Ok(out)
-        }
+        Ok(self
+            .inner
+            .forward_with_bias_and_loras(x, self.bias.as_ref(), &self.loras)?)
     }
 }
 
@@ -383,8 +308,6 @@ fn load_lora_overlays(dir: &Path) -> Result<(LoraOverlayMap, Vec<String>), Voice
                 let b_t_scaled = b_scaled
                     .transpose_axes(&[1, 0])
                     .map_err(|e| VoiceError::Mlx(format!("lora B transpose failed: {e}")))?;
-                eval([&a_t, &b_t_scaled])
-                    .map_err(|e| VoiceError::Mlx(format!("lora eval failed: {e}")))?;
                 overlays
                     .entry(prefix)
                     .or_default()
@@ -401,6 +324,15 @@ fn load_lora_overlays(dir: &Path) -> Result<(LoraOverlayMap, Vec<String>), Voice
             loaded_names.push(name);
         }
     }
+    // Single batched Metal eval across all loaded LoRA overlays (eliminates ~200 serial barriers!).
+    let mut lora_arrays: Vec<&Array> = Vec::new();
+    for list in overlays.values() {
+        for ov in list {
+            lora_arrays.push(&ov.a_t);
+            lora_arrays.push(&ov.b_t_scaled);
+        }
+    }
+    eval_batch(&lora_arrays)?;
     Ok((overlays, loaded_names))
 }
 
@@ -449,102 +381,6 @@ fn resolve_model_version(dir: &Path, lora_names: &[String]) -> String {
 }
 
 #[derive(Debug)]
-enum TiedEmbedding {
-    Dense {
-        weight: Array,
-        weight_t: Array,
-    },
-    Quantized {
-        weight: Array,
-        scales: Array,
-        biases: Array,
-        group_size: i32,
-        bits: i32,
-    },
-}
-
-impl TiedEmbedding {
-    fn load(
-        raw: &mut HashMap<String, Array>,
-        group_size: i32,
-        bits: i32,
-    ) -> Result<Self, VoiceError> {
-        let weight = take_tensor(raw, "model.embed_tokens.weight")?;
-        if let Some(scales) = raw.remove("model.embed_tokens.scales") {
-            let biases = take_tensor(raw, "model.embed_tokens.biases")?;
-            Ok(Self::Quantized {
-                weight,
-                scales,
-                biases,
-                group_size,
-                bits,
-            })
-        } else {
-            let weight_t = weight
-                .transpose_axes(&[1, 0])
-                .map_err(|e| VoiceError::Mlx(format!("embed transpose failed: {e}")))?;
-            Ok(Self::Dense { weight, weight_t })
-        }
-    }
-
-    fn lookup(&self, ids: &Array) -> Result<Array, VoiceError> {
-        match self {
-            Self::Dense { weight, .. } => weight
-                .take_axis(ids, 0)
-                .map_err(|e| VoiceError::Mlx(format!("embed take_axis failed: {e}"))),
-            Self::Quantized {
-                weight,
-                scales,
-                biases,
-                group_size,
-                bits,
-            } => {
-                let rows = weight
-                    .take_axis(ids, 0)
-                    .map_err(|e| VoiceError::Mlx(format!("embed rows take_axis failed: {e}")))?;
-                let sc = scales
-                    .take_axis(ids, 0)
-                    .map_err(|e| VoiceError::Mlx(format!("embed scales take_axis failed: {e}")))?;
-                let bi = biases
-                    .take_axis(ids, 0)
-                    .map_err(|e| VoiceError::Mlx(format!("embed biases take_axis failed: {e}")))?;
-                let opts = DequantizeOptions {
-                    group_size: Some(*group_size),
-                    bits: Some(*bits),
-                    ..Default::default()
-                };
-                dequantize(&rows, &sc, Some(&bi), opts)
-                    .map_err(|e| VoiceError::Mlx(format!("embed dequantize failed: {e}")))
-            }
-        }
-    }
-
-    fn project_logits(&self, hidden: &Array) -> Result<Array, VoiceError> {
-        match self {
-            Self::Dense { weight_t, .. } => hidden
-                .matmul(weight_t)
-                .map_err(|e| VoiceError::Mlx(format!("lm_head matmul failed: {e}"))),
-            Self::Quantized {
-                weight,
-                scales,
-                biases,
-                group_size,
-                bits,
-            } => {
-                let opts = QuantizedMatmulOptions {
-                    transpose: true,
-                    group_size: Some(*group_size),
-                    bits: Some(*bits),
-                    ..Default::default()
-                };
-                quantized_matmul(hidden, weight, scales, Some(biases), opts)
-                    .map_err(|e| VoiceError::Mlx(format!("lm_head quantized_matmul failed: {e}")))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
 struct AudioLayer {
     attn_ln_w: Array,
     attn_ln_b: Array,
@@ -561,15 +397,19 @@ struct AudioLayer {
 #[derive(Debug)]
 struct DecoderLayer {
     input_ln: Array,
-    q_proj: LinearWeight,
-    k_proj: LinearWeight,
-    v_proj: LinearWeight,
+    /// Fused `[q_dim + kv_dim + kv_dim, hidden]` base projection (saves 2 Metal GEMMs/layer).
+    qkv_proj: Linear,
+    q_loras: Vec<LoraOverlay>,
+    k_loras: Vec<LoraOverlay>,
+    v_loras: Vec<LoraOverlay>,
     o_proj: LinearWeight,
     q_norm: Array,
     k_norm: Array,
     post_ln: Array,
-    gate_proj: LinearWeight,
-    up_proj: LinearWeight,
+    /// Fused `[2 * intermediate_size, hidden]` `SwiGLU` projection (saves 1 Metal GEMM/layer).
+    gate_up_proj: Linear,
+    gate_loras: Vec<LoraOverlay>,
+    up_loras: Vec<LoraOverlay>,
     down_proj: LinearWeight,
 }
 
@@ -631,7 +471,7 @@ pub struct Qwen3AsrEngine {
     ln_post_b: Array,
     proj1: LinearWeight,
     proj2: LinearWeight,
-    embed: TiedEmbedding,
+    embed: Embedding,
     decoder_layers: Vec<DecoderLayer>,
     final_norm: Array,
     active_lora_count: usize,
@@ -646,7 +486,7 @@ impl Qwen3AsrEngine {
     /// Returns [`VoiceError`] if required files are missing, corrupted, or fail to load on MLX.
     #[allow(clippy::too_many_lines)]
     pub fn load_from_dir(dir: &Path) -> Result<Self, VoiceError> {
-        configure_mlx_metallib(dir);
+        configure_metallib(dir);
 
         let cfg_path = dir.join("voice_config.json");
         let cfg_raw = fs::read_to_string(&cfg_path).map_err(|e| {
@@ -736,34 +576,40 @@ impl Qwen3AsrEngine {
         let proj1 = LinearWeight::load(&mut raw, &mut lora_map, "audio_tower.proj1", gs, 16)?;
         let proj2 = LinearWeight::load(&mut raw, &mut lora_map, "audio_tower.proj2", gs, 16)?;
 
-        let embed = TiedEmbedding::load(&mut raw, gs, ebits)?;
+        let embed = Embedding::load(
+            &mut raw,
+            "model.embed_tokens",
+            Some(QuantConfig {
+                group_size: gs,
+                bits: ebits,
+            }),
+        )?;
 
+        let dec_qcfg = Some(QuantConfig {
+            group_size: gs,
+            bits: dbits,
+        });
         let mut decoder_layers = Vec::with_capacity(cfg.text.num_hidden_layers);
         for i in 0..cfg.text.num_hidden_layers {
             let p = format!("model.layers.{i}");
+            let q_p = format!("{p}.self_attn.q_proj");
+            let k_p = format!("{p}.self_attn.k_proj");
+            let v_p = format!("{p}.self_attn.v_proj");
+            let gate_p = format!("{p}.mlp.gate_proj");
+            let up_p = format!("{p}.mlp.up_proj");
+            let q_lin = Linear::load(&mut raw, &q_p, dec_qcfg)?;
+            let k_lin = Linear::load(&mut raw, &k_p, dec_qcfg)?;
+            let v_lin = Linear::load(&mut raw, &v_p, dec_qcfg)?;
+            let qkv_proj = Linear::concat_outputs_lazy(&[&q_lin, &k_lin, &v_lin])?;
+            let gate_lin = Linear::load(&mut raw, &gate_p, dec_qcfg)?;
+            let up_lin = Linear::load(&mut raw, &up_p, dec_qcfg)?;
+            let gate_up_proj = Linear::concat_outputs_lazy(&[&gate_lin, &up_lin])?;
             decoder_layers.push(DecoderLayer {
                 input_ln: take_tensor(&mut raw, &format!("{p}.input_layernorm.weight"))?,
-                q_proj: LinearWeight::load(
-                    &mut raw,
-                    &mut lora_map,
-                    &format!("{p}.self_attn.q_proj"),
-                    gs,
-                    dbits,
-                )?,
-                k_proj: LinearWeight::load(
-                    &mut raw,
-                    &mut lora_map,
-                    &format!("{p}.self_attn.k_proj"),
-                    gs,
-                    dbits,
-                )?,
-                v_proj: LinearWeight::load(
-                    &mut raw,
-                    &mut lora_map,
-                    &format!("{p}.self_attn.v_proj"),
-                    gs,
-                    dbits,
-                )?,
+                qkv_proj,
+                q_loras: lora_map.remove(&q_p).unwrap_or_default(),
+                k_loras: lora_map.remove(&k_p).unwrap_or_default(),
+                v_loras: lora_map.remove(&v_p).unwrap_or_default(),
                 o_proj: LinearWeight::load(
                     &mut raw,
                     &mut lora_map,
@@ -774,20 +620,9 @@ impl Qwen3AsrEngine {
                 q_norm: take_tensor(&mut raw, &format!("{p}.self_attn.q_norm.weight"))?,
                 k_norm: take_tensor(&mut raw, &format!("{p}.self_attn.k_norm.weight"))?,
                 post_ln: take_tensor(&mut raw, &format!("{p}.post_attention_layernorm.weight"))?,
-                gate_proj: LinearWeight::load(
-                    &mut raw,
-                    &mut lora_map,
-                    &format!("{p}.mlp.gate_proj"),
-                    gs,
-                    dbits,
-                )?,
-                up_proj: LinearWeight::load(
-                    &mut raw,
-                    &mut lora_map,
-                    &format!("{p}.mlp.up_proj"),
-                    gs,
-                    dbits,
-                )?,
+                gate_up_proj,
+                gate_loras: lora_map.remove(&gate_p).unwrap_or_default(),
+                up_loras: lora_map.remove(&up_p).unwrap_or_default(),
                 down_proj: LinearWeight::load(
                     &mut raw,
                     &mut lora_map,
@@ -797,6 +632,13 @@ impl Qwen3AsrEngine {
                 )?,
             });
         }
+        // Single batched Metal eval materializes all fused QKV + GateUp tensors across 28 layers!
+        let mut fused_arrays: Vec<&Array> = Vec::with_capacity(decoder_layers.len() * 6);
+        for layer in &decoder_layers {
+            layer.qkv_proj.collect_arrays(&mut fused_arrays);
+            layer.gate_up_proj.collect_arrays(&mut fused_arrays);
+        }
+        eval_batch(&fused_arrays)?;
         let final_norm = take_tensor(&mut raw, "model.norm.weight")?;
 
         let pos_emb = build_sinusoidal_pos_emb(cfg.audio.max_source_positions, cfg.audio.d_model)?;
@@ -956,7 +798,7 @@ impl Qwen3AsrEngine {
             .build_chat_prompt_ids(system_prompt, user_text);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let p_arr = Array::from_slice(&prompt_ids, &[prompt_ids.len() as i32]);
-        let p_emb = self.embed.lookup(&p_arr)?;
+        let p_emb = self.embed.lookup_ids(&p_arr)?;
         let cs = p_emb.shape();
         let x = p_emb
             .reshape(&[1, cs[0], cs[1]])
@@ -1475,8 +1317,8 @@ impl Qwen3AsrEngine {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let s_arr = Array::from_slice(suffix_ids, &[suffix_ids.len() as i32]);
 
-        let p_emb = self.embed.lookup(&p_arr)?;
-        let s_emb = self.embed.lookup(&s_arr)?;
+        let p_emb = self.embed.lookup_ids(&p_arr)?;
+        let s_emb = self.embed.lookup_ids(&s_arr)?;
         let af = audio_feats
             .as_dtype(p_emb.dtype())
             .map_err(|e| VoiceError::Mlx(format!("audio_feats cast failed: {e}")))?;
@@ -1486,7 +1328,7 @@ impl Qwen3AsrEngine {
         } else {
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let f_arr = Array::from_slice(forced_prefix, &[forced_prefix.len() as i32]);
-            let f_emb = self.embed.lookup(&f_arr)?;
+            let f_emb = self.embed.lookup_ids(&f_arr)?;
             concatenate(&[&p_emb, &af, &s_emb, &f_emb], 0)
                 .map_err(|e| VoiceError::Mlx(format!("concat forced prompt embeds failed: {e}")))?
         };
@@ -1568,7 +1410,7 @@ impl Qwen3AsrEngine {
                 let base_offset = offset;
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let id_arr = Array::from_slice(&step_ids, &[step_ids.len() as i32]);
-                let emb = self.embed.lookup(&id_arr)?;
+                let emb = self.embed.lookup_ids(&id_arr)?;
                 let es = emb.shape();
                 let step_in = emb
                     .reshape(&[1, es[0], es[1]])
@@ -1656,7 +1498,7 @@ impl Qwen3AsrEngine {
                 let id_arr = cur_tok
                     .reshape(&[1])
                     .map_err(|e| VoiceError::Mlx(format!("tok reshape failed: {e}")))?;
-                let emb = self.embed.lookup(&id_arr)?;
+                let emb = self.embed.lookup_ids(&id_arr)?;
                 let step_in = emb
                     .reshape(&[1, 1, emb.shape()[1]])
                     .map_err(|e| VoiceError::Mlx(format!("decode embed reshape failed: {e}")))?;
@@ -1816,7 +1658,7 @@ impl Qwen3AsrEngine {
             let base_offset = offset;
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let id_arr = Array::from_slice(&step_ids, &[step_ids.len() as i32]);
-            let emb = self.embed.lookup(&id_arr)?;
+            let emb = self.embed.lookup_ids(&id_arr)?;
             let es = emb.shape();
             let step_in = emb
                 .reshape(&[1, es[0], es[1]])
@@ -1913,6 +1755,10 @@ impl Qwen3AsrEngine {
         let n_kv = self.cfg.text.num_key_value_heads as i32;
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let head_dim = self.cfg.text.head_dim as i32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let inter = self.cfg.text.intermediate_size as i32;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv * head_dim;
         let eps = self.cfg.text.rms_norm_eps;
         let theta = self.cfg.text.rope_theta;
         #[allow(clippy::cast_precision_loss)]
@@ -1924,19 +1770,34 @@ impl Qwen3AsrEngine {
             let hn = rms_norm(&h, Some(&layer.input_ln), eps)
                 .map_err(|e| VoiceError::Mlx(format!("decoder input rms_norm failed: {e}")))?;
 
-            let q_raw = layer
-                .q_proj
-                .forward(&hn)?
+            // Single fused QKV quantized/dense GEMM (saves 2 Metal dispatches per layer!).
+            let qkv = layer.qkv_proj.forward(&hn)?;
+            let mut q_flat = qkv
+                .try_index((.., .., ..q_dim))
+                .map_err(|e| VoiceError::Mlx(format!("decoder q slice failed: {e}")))?;
+            let mut k_flat = qkv
+                .try_index((.., .., q_dim..(q_dim + kv_dim)))
+                .map_err(|e| VoiceError::Mlx(format!("decoder k slice failed: {e}")))?;
+            let mut v_flat = qkv
+                .try_index((.., .., (q_dim + kv_dim)..))
+                .map_err(|e| VoiceError::Mlx(format!("decoder v slice failed: {e}")))?;
+            if !layer.q_loras.is_empty() {
+                q_flat = Linear::apply_loras(q_flat, &hn, &layer.q_loras)?;
+            }
+            if !layer.k_loras.is_empty() {
+                k_flat = Linear::apply_loras(k_flat, &hn, &layer.k_loras)?;
+            }
+            if !layer.v_loras.is_empty() {
+                v_flat = Linear::apply_loras(v_flat, &hn, &layer.v_loras)?;
+            }
+
+            let q_raw = q_flat
                 .reshape(&[b, l, n_heads, head_dim])
                 .map_err(|e| VoiceError::Mlx(format!("decoder q reshape failed: {e}")))?;
-            let k_raw = layer
-                .k_proj
-                .forward(&hn)?
+            let k_raw = k_flat
                 .reshape(&[b, l, n_kv, head_dim])
                 .map_err(|e| VoiceError::Mlx(format!("decoder k reshape failed: {e}")))?;
-            let v_new = layer
-                .v_proj
-                .forward(&hn)?
+            let v_new = v_flat
                 .reshape(&[b, l, n_kv, head_dim])
                 .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
                 .map_err(|e| VoiceError::Mlx(format!("decoder v reshape failed: {e}")))?;
@@ -1963,7 +1824,7 @@ impl Qwen3AsrEngine {
             let attn =
                 scaled_dot_product_attention(&q_rope, &k_full, &v_full, scale, step_mask, None)
                     .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
-                    .and_then(|a| a.reshape(&[b, l, n_heads * head_dim]))
+                    .and_then(|a| a.reshape(&[b, l, q_dim]))
                     .map_err(|e| VoiceError::Mlx(format!("decoder sdpa failed: {e}")))?;
 
             let o_out = layer.o_proj.forward(&attn)?;
@@ -1974,11 +1835,24 @@ impl Qwen3AsrEngine {
             let res = h.clone();
             let hn = rms_norm(&h, Some(&layer.post_ln), eps)
                 .map_err(|e| VoiceError::Mlx(format!("decoder post rms_norm failed: {e}")))?;
-            let gate = silu(layer.gate_proj.forward(&hn)?)
+            // Single fused Gate+Up GEMM (saves 1 Metal dispatch per layer!).
+            let gate_up = layer.gate_up_proj.forward(&hn)?;
+            let mut gate_raw = gate_up
+                .try_index((.., .., ..inter))
+                .map_err(|e| VoiceError::Mlx(format!("decoder gate slice failed: {e}")))?;
+            let mut up_raw = gate_up
+                .try_index((.., .., inter..))
+                .map_err(|e| VoiceError::Mlx(format!("decoder up slice failed: {e}")))?;
+            if !layer.gate_loras.is_empty() {
+                gate_raw = Linear::apply_loras(gate_raw, &hn, &layer.gate_loras)?;
+            }
+            if !layer.up_loras.is_empty() {
+                up_raw = Linear::apply_loras(up_raw, &hn, &layer.up_loras)?;
+            }
+            let gate = silu(gate_raw)
                 .map_err(|e| VoiceError::Mlx(format!("decoder silu failed: {e}")))?;
-            let up = layer.up_proj.forward(&hn)?;
             let gated = gate
-                .multiply(&up)
+                .multiply(&up_raw)
                 .map_err(|e| VoiceError::Mlx(format!("decoder swiglu mul failed: {e}")))?;
             let down = layer.down_proj.forward(&gated)?;
             h = res
@@ -2097,120 +1971,6 @@ fn lookup_prompt_draft(
     (Vec::new(), None)
 }
 
-/// Chunked pre-allocated KV cache (`256`-token growth step) eliminating per-token `concatenate`
-/// buffer copies across all 28 decoder layers.
-struct KvCache {
-    keys: Option<Array>,
-    values: Option<Array>,
-    offset: i32,
-}
-
-impl KvCache {
-    const STEP: i32 = 256;
-
-    const fn new() -> Self {
-        Self {
-            keys: None,
-            values: None,
-            offset: 0,
-        }
-    }
-
-    const fn truncate(&mut self, new_offset: i32) {
-        if new_offset < self.offset {
-            self.offset = new_offset;
-        }
-    }
-
-    fn update_and_fetch(
-        &mut self,
-        new_k: &Array,
-        new_v: &Array,
-    ) -> Result<(Array, Array), VoiceError> {
-        let shape = new_k.shape();
-        let (b, n_kv, l, head_dim) = (shape[0], shape[1], shape[2], shape[3]);
-        let prev = self.offset;
-        let next = prev + l;
-
-        let needs_grow = self.keys.as_ref().is_none_or(|k| next > k.shape()[2]);
-        if needs_grow {
-            let n_steps = (Self::STEP + next - 1) / Self::STEP;
-            let cap = n_steps * Self::STEP;
-            let mut k_buf = zeros::<f32>(&[b, n_kv, cap, head_dim])
-                .and_then(|a| a.as_dtype(new_k.dtype()))
-                .map_err(|e| VoiceError::Mlx(format!("kv k alloc failed: {e}")))?;
-            let mut v_buf = zeros::<f32>(&[b, n_kv, cap, head_dim])
-                .and_then(|a| a.as_dtype(new_v.dtype()))
-                .map_err(|e| VoiceError::Mlx(format!("kv v alloc failed: {e}")))?;
-            if let (Some(old_k), Some(old_v)) = (&self.keys, &self.values)
-                && prev > 0
-            {
-                let prev_keys = old_k
-                    .try_index((.., .., ..prev, ..))
-                    .map_err(|e| VoiceError::Mlx(format!("kv k copy slice failed: {e}")))?;
-                let prev_vals = old_v
-                    .try_index((.., .., ..prev, ..))
-                    .map_err(|e| VoiceError::Mlx(format!("kv v copy slice failed: {e}")))?;
-                k_buf
-                    .try_index_mut((.., .., ..prev, ..), prev_keys)
-                    .map_err(|e| VoiceError::Mlx(format!("kv k copy write failed: {e}")))?;
-                v_buf
-                    .try_index_mut((.., .., ..prev, ..), prev_vals)
-                    .map_err(|e| VoiceError::Mlx(format!("kv v copy write failed: {e}")))?;
-            }
-            self.keys = Some(k_buf);
-            self.values = Some(v_buf);
-        }
-
-        if let (Some(k_buf), Some(v_buf)) = (&mut self.keys, &mut self.values) {
-            k_buf
-                .try_index_mut((.., .., prev..next, ..), new_k)
-                .map_err(|e| VoiceError::Mlx(format!("kv k update failed: {e}")))?;
-            v_buf
-                .try_index_mut((.., .., prev..next, ..), new_v)
-                .map_err(|e| VoiceError::Mlx(format!("kv v update failed: {e}")))?;
-            self.offset = next;
-            let k_view = k_buf
-                .try_index((.., .., ..next, ..))
-                .map_err(|e| VoiceError::Mlx(format!("kv k view failed: {e}")))?;
-            let v_view = v_buf
-                .try_index((.., .., ..next, ..))
-                .map_err(|e| VoiceError::Mlx(format!("kv v view failed: {e}")))?;
-            Ok((k_view, v_view))
-        } else {
-            Err(VoiceError::Mlx("kv cache uninitialized".into()))
-        }
-    }
-}
-
-fn configure_mlx_metallib(model_dir: &Path) {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let bundle_resources_metallib = exe_dir
-        .as_ref()
-        .and_then(|d| d.parent())
-        .map(|c| c.join("Resources").join("mlx.metallib"));
-    let exe_sibling_metallib = exe_dir.map(|d| d.join("mlx.metallib"));
-
-    for candidate in [
-        bundle_resources_metallib,
-        exe_sibling_metallib,
-        Some(model_dir.join("mlx.metallib")),
-        model_dir.parent().map(|p| p.join("mlx.metallib")),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if candidate.is_file()
-            && let Some(path_str) = candidate.to_str()
-        {
-            let _ = mlx_rs::metal::set_metallib_path(path_str);
-            break;
-        }
-    }
-}
-
 fn longest_common_prefix(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
@@ -2257,12 +2017,6 @@ fn is_suspicious_asr_output(
         .map_or(out_ids.len(), |pos| out_ids.len().saturating_sub(pos + 1));
     let max_plausible = (pcm_len * 10 / 16_000).saturating_add(18);
     text_tokens > max_plausible
-}
-
-fn take_tensor(raw: &mut HashMap<String, Array>, key: &str) -> Result<Array, VoiceError> {
-    raw.remove(key).ok_or_else(|| {
-        VoiceError::InvalidPack(format!("missing tensor `{key}` in model.safetensors"))
-    })
 }
 
 fn feat_out_len(input_len: usize) -> usize {
@@ -2401,8 +2155,8 @@ mod tests {
             .as_dtype(Dtype::Float16)?;
         let a_t = Array::from_slice(&[1.0_f32, 1.0, 1.0], &[3, 1]).as_dtype(Dtype::Float16)?;
         let b_t_scaled = Array::from_slice(&[1.0_f32, -1.0], &[1, 2]).as_dtype(Dtype::Float16)?;
-        let lin = LinearWeight::Dense {
-            weight_t: w_t,
+        let lin = LinearWeight {
+            inner: Linear::Dense { weight_t: w_t },
             bias: None,
             loras: vec![LoraOverlay { a_t, b_t_scaled }],
         };

@@ -216,9 +216,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "chime-mlx"
+version = "0.23.0"
+dependencies = [
+ "mlx-rs",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "chime-neural"
 version = "0.23.0"
 dependencies = [
+ "chime-mlx",
  "chime-phonetics",
  "flume",
  "mlx-rs",
@@ -244,7 +254,9 @@ name = "chime-voice"
 version = "0.23.0"
 dependencies = [
  "chime-lexicon",
+ "chime-mlx",
  "chime-phonetics",
+ "flume",
  "mlx-rs",
  "pinyin",
  "serde",
