@@ -3112,6 +3112,10 @@ struct MidpointPrefixAdapter {
 }
 
 impl chime_decoder::NeuralReranker for MidpointPrefixAdapter {
+    fn supports_final_rerank(&self) -> bool {
+        false
+    }
+
     fn score_batch(
         &self,
         _left_context: &str,

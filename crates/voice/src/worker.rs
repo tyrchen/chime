@@ -1477,6 +1477,7 @@ fn is_partial_replace_prefix(raw: &str) -> bool {
 }
 
 struct ActiveUtterance {
+    session_id: u64,
     system_prompt: String,
     phonetic_memory: PhoneticMemoryIndex,
     pack_rag: PackDictRag,
@@ -1497,6 +1498,7 @@ struct ActiveUtterance {
 
 impl ActiveUtterance {
     fn new(
+        session_id: u64,
         system_prompt: &str,
         prev_commit: &str,
         live_preview: bool,
@@ -1508,6 +1510,7 @@ impl ActiveUtterance {
         let (pass1_prompt, phonetic_memory, debug_dir, pack_rag) =
             split_bias_and_memory(system_prompt);
         Self {
+            session_id,
             system_prompt: pass1_prompt,
             phonetic_memory,
             pack_rag,
@@ -1610,7 +1613,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 let aborts_preview = matches!(
                     &frame,
                     Ok(InboundHostFrame::Control(
-                        HostMsg::Flush | HostMsg::Cancel | HostMsg::Shutdown
+                        HostMsg::Init { .. } | HostMsg::Flush | HostMsg::Cancel | HostMsg::Shutdown
                     ) | InboundHostFrame::Eof)
                 );
                 let sent = tx.send(frame).is_ok();
@@ -1627,34 +1630,40 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
     let mut loaded_dir: Option<PathBuf> = None;
     let mut engine: Option<Qwen3AsrEngine> = None;
     let mut current: Option<ActiveUtterance> = None;
+    let mut pending_frame: Option<InboundHostFrame> = None;
 
     loop {
-        let frame_res = if current.is_some() {
-            match rx.recv_timeout(Duration::from_secs(30)) {
-                Ok(f) => f,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
+        let frame = if let Some(queued) = pending_frame.take() {
+            queued
         } else {
-            match rx.recv_timeout(idle_timeout) {
+            let frame_res = if current.is_some() {
+                match rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(f) => f,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv_timeout(idle_timeout) {
+                    Ok(f) => f,
+                    Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                        // Idle timeout elapsed: exit cleanly so OS reclaims 100% of Metal memory.
+                        break;
+                    }
+                }
+            };
+
+            match frame_res {
                 Ok(f) => f,
-                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
-                    // Idle timeout elapsed: exit cleanly so OS reclaims 100% of Metal memory.
+                Err(e) => {
+                    let _ = write_json_frame(
+                        &mut stdout,
+                        &WorkerMsg::Error {
+                            session_id: current.as_ref().map_or(0, |u| u.session_id),
+                            message: e.to_string(),
+                        },
+                    );
                     break;
                 }
-            }
-        };
-
-        let frame = match frame_res {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = write_json_frame(
-                    &mut stdout,
-                    &WorkerMsg::Error {
-                        message: e.to_string(),
-                    },
-                );
-                break;
             }
         };
 
@@ -1664,6 +1673,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 current = None;
             }
             InboundHostFrame::Control(HostMsg::Init {
+                session_id,
                 model_dir,
                 system_prompt,
                 live_preview,
@@ -1684,6 +1694,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                             write_json_frame(
                                 &mut stdout,
                                 &WorkerMsg::Error {
+                                    session_id,
                                     message: e.to_string(),
                                 },
                             )?;
@@ -1696,34 +1707,40 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                     .as_ref()
                     .is_some_and(|e| e.supports_written_style() || e.supports_deliver_mode());
                 current = Some(ActiveUtterance::new(
+                    session_id,
                     &system_prompt,
                     &prev_commit,
                     live_preview,
                     output_style,
                     max_record_secs,
                 ));
-                write_json_frame(&mut stdout, &WorkerMsg::Ready { native_written })?;
+                write_json_frame(
+                    &mut stdout,
+                    &WorkerMsg::Ready {
+                        session_id,
+                        native_written,
+                    },
+                )?;
                 if needs_load && let Some(eng) = engine.as_ref() {
                     // Pre-compile Metal shaders immediately after Ready while the user is still
                     // speaking their first ~250 ms syllable.
                     eng.warmup();
                 }
             }
-            InboundHostFrame::Control(HostMsg::AudioChunk) => {}
             InboundHostFrame::Pcm(mut samples) => {
-                // Capture `control_gen` BEFORE draining `rx`: if any `Flush`/`Cancel` arrived prior
-                // to this snapshot, it is guaranteed to be observed in `rx.try_recv()` below; if
-                // one arrives afterward, `PreviewCancel::is_cancelled()` aborts the preview
-                // mid-decode.
+                // Capture `control_gen` BEFORE draining `rx`: if any `Init`/`Flush`/`Cancel`
+                // arrived prior to this snapshot, it is guaranteed to be observed in
+                // `rx.try_recv()` below; if one arrives afterward, `PreviewCancel::is_cancelled()`
+                // aborts the preview mid-decode.
                 let snap_gen = control_gen.load(Ordering::Acquire);
                 // Drain any additional queued PCM chunks so preview always reflects the freshest
-                // audio without falling behind on long dictations.
-                let mut pending_control: Option<HostMsg> = None;
+                // audio without falling behind on long dictations; stash any trailing control frame
+                // into `pending_frame` so it is ALWAYS dispatched cleanly on the next iteration!
                 while let Ok(Ok(next)) = rx.try_recv() {
                     match next {
                         InboundHostFrame::Pcm(more) => samples.extend_from_slice(&more),
                         InboundHostFrame::Control(c) => {
-                            pending_control = Some(c);
+                            pending_frame = Some(InboundHostFrame::Control(c));
                             break;
                         }
                         InboundHostFrame::Eof => return Ok(()),
@@ -1788,15 +1805,21 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                                 } else {
                                                     repair_doubled_char_hallucination(draft, body)
                                                 };
-                                            clean_deliver_residual_artifacts(&safe_body)
+                                            clean_deliver_residual_artifacts(
+                                                &utt.pack_rag.apply_exact_phonetic_repairs(
+                                                    &safe_body,
+                                                ),
+                                            )
                                         }
                                         DeliverAction::Noop if should_allow_noop(draft) => {
                                             String::new()
                                         }
                                         DeliverAction::Noop => clean_deliver_residual_artifacts(
-                                            &clean_transcript_with_style(
-                                                draft,
-                                                VoiceOutputStyle::LightClean,
+                                            &utt.pack_rag.apply_exact_phonetic_repairs(
+                                                &clean_transcript_with_style(
+                                                    draft,
+                                                    VoiceOutputStyle::LightClean,
+                                                ),
                                             ),
                                         ),
                                     }
@@ -1809,7 +1832,10 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                             if !cleaned.is_empty() {
                                 write_json_frame(
                                     &mut stdout,
-                                    &WorkerMsg::CommitSegment { text: cleaned },
+                                    &WorkerMsg::CommitSegment {
+                                        session_id: utt.session_id,
+                                        text: cleaned,
+                                    },
                                 )?;
                             }
                         }
@@ -1824,13 +1850,13 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                     }
 
                     // Emit incremental streaming preview when live_preview is enabled and no
-                    // Flush/Cancel arrived yet.
+                    // control frame (`Init`/`Flush`/`Cancel`) arrived yet.
                     let min_required_samples = if utt.last_preview_samples == 0 {
                         FIRST_PREVIEW_MIN_SAMPLES
                     } else {
                         utt.last_preview_samples + STREAM_MIN_NEW_SAMPLES
                     };
-                    if pending_control.is_none()
+                    if pending_frame.is_none()
                         && utt.live_preview
                         && utt.active_pcm.len() >= min_required_samples
                         && utt.last_preview_at.elapsed() >= STREAM_PREVIEW_INTERVAL
@@ -1886,6 +1912,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                         write_json_frame(
                                             &mut stdout,
                                             &WorkerMsg::Partial {
+                                                session_id: utt.session_id,
                                                 text: combined,
                                                 replace_prev,
                                             },
@@ -1897,24 +1924,12 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                 write_json_frame(
                                     &mut stdout,
                                     &WorkerMsg::Error {
+                                        session_id: utt.session_id,
                                         message: e.to_string(),
                                     },
                                 )?;
                             }
                         }
-                    }
-                }
-
-                if let Some(ctrl) = pending_control {
-                    match ctrl {
-                        HostMsg::Flush => {
-                            finish_utterance(engine.as_ref(), current.take(), &mut stdout)?;
-                        }
-                        HostMsg::Cancel => {
-                            current = None;
-                        }
-                        HostMsg::Shutdown => break,
-                        HostMsg::Init { .. } | HostMsg::AudioChunk => {}
                     }
                 }
             }
@@ -1936,6 +1951,7 @@ fn finish_utterance<W: io::Write>(
         write_json_frame(
             stdout,
             &WorkerMsg::Final {
+                session_id: 0,
                 text: String::new(),
                 replace_prev: false,
                 noop: false,
@@ -1948,6 +1964,7 @@ fn finish_utterance<W: io::Write>(
         write_json_frame(
             stdout,
             &WorkerMsg::Error {
+                session_id: utt.session_id,
                 message: "voice model is not loaded".into(),
             },
         )?;
@@ -1981,6 +1998,7 @@ fn finish_utterance_inner<W: io::Write>(
         write_json_frame(
             stdout,
             &WorkerMsg::Final {
+                session_id: utt.session_id,
                 text: clean_transcript_with_style(&utt.committed_prefix, utt.output_style),
                 replace_prev: false,
                 noop: false,
@@ -1996,11 +2014,9 @@ fn finish_utterance_inner<W: io::Write>(
     }
 
     // WhisperX-inspired VAD silence compression: only rewrite `final_pcm` (and invalidate cached
-    // acoustic windows) when the utterance actually contained >= 4.0 s of dead room air. Normal
-    // 0.5–1.5 s thinking pauses keep 100% of `stream_cache` (`cached_window_feats` +
-    // `stable_prefix_ids` + `prev_out_ids`) hot, eliminating 2x–3x cold re-encode stalls on key-up;
-    // even when extreme dead air is compressed, `prev_out_ids` is retained for zero-loss
-    // speculative verification.
+    // acoustic windows) when the utterance actually contained >= 4.0 s of dead room air. When
+    // debug WAV saving is off (production default), reuse `utt.active_pcm` in place without
+    // cloning up to 2.3 MB of PCM samples!
     let mut final_pcm = if utt.active_pcm.len() > SAMPLE_RATE * 6 {
         let compressed = compress_long_silences(&utt.active_pcm);
         if compressed.len() + SAMPLE_RATE * 4 <= utt.active_pcm.len()
@@ -2008,11 +2024,15 @@ fn finish_utterance_inner<W: io::Write>(
         {
             utt.stream_cache.reset_audio_keep_draft();
             compressed
-        } else {
+        } else if wav_path.is_some() {
             utt.active_pcm.clone()
+        } else {
+            std::mem::take(&mut utt.active_pcm)
         }
-    } else {
+    } else if wav_path.is_some() {
         utt.active_pcm.clone()
+    } else {
+        std::mem::take(&mut utt.active_pcm)
     };
     // Pad 200 ms of trailing silence for clean end-of-utterance punctuation.
     final_pcm.resize(final_pcm.len() + SAMPLE_RATE / 5, 0.0);
@@ -2047,6 +2067,7 @@ fn finish_utterance_inner<W: io::Write>(
                     write_json_frame(
                         stdout,
                         &WorkerMsg::Final {
+                            session_id: utt.session_id,
                             text: String::new(),
                             replace_prev: false,
                             noop: false,
@@ -2191,13 +2212,13 @@ fn finish_utterance_inner<W: io::Write>(
                         DeliverAction::Noop => {
                             noop_guarded = true;
                             guard_reason = "stray_noop";
-                            let pg =
-                                clean_transcript_with_style(&draft, VoiceOutputStyle::LightClean);
+                            let pg = utt.pack_rag.apply_exact_phonetic_repairs(
+                                &clean_transcript_with_style(&draft, VoiceOutputStyle::LightClean),
+                            );
                             post_guard_text.clone_from(&pg);
                             (clean_deliver_residual_artifacts(&pg), false, false)
                         }
                     };
-                let text = collapse_impossible_double_punctuation(&text);
                 let scaffold_changed = !post_guard_text.is_empty() && post_guard_text != text;
                 let stage_trace = serde_json::json!({
                     "guard_reason": guard_reason,
@@ -2209,6 +2230,7 @@ fn finish_utterance_inner<W: io::Write>(
                 write_json_frame(
                     stdout,
                     &WorkerMsg::Final {
+                        session_id: utt.session_id,
                         text,
                         replace_prev,
                         noop,
@@ -2231,6 +2253,7 @@ fn finish_utterance_inner<W: io::Write>(
                 write_json_frame(
                     stdout,
                     &WorkerMsg::Error {
+                        session_id: utt.session_id,
                         message: e.to_string(),
                     },
                 )?;
@@ -2256,6 +2279,7 @@ fn finish_utterance_inner<W: io::Write>(
             write_json_frame(
                 stdout,
                 &WorkerMsg::Final {
+                    session_id: utt.session_id,
                     text: combined,
                     replace_prev,
                     noop: false,
@@ -2274,6 +2298,7 @@ fn finish_utterance_inner<W: io::Write>(
             write_json_frame(
                 stdout,
                 &WorkerMsg::Error {
+                    session_id: utt.session_id,
                     message: e.to_string(),
                 },
             )?;
@@ -2289,6 +2314,7 @@ mod tests {
     #[test]
     fn effective_prompt_formats_prev_and_bias_cleanly() {
         let utt = ActiveUtterance::new(
+            1,
             "基座, Fn",
             "一直摁住F1的。",
             true,

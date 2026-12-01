@@ -118,6 +118,14 @@ pub trait NeuralReranker: std::fmt::Debug + Send + Sync {
     ) -> Vec<f32> {
         self.score_open_prefix_batch(left_context, app_bundle_id, candidates)
     }
+
+    /// Returns `true` if [`Self::score_batch`] actively reranks completed candidates during
+    /// [`LatticeDecoder::decode_with_context`]. Prefix-only adapters (when Stage-2 runs
+    /// asynchronously in the caller) should return `false` so incremental prefix caching stays
+    /// enabled and the full 20-candidate overflow pool is preserved.
+    fn supports_final_rerank(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -331,8 +339,12 @@ impl LatticeDecoder {
         // Reuse prefix lattice edges & beam states when monotonically appending to a cached long
         // sentence with identical context/settings!
         // Another key can change admissible Shuangpin abbreviations at the very start.
+        let has_final_reranker = self
+            .reranker
+            .as_ref()
+            .is_some_and(|r| r.supports_final_rerank());
         let can_reuse = ctx.scheme == ShuangpinScheme::Full
-            && self.reranker.is_none()
+            && !has_final_reranker
             && !cache.raw_input.is_empty()
             && raw_input.len() > cache.raw_input.len()
             && raw_input.starts_with(&cache.raw_input)
@@ -384,7 +396,7 @@ impl LatticeDecoder {
         };
 
         let checkpoints = select_neural_checkpoints(n);
-        let mut next_cp_idx = 0usize;
+        let mut next_cp_idx = checkpoints.partition_point(|&cp| cp < reuse_until);
 
         let (seed_prev_content, seed_last_word) = extract_context_anchors(ctx.left_context);
         let (mut nodes, mut beams) = if reuse_until > 0 && cache.beams.len() > reuse_until {
@@ -648,7 +660,7 @@ impl LatticeDecoder {
         );
 
         // Persist cache for incremental appending on the next keystroke!
-        if ctx.scheme == ShuangpinScheme::Full && self.reranker.is_none() && n >= 8 {
+        if ctx.scheme == ShuangpinScheme::Full && !has_final_reranker && n >= 8 {
             cache.raw_input.clear();
             cache.raw_input.push_str(raw_input);
             cache.left_context.clear();
@@ -915,8 +927,14 @@ impl LatticeDecoder {
         full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
         full_candidates.truncate(36);
 
-        if let Some(reranker) = &self.reranker {
-            let contextual_single_syl = is_single_syllable_input && has_left_ctx;
+        let has_final_reranker = self
+            .reranker
+            .as_ref()
+            .is_some_and(|r| r.supports_final_rerank());
+        let contextual_single_syl = is_single_syllable_input && has_left_ctx;
+        if let Some(reranker) = &self.reranker
+            && (has_final_reranker || contextual_single_syl)
+        {
             let best_non_comp = full_candidates
                 .iter()
                 .find(|c| c.kind != MatchKind::Completion)
@@ -1050,10 +1068,10 @@ impl LatticeDecoder {
             };
             if full_candidates.len() > keep_full {
                 overflow_full = full_candidates.split_off(keep_full);
-                // When Stage-2 runs asynchronously in `ChimeEngine` (`self.reranker.is_none()`),
+                // When Stage-2 runs asynchronously in `ChimeEngine` (`!has_final_reranker`),
                 // keep up to 20 overflow full-span candidates so async neural reranking evaluates
                 // the exact same top-22 pool as synchronous `LatticeDecoder` before re-capping.
-                let overflow_cap = if self.reranker.is_none() { 20 } else { 6 };
+                let overflow_cap = if has_final_reranker { 6 } else { 20 };
                 overflow_full.truncate(overflow_cap);
             }
         }
@@ -2377,6 +2395,10 @@ fn is_numeral_or_dem_classifier(word: &str) -> bool {
     let (Some(c1), Some(c2), None) = (chars.next(), chars.next(), chars.next()) else {
         return false;
     };
+    is_numeral_or_dem_classifier_chars(c1, c2)
+}
+
+fn is_numeral_or_dem_classifier_chars(c1: char, c2: char) -> bool {
     matches!(
         c1,
         '一' | '二'
@@ -2778,11 +2800,12 @@ fn prosodic_clitic_cohesion(
         return 0.36;
     }
     // 3. Numeral / demonstrative + classifier (`三碗`, `两块`, `这把`, `这朵`, `哪位`)
-    if prev_len == 1 && next_word.chars().count() == 1 {
-        let mut combined = String::with_capacity(prev_word.len() + next_word.len());
-        combined.push_str(prev_word);
-        combined.push_str(next_word);
-        if is_numeral_or_dem_classifier(&combined) {
+    if prev_len == 1 {
+        let mut next_chars = next_word.chars();
+        if let (Some(c1), Some(c2), None) =
+            (prev_word.chars().next(), next_chars.next(), next_chars.next())
+            && is_numeral_or_dem_classifier_chars(c1, c2)
+        {
             return 0.38;
         }
     }

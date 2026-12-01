@@ -95,22 +95,27 @@ impl CompactVocab {
     /// Greedy longest-match subword/character tokenizer over `text` (up to 6-char pieces).
     #[must_use]
     pub fn encode(&self, text: &str, prepend_bos: bool) -> Vec<u32> {
-        let mut ids = Vec::with_capacity(text.chars().count() + usize::from(prepend_bos));
+        let mut char_bounds: smallvec::SmallVec<[(usize, char); 64]> =
+            text.char_indices().collect();
+        let n_chars = char_bounds.len();
+        let mut ids = Vec::with_capacity(n_chars + usize::from(prepend_bos));
         if prepend_bos {
             ids.push(self.bos_token);
         }
-        let chars: Vec<char> = text.chars().collect();
+        // Append sentinel end-of-string byte offset for branch-free slicing `&text[b0..b1]`.
+        char_bounds.push((text.len(), '\0'));
         let mut i = 0usize;
-        while i < chars.len() {
-            if chars[i].is_whitespace() {
+        while i < n_chars {
+            if char_bounds[i].1.is_whitespace() {
                 i += 1;
                 continue;
             }
-            let max_span = (chars.len() - i).min(6);
+            let b_start = char_bounds[i].0;
+            let max_span = (n_chars - i).min(6);
             let mut matched = None;
             for span in (1..=max_span).rev() {
-                let piece: String = chars[i..i + span].iter().collect();
-                if let Some(&id) = self.pieces.get(&piece) {
+                let b_end = char_bounds[i + span].0;
+                if let Some(&id) = self.pieces.get(&text[b_start..b_end]) {
                     matched = Some((id, span));
                     break;
                 }
