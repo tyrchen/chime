@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod deliver_hygiene;
 mod error;
 mod mel;
 mod model;

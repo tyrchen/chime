@@ -4,6 +4,8 @@
 //! lookup + projection, pre-allocated [`ChunkedKvCache`], and `mlx.metallib` discovery so both the
 //! Pinyin and Voice engines share one zero-duplication, batched-eval Metal kernel layer.
 
+mod bpe;
+mod eagle;
 mod embedding;
 mod kv_cache;
 mod linear;
@@ -12,6 +14,8 @@ use std::{collections::HashMap, hash::BuildHasher, path::Path};
 
 use mlx_rs::{Array, transforms::eval};
 
+pub use bpe::{ByteLevelBpe, build_gpt2_byte_encoder, pretokenize_qwen3};
+pub use eagle::{EagleBackboneShape, EagleConfig, EagleDraftHead, EagleKvState};
 pub use embedding::Embedding;
 pub use kv_cache::ChunkedKvCache;
 pub use linear::{Linear, LoraOverlay, QuantConfig};

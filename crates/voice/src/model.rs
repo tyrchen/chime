@@ -11,8 +11,8 @@ use std::{
 };
 
 use chime_mlx::{
-    ChunkedKvCache as KvCache, Embedding, Linear, LoraOverlay, QuantConfig, configure_metallib,
-    eval_batch, take_tensor,
+    ChunkedKvCache as KvCache, EagleBackboneShape, EagleDraftHead, EagleKvState, Embedding, Linear,
+    LoraOverlay, QuantConfig, configure_metallib, eval_batch, take_tensor,
 };
 use mlx_rs::{
     Array, Dtype,
@@ -474,6 +474,7 @@ pub struct Qwen3AsrEngine {
     embed: Embedding,
     decoder_layers: Vec<DecoderLayer>,
     final_norm: Array,
+    eagle: Option<EagleDraftHead>,
     active_lora_count: usize,
     model_version: String,
 }
@@ -643,6 +644,8 @@ impl Qwen3AsrEngine {
 
         let pos_emb = build_sinusoidal_pos_emb(cfg.audio.max_source_positions, cfg.audio.d_model)?;
 
+        let eagle = load_optional_eagle_draft(dir, &cfg)?;
+
         Ok(Self {
             cfg,
             mel,
@@ -659,9 +662,16 @@ impl Qwen3AsrEngine {
             embed,
             decoder_layers,
             final_norm,
+            eagle,
             active_lora_count,
             model_version,
         })
+    }
+
+    /// Returns `true` when an optional 1L/2L `EAGLE-3` speculative draft head is mounted.
+    #[must_use]
+    pub const fn has_eagle_drafter(&self) -> bool {
+        self.eagle.is_some()
     }
 
     /// Returns the loaded voice pack version stamp (e.g. `wave9-a8e8d4@fb1977f5`, plus any active
@@ -1350,7 +1360,6 @@ impl Qwen3AsrEngine {
         Ok((ids, hit_loop))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn decode_greedy_from_embeds_inner(
         &self,
         x: &Array,
@@ -1366,129 +1375,73 @@ impl Qwen3AsrEngine {
         let mut caches: Vec<KvCache> = (0..n_layers).map(|_| KvCache::new()).collect();
         let mut offset: i32 = 0;
 
-        // Prefill (including any agreed stable prefix tokens) and obtain token 0.
-        let mut cur_tok = self.decoder_step(x, &mut caches, &mut offset)?;
         let total_cap = forced_prefix.len().saturating_add(max_tokens);
         let mut out_ids = Vec::with_capacity(forced_prefix.len() + max_tokens.min(256));
         out_ids.extend_from_slice(forced_prefix);
         let mut hit_repetition_loop = false;
 
-        // Zero-loss speculative prefix verification on final flush (`verify_draft` from the most
-        // recent streaming preview): verifies up to 31 preview tokens per parallel Metal forward
-        // pass with O(1) `KvCache` truncation on the first divergence, yielding 100% bit-exact
-        // greedy output before handing any remaining tail tokens to double-buffered decoding.
+        // Prefill (including any agreed stable prefix tokens) and obtain token 0.
+        let use_eagle = verify_draft.is_empty() && self.eagle.is_some();
+        let (mut cur_tok, prefill_normed_h) = if use_eagle {
+            let (tok, normed_h) = self.decoder_prefill_with_hidden(x, &mut caches, &mut offset)?;
+            (tok, Some(normed_h))
+        } else {
+            (self.decoder_step(x, &mut caches, &mut offset)?, None)
+        };
+
+        // 1. Zero-loss speculative verification via unified `SpeculativeDrafter` trait:
+        //    - Final flush with preview (`!verify_draft.is_empty()`): `PreviewVerifyDrafter`.
+        //    - Pass 1 with mounted v0.24 `EAGLE-3 2L` draft head: `EagleVoiceDrafter` (`K = 4`).
         if !verify_draft.is_empty() && out_ids.len() < total_cap {
-            let mut next_tok = cur_tok.item_cast::<i32>();
-            let mut vpos: usize = 0;
-            let mut stopped = false;
-
-            while vpos < verify_draft.len() && out_ids.len() < total_cap {
-                if self.cfg.eos_token_ids.contains(&next_tok) {
-                    stopped = true;
-                    break;
-                }
-                if next_tok != verify_draft[vpos] {
-                    break;
-                }
-                let rem_after = verify_draft.len().saturating_sub(vpos + 1);
-                let room_after = total_cap.saturating_sub(out_ids.len() + 1);
-                let k = rem_after.min(room_after).min(MAX_SPEC_DRAFT);
-                if k == 0 {
-                    break;
-                }
-
-                out_ids.push(next_tok);
-                if let Some(trimmed_len) = detect_repetition_loop(&out_ids) {
-                    out_ids.truncate(trimmed_len);
-                    hit_repetition_loop = true;
-                    stopped = true;
-                    break;
-                }
-
-                let draft_slice = &verify_draft[(vpos + 1)..(vpos + 1 + k)];
-                let step_ids = pack_spec_verify_ids(next_tok, draft_slice);
-                let base_offset = offset;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                let id_arr = Array::from_slice(&step_ids, &[step_ids.len() as i32]);
-                let emb = self.embed.lookup_ids(&id_arr)?;
-                let es = emb.shape();
-                let step_in = emb
-                    .reshape(&[1, es[0], es[1]])
-                    .map_err(|e| VoiceError::Mlx(format!("asr spec embed reshape failed: {e}")))?;
-
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                let valid_len = (k + 1) as i32;
-                let preds_arr =
-                    self.decoder_verify_tokens(&step_in, valid_len, &mut caches, &mut offset)?;
-                eval([&preds_arr])
-                    .map_err(|e| VoiceError::Mlx(format!("asr spec verify eval failed: {e}")))?;
-                let preds: Vec<i32> = preds_arr.as_slice::<i32>().to_vec();
-
-                let mut matched_all = true;
-                for (j, &expected_tok) in draft_slice.iter().enumerate() {
-                    let cand = preds[j];
-                    if self.cfg.eos_token_ids.contains(&cand) {
-                        stopped = true;
-                        matched_all = false;
-                        break;
-                    }
-                    if cand == expected_tok {
-                        out_ids.push(cand);
-                        if let Some(trimmed_len) = detect_repetition_loop(&out_ids) {
-                            out_ids.truncate(trimmed_len);
-                            hit_repetition_loop = true;
-                            stopped = true;
-                            matched_all = false;
-                            break;
-                        }
-                        if out_ids.len() >= total_cap {
-                            stopped = true;
-                            matched_all = false;
-                            break;
-                        }
-                    } else {
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                        let valid_offset = base_offset + (j as i32) + 1;
-                        offset = valid_offset;
-                        for c in &mut caches {
-                            c.truncate(valid_offset);
-                        }
-                        next_tok = cand;
-                        matched_all = false;
-                        break;
-                    }
-                }
-                if stopped {
-                    break;
-                }
-                if matched_all {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                    let valid_offset = base_offset + (k as i32) + 1;
-                    if offset != valid_offset {
-                        offset = valid_offset;
-                        for c in &mut caches {
-                            c.truncate(valid_offset);
-                        }
-                    }
-                    vpos += 1 + k;
-                    next_tok = preds[k];
-                } else {
-                    break;
-                }
+            let mut drafter = PreviewVerifyDrafter::new(verify_draft);
+            let next_tok = cur_tok.item_cast::<i32>();
+            let outcome = self.run_speculative_verify_loop(
+                &mut drafter,
+                next_tok,
+                &mut out_ids,
+                total_cap,
+                &mut caches,
+                &mut offset,
+                cancel,
+            )?;
+            hit_repetition_loop |= outcome.hit_repetition_loop;
+            if outcome.cancelled {
+                return Ok((Vec::new(), false, true));
             }
-
-            if stopped || out_ids.len() >= total_cap || self.cfg.eos_token_ids.contains(&next_tok) {
+            if outcome.stopped
+                || out_ids.len() >= total_cap
+                || self.cfg.eos_token_ids.contains(&outcome.next_tok)
+            {
                 return Ok((out_ids, hit_repetition_loop, false));
             }
-            cur_tok = Array::from_int(next_tok);
+            cur_tok = Array::from_int(outcome.next_tok);
+        } else if let (Some(eagle), Some(normed_prefill)) = (self.eagle.as_ref(), prefill_normed_h)
+            && out_ids.len() < total_cap
+        {
+            let next_tok = cur_tok.item_cast::<i32>();
+            if self.cfg.eos_token_ids.contains(&next_tok) {
+                return Ok((out_ids, false, false));
+            }
+            let mut drafter =
+                EagleVoiceDrafter::new(self, eagle, normed_prefill, x, next_tok)?;
+            let outcome = self.run_speculative_verify_loop(
+                &mut drafter,
+                next_tok,
+                &mut out_ids,
+                total_cap,
+                &mut caches,
+                &mut offset,
+                cancel,
+            )?;
+            return Ok((out_ids, outcome.hit_repetition_loop, outcome.cancelled));
         } else {
             async_eval([&cur_tok])
                 .map_err(|e| VoiceError::Mlx(format!("prefill async_eval failed: {e}")))?;
         }
 
-        // Double-buffered async pipelining: enqueue step `t+1` directly from the symbolic
-        // `cur_tok` Array BEFORE synchronizing `cur_tok.item_cast::<i32>()`, overlapping 28-layer
-        // CPU graph construction 100% with Metal GPU execution.
+        // 2. Double-buffered async pipelining for remaining tail tokens: enqueue step `t+1`
+        // directly from the symbolic `cur_tok` Array BEFORE synchronizing `item_cast::<i32>()`,
+        // overlapping 28-layer CPU graph construction 100% with Metal GPU execution.
         let remaining_steps = total_cap.saturating_sub(out_ids.len());
         for step in 0..remaining_steps {
             if cancel.is_some_and(PreviewCancel::is_cancelled) {
@@ -1530,11 +1483,7 @@ impl Qwen3AsrEngine {
     }
 
     /// Zero-weight Cursor-Guided Prompt-Lookup Speculative Decoding (`PLD`) for Pass 2
-    /// `mode: deliver`: exploits the 75-95% monotonic contiguous token overlap between
-    /// `(prev, draft)` and the polished output to verify up to `K = 31` copied draft tokens in a
-    /// single Metal forward pass (`L = 16` or `L = 32` fixed warp-aligned buckets) with O(1)
-    /// `KvCache` rewind. Guaranteed 100% mathematically bit-exact with greedy decoding.
-    #[allow(clippy::too_many_lines)]
+    /// `mode: deliver`, powered by the unified [`SpeculativeDrafter`] verification loop.
     fn decode_speculative_from_embeds(
         &self,
         x: &Array,
@@ -1546,198 +1495,155 @@ impl Qwen3AsrEngine {
         let mut caches: Vec<KvCache> = (0..n_layers).map(|_| KvCache::new()).collect();
         let mut offset: i32 = 0;
 
-        // Prefill prompt and obtain the exact greedy token 0.
         let first_tok = self.decoder_step(x, &mut caches, &mut offset)?;
-        let mut next_tok = first_tok.item_cast::<i32>();
-
+        let next_tok = first_tok.item_cast::<i32>();
         let mut out_ids = Vec::with_capacity(max_tokens.min(256));
-        let mut hit_repetition_loop = false;
-
-        // Track whether the model emitted `[REWRITE]` vs `[APPEND]` so prompt lookup prioritizes
-        // `prev_ids` on rewrites and `draft_ids` on appends, plus a monotonic cursor into the
-        // primary source so repeated particles (`的`, `，`) always match forward in sequence.
         let append_tag = self.tokenizer.encode_plain("[APPEND]");
         let rewrite_tag = self.tokenizer.encode_plain("[REWRITE]");
-        let mut is_rewrite = false;
-        let mut header_done = false;
-        let mut primary_cursor: usize = 0;
+        let mut drafter = PromptLookupDrafter::new(prev_ids, draft_ids, append_tag, rewrite_tag);
+        let outcome = self.run_speculative_verify_loop(
+            &mut drafter,
+            next_tok,
+            &mut out_ids,
+            max_tokens,
+            &mut caches,
+            &mut offset,
+            None,
+        )?;
+        Ok((out_ids, outcome.hit_repetition_loop))
+    }
 
-        while out_ids.len() < max_tokens {
-            if self.cfg.eos_token_ids.contains(&next_tok) {
-                break;
-            }
-            out_ids.push(next_tok);
-            if let Some(trimmed_len) = detect_repetition_loop(&out_ids) {
-                out_ids.truncate(trimmed_len);
-                hit_repetition_loop = true;
-                break;
-            }
-            if out_ids.len() >= max_tokens {
-                break;
-            }
+    /// Evaluates one packed verification batch `[anchor, spec_draft...]` through the 28-layer
+    /// decoder and returns `(greedy_preds, optional_normed_hidden)`.
+    fn eval_verify_batch(
+        &self,
+        anchor_tok: i32,
+        spec_draft: &[i32],
+        need_hidden: bool,
+        caches: &mut [KvCache],
+        offset: &mut i32,
+    ) -> Result<(Vec<i32>, Option<Array>), VoiceError> {
+        let step_ids = pack_spec_verify_ids(anchor_tok, spec_draft);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let id_arr = Array::from_slice(&step_ids, &[step_ids.len() as i32]);
+        let emb = self.embed.lookup_ids(&id_arr)?;
+        let es = emb.shape();
+        let step_in = emb
+            .reshape(&[1, es[0], es[1]])
+            .map_err(|e| VoiceError::Mlx(format!("spec embed reshape failed: {e}")))?;
 
-            let mut just_finished_header = false;
-            if !header_done {
-                if !append_tag.is_empty() && out_ids == append_tag {
-                    header_done = true;
-                    is_rewrite = false;
-                    just_finished_header = true;
-                    primary_cursor = 0;
-                } else if !rewrite_tag.is_empty() && out_ids == rewrite_tag {
-                    header_done = true;
-                    is_rewrite = true;
-                    just_finished_header = true;
-                    primary_cursor = 0;
-                } else if out_ids.len() >= append_tag.len().max(rewrite_tag.len()) + 2 {
-                    header_done = true;
-                }
-            }
-
-            let room = max_tokens.saturating_sub(out_ids.len() + 1);
-            let k_max = room.min(MAX_SPEC_DRAFT);
-            let mut matched_header_spec = false;
-            let (spec_draft, matched_end): (Vec<i32>, Option<usize>) = if k_max == 0 {
-                (Vec::new(), None)
-            } else if !header_done
-                && !append_tag.is_empty()
-                && out_ids.len() < append_tag.len()
-                && append_tag.starts_with(&out_ids)
-            {
-                // Speculate the remainder of `[APPEND]` plus leading `draft_ids` in the very first
-                // verification pass, eliminating 2–3 serial `L = 1` header steps on every
-                // utterance.
-                matched_header_spec = true;
-                let rem_hdr = &append_tag[out_ids.len()..];
-                let mut buf = Vec::with_capacity(k_max);
-                let hdr_take = rem_hdr.len().min(k_max);
-                buf.extend_from_slice(&rem_hdr[..hdr_take]);
-                let body_room = k_max.saturating_sub(buf.len());
-                buf.extend_from_slice(&draft_ids[..draft_ids.len().min(body_room)]);
-                (buf, None)
-            } else if !header_done
-                && !rewrite_tag.is_empty()
-                && out_ids.len() < rewrite_tag.len()
-                && rewrite_tag.starts_with(&out_ids)
-            {
-                matched_header_spec = true;
-                let rem_hdr = &rewrite_tag[out_ids.len()..];
-                let mut buf = Vec::with_capacity(k_max);
-                let hdr_take = rem_hdr.len().min(k_max);
-                buf.extend_from_slice(&rem_hdr[..hdr_take]);
-                let body_room = k_max.saturating_sub(buf.len());
-                let primary = if prev_ids.is_empty() {
-                    draft_ids
-                } else {
-                    prev_ids
-                };
-                buf.extend_from_slice(&primary[..primary.len().min(body_room)]);
-                (buf, None)
-            } else if just_finished_header {
-                let primary = if is_rewrite && !prev_ids.is_empty() {
-                    prev_ids
-                } else {
-                    draft_ids
-                };
-                let take = primary.len().min(k_max);
-                (primary[..take].to_vec(), Some(0))
-            } else {
-                let (primary, secondary) = if is_rewrite {
-                    (prev_ids, draft_ids)
-                } else {
-                    (draft_ids, prev_ids)
-                };
-                lookup_prompt_draft(primary, secondary, &out_ids, primary_cursor, k_max)
-            };
-
-            let k = spec_draft.len();
-            // Fixed warp-aligned bucket shapes (`L = 1`, `L = 16`, or `L = 32`) avoid Metal JIT
-            // kernel churn while verifying entire short drafts in 1 pass; `valid_len = k + 1`
-            // skips `lm_head` projection on any unused pad slots.
-            let step_ids = pack_spec_verify_ids(next_tok, &spec_draft);
-
-            let base_offset = offset;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let id_arr = Array::from_slice(&step_ids, &[step_ids.len() as i32]);
-            let emb = self.embed.lookup_ids(&id_arr)?;
-            let es = emb.shape();
-            let step_in = emb
-                .reshape(&[1, es[0], es[1]])
-                .map_err(|e| VoiceError::Mlx(format!("spec embed reshape failed: {e}")))?;
-
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let valid_len = (k + 1) as i32;
-            let preds_arr =
-                self.decoder_verify_tokens(&step_in, valid_len, &mut caches, &mut offset)?;
-            eval([&preds_arr])
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let valid_len = (spec_draft.len() + 1) as i32;
+        if need_hidden {
+            let (p, h) =
+                self.decoder_verify_tokens_with_hidden(&step_in, valid_len, caches, offset)?;
+            eval([&p, &h])
                 .map_err(|e| VoiceError::Mlx(format!("spec verify eval failed: {e}")))?;
-            let preds: Vec<i32> = preds_arr.as_slice::<i32>().to_vec();
+            Ok((p.as_slice::<i32>().to_vec(), Some(h)))
+        } else {
+            let p = self.decoder_verify_tokens(&step_in, valid_len, caches, offset)?;
+            eval([&p]).map_err(|e| VoiceError::Mlx(format!("spec verify eval failed: {e}")))?;
+            Ok((p.as_slice::<i32>().to_vec(), None))
+        }
+    }
+
+    /// Unified lossless speculative verification loop shared by [`PreviewVerifyDrafter`],
+    /// [`PromptLookupDrafter`], and [`EagleVoiceDrafter`].
+    #[allow(clippy::too_many_arguments)]
+    fn run_speculative_verify_loop<D: SpeculativeDrafter>(
+        &self,
+        drafter: &mut D,
+        mut next_tok: i32,
+        out_ids: &mut Vec<i32>,
+        total_cap: usize,
+        caches: &mut [KvCache],
+        offset: &mut i32,
+        cancel: Option<PreviewCancel<'_>>,
+    ) -> Result<SpecVerifyOutcome, VoiceError> {
+        while out_ids.len() < total_cap {
+            if cancel.is_some_and(PreviewCancel::is_cancelled) {
+                return Ok(SpecVerifyOutcome::cancelled(next_tok, false));
+            }
+            if self.cfg.eos_token_ids.contains(&next_tok) {
+                return Ok(SpecVerifyOutcome::stopped(next_tok, false));
+            }
+            if !drafter.can_accept_anchor(next_tok) {
+                return Ok(SpecVerifyOutcome::handoff(next_tok, false));
+            }
+
+            let room_after = total_cap.saturating_sub(out_ids.len() + 1);
+            let spec_draft = drafter.propose(out_ids, next_tok, room_after.min(MAX_SPEC_DRAFT))?;
+            if spec_draft.is_empty() && drafter.stop_when_empty() {
+                return Ok(SpecVerifyOutcome::handoff(next_tok, false));
+            }
+
+            out_ids.push(next_tok);
+            if let Some(trimmed_len) = detect_repetition_loop(out_ids) {
+                out_ids.truncate(trimmed_len);
+                return Ok(SpecVerifyOutcome::stopped(next_tok, true));
+            }
+            if out_ids.len() >= total_cap {
+                return Ok(SpecVerifyOutcome::stopped(next_tok, false));
+            }
+
+            let base_offset = *offset;
+            let (preds, hidden_opt) = self.eval_verify_batch(
+                next_tok,
+                &spec_draft,
+                drafter.needs_hidden(),
+                caches,
+                offset,
+            )?;
 
             let mut matched_all = true;
-            let mut accepted = 0_usize;
-            let mut stopped = false;
-            for j in 0..k {
+            let mut accepted = 0usize;
+            for (j, &expected_tok) in spec_draft.iter().enumerate() {
                 let cand = preds[j];
                 if self.cfg.eos_token_ids.contains(&cand) {
-                    stopped = true;
-                    break;
+                    return Ok(SpecVerifyOutcome::stopped(next_tok, false));
                 }
-                if cand == spec_draft[j] {
+                if cand == expected_tok {
                     out_ids.push(cand);
                     accepted += 1;
-                    if let Some(trimmed_len) = detect_repetition_loop(&out_ids) {
+                    if let Some(trimmed_len) = detect_repetition_loop(out_ids) {
                         out_ids.truncate(trimmed_len);
-                        hit_repetition_loop = true;
-                        stopped = true;
-                        break;
+                        return Ok(SpecVerifyOutcome::stopped(next_tok, true));
                     }
-                    if out_ids.len() >= max_tokens {
-                        stopped = true;
-                        break;
+                    if out_ids.len() >= total_cap {
+                        return Ok(SpecVerifyOutcome::stopped(next_tok, false));
                     }
                 } else {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                     let valid_offset = base_offset + (j as i32) + 1;
-                    offset = valid_offset;
-                    for c in &mut caches {
-                        c.truncate(valid_offset);
-                    }
+                    rewind_kv_caches(caches, offset, valid_offset);
                     next_tok = cand;
                     matched_all = false;
                     break;
                 }
             }
-            if matched_header_spec && !header_done {
-                if !append_tag.is_empty() && out_ids.starts_with(&append_tag) {
-                    header_done = true;
-                    is_rewrite = false;
-                    primary_cursor = out_ids.len() - append_tag.len();
-                } else if !rewrite_tag.is_empty() && out_ids.starts_with(&rewrite_tag) {
-                    header_done = true;
-                    is_rewrite = true;
-                    primary_cursor = out_ids.len() - rewrite_tag.len();
-                }
-            }
-            if let Some(start_pos) = matched_end
-                && accepted > 0
-            {
-                primary_cursor = start_pos + accepted;
-            }
-            if stopped {
-                break;
-            }
+
             if matched_all {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                let valid_offset = base_offset + (k as i32) + 1;
-                if offset != valid_offset {
-                    offset = valid_offset;
-                    for c in &mut caches {
-                        c.truncate(valid_offset);
-                    }
-                }
-                next_tok = preds[k];
+                let valid_offset = base_offset + (spec_draft.len() as i32) + 1;
+                rewind_kv_caches(caches, offset, valid_offset);
+                next_tok = preds[spec_draft.len()];
+            }
+
+            drafter.on_verify_result(
+                out_ids,
+                &spec_draft,
+                accepted,
+                matched_all,
+                next_tok,
+                hidden_opt.as_ref(),
+            )?;
+
+            if !matched_all && drafter.stop_on_mismatch() {
+                return Ok(SpecVerifyOutcome::handoff(next_tok, false));
             }
         }
-        Ok((out_ids, hit_repetition_loop))
+
+        Ok(SpecVerifyOutcome::stopped(next_tok, false))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1878,12 +1784,35 @@ impl Qwen3AsrEngine {
             .map_err(|e| VoiceError::Mlx(format!("slice last hidden failed: {e}")))?;
         let normed = rms_norm(&last_h, Some(&self.final_norm), eps)
             .map_err(|e| VoiceError::Mlx(format!("decoder final norm failed: {e}")))?;
-        let logits = self.embed.project_logits(&normed)?;
-        let tok = argmax_axis(&logits, -1, false)
+        self.project_argmax_scalar(&normed)
+    }
+
+    fn decoder_prefill_with_hidden(
+        &self,
+        inp: &Array,
+        caches: &mut [KvCache],
+        offset: &mut i32,
+    ) -> Result<(Array, Array), VoiceError> {
+        let l = inp.shape()[1];
+        let eps = self.cfg.text.rms_norm_eps;
+        let h = self.decoder_forward_hidden(inp, caches, offset)?;
+        let normed_all = rms_norm(&h, Some(&self.final_norm), eps)
+            .map_err(|e| VoiceError::Mlx(format!("decoder prefill norm failed: {e}")))?;
+        let last_normed = normed_all
+            .try_index((.., (l - 1)..l, ..))
+            .map_err(|e| VoiceError::Mlx(format!("slice prefill last norm failed: {e}")))?;
+        let tok = self.project_argmax_scalar(&last_normed)?;
+        eval([&tok, &normed_all])
+            .map_err(|e| VoiceError::Mlx(format!("prefill hidden eval failed: {e}")))?;
+        Ok((tok, normed_all))
+    }
+
+    fn project_argmax_scalar(&self, normed_last: &Array) -> Result<Array, VoiceError> {
+        let logits = self.embed.project_logits(normed_last)?;
+        argmax_axis(&logits, -1, false)
             .and_then(|a| a.reshape(&[]))
             .and_then(|a| a.as_dtype(Dtype::Int32))
-            .map_err(|e| VoiceError::Mlx(format!("argmax failed: {e}")))?;
-        Ok(tok)
+            .map_err(|e| VoiceError::Mlx(format!("argmax failed: {e}")))
     }
 
     fn decoder_verify_tokens(
@@ -1893,6 +1822,17 @@ impl Qwen3AsrEngine {
         caches: &mut [KvCache],
         offset: &mut i32,
     ) -> Result<Array, VoiceError> {
+        let (preds, _) = self.decoder_verify_tokens_with_hidden(inp, valid_len, caches, offset)?;
+        Ok(preds)
+    }
+
+    fn decoder_verify_tokens_with_hidden(
+        &self,
+        inp: &Array,
+        valid_len: i32,
+        caches: &mut [KvCache],
+        offset: &mut i32,
+    ) -> Result<(Array, Array), VoiceError> {
         let eps = self.cfg.text.rms_norm_eps;
         let h = self.decoder_forward_hidden(inp, caches, offset)?;
         let active_h = if valid_len < h.shape()[1] {
@@ -1904,10 +1844,469 @@ impl Qwen3AsrEngine {
         let normed = rms_norm(&active_h, Some(&self.final_norm), eps)
             .map_err(|e| VoiceError::Mlx(format!("decoder verify norm failed: {e}")))?;
         let logits = self.embed.project_logits(&normed)?;
-        argmax_axis(&logits, -1, false)
+        let preds = argmax_axis(&logits, -1, false)
             .and_then(|a| a.reshape(&[valid_len]))
             .and_then(|a| a.as_dtype(Dtype::Int32))
-            .map_err(|e| VoiceError::Mlx(format!("verify argmax failed: {e}")))
+            .map_err(|e| VoiceError::Mlx(format!("verify argmax failed: {e}")))?;
+        Ok((preds, normed))
+    }
+}
+
+/// Optional auto-loader for a 1L/2L `EAGLE-3` speculative draft head in `dir`.
+fn load_optional_eagle_draft(
+    dir: &Path,
+    cfg: &VoiceModelConfig,
+) -> Result<Option<EagleDraftHead>, VoiceError> {
+    let candidates = [
+        dir.join("eagle_draft_fp16.safetensors"),
+        dir.join("eagle_draft.safetensors"),
+    ];
+    let Some(st_path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return Ok(None);
+    };
+    let cfg_path = dir.join("eagle_config.json");
+    let backbone = EagleBackboneShape {
+        num_attention_heads: cfg.text.num_attention_heads,
+        num_key_value_heads: cfg.text.num_key_value_heads,
+        head_dim: cfg.text.head_dim,
+        rms_norm_eps: cfg.text.rms_norm_eps,
+        rope_theta: cfg.text.rope_theta,
+    };
+    let head = EagleDraftHead::load(
+        &st_path,
+        cfg_path.is_file().then_some(cfg_path.as_path()),
+        backbone,
+    )?;
+    Ok(Some(head))
+}
+
+fn rewind_kv_caches(caches: &mut [KvCache], offset: &mut i32, valid_offset: i32) {
+    if *offset != valid_offset {
+        *offset = valid_offset;
+        for c in caches {
+            c.truncate(valid_offset);
+        }
+    }
+}
+
+struct SpecVerifyOutcome {
+    next_tok: i32,
+    hit_repetition_loop: bool,
+    stopped: bool,
+    cancelled: bool,
+}
+
+impl SpecVerifyOutcome {
+    const fn stopped(next_tok: i32, hit_repetition_loop: bool) -> Self {
+        Self {
+            next_tok,
+            hit_repetition_loop,
+            stopped: true,
+            cancelled: false,
+        }
+    }
+
+    const fn handoff(next_tok: i32, hit_repetition_loop: bool) -> Self {
+        Self {
+            next_tok,
+            hit_repetition_loop,
+            stopped: false,
+            cancelled: false,
+        }
+    }
+
+    const fn cancelled(next_tok: i32, hit_repetition_loop: bool) -> Self {
+        Self {
+            next_tok,
+            hit_repetition_loop,
+            stopped: true,
+            cancelled: true,
+        }
+    }
+}
+
+/// Unified draft strategy for lossless speculative verification on Apple Silicon MLX.
+trait SpeculativeDrafter {
+    fn can_accept_anchor(&self, _next_tok: i32) -> bool {
+        true
+    }
+
+    fn stop_when_empty(&self) -> bool {
+        false
+    }
+
+    fn stop_on_mismatch(&self) -> bool {
+        false
+    }
+
+    fn needs_hidden(&self) -> bool {
+        false
+    }
+
+    fn propose(
+        &mut self,
+        out_ids: &[i32],
+        next_tok: i32,
+        max_draft: usize,
+    ) -> Result<Vec<i32>, VoiceError>;
+
+    fn on_verify_result(
+        &mut self,
+        out_ids: &[i32],
+        spec_draft: &[i32],
+        accepted: usize,
+        matched_all: bool,
+        next_tok: i32,
+        verified_hidden: Option<&Array>,
+    ) -> Result<(), VoiceError>;
+}
+
+/// Verifies the latest streaming preview continuation in parallel on final flush.
+struct PreviewVerifyDrafter<'a> {
+    verify_draft: &'a [i32],
+    vpos: usize,
+}
+
+impl<'a> PreviewVerifyDrafter<'a> {
+    const fn new(verify_draft: &'a [i32]) -> Self {
+        Self {
+            verify_draft,
+            vpos: 0,
+        }
+    }
+}
+
+impl SpeculativeDrafter for PreviewVerifyDrafter<'_> {
+    fn can_accept_anchor(&self, next_tok: i32) -> bool {
+        self.vpos < self.verify_draft.len() && self.verify_draft[self.vpos] == next_tok
+    }
+
+    fn stop_when_empty(&self) -> bool {
+        true
+    }
+
+    fn stop_on_mismatch(&self) -> bool {
+        true
+    }
+
+    fn propose(
+        &mut self,
+        _out_ids: &[i32],
+        _next_tok: i32,
+        max_draft: usize,
+    ) -> Result<Vec<i32>, VoiceError> {
+        let rem_after = self.verify_draft.len().saturating_sub(self.vpos + 1);
+        let k = rem_after.min(max_draft);
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self.verify_draft[(self.vpos + 1)..(self.vpos + 1 + k)].to_vec())
+    }
+
+    fn on_verify_result(
+        &mut self,
+        _out_ids: &[i32],
+        spec_draft: &[i32],
+        _accepted: usize,
+        matched_all: bool,
+        _next_tok: i32,
+        _verified_hidden: Option<&Array>,
+    ) -> Result<(), VoiceError> {
+        if matched_all {
+            self.vpos += 1 + spec_draft.len();
+        }
+        Ok(())
+    }
+}
+
+/// Cursor-guided Prompt-Lookup Speculative Drafter (`PLD`) for Pass 2 `mode: deliver`.
+struct PromptLookupDrafter<'a> {
+    prev_ids: &'a [i32],
+    draft_ids: &'a [i32],
+    append_tag: Vec<i32>,
+    rewrite_tag: Vec<i32>,
+    is_rewrite: bool,
+    header_done: bool,
+    primary_cursor: usize,
+    matched_header_spec: bool,
+    matched_end: Option<usize>,
+}
+
+impl<'a> PromptLookupDrafter<'a> {
+    const fn new(
+        prev_ids: &'a [i32],
+        draft_ids: &'a [i32],
+        append_tag: Vec<i32>,
+        rewrite_tag: Vec<i32>,
+    ) -> Self {
+        Self {
+            prev_ids,
+            draft_ids,
+            append_tag,
+            rewrite_tag,
+            is_rewrite: false,
+            header_done: false,
+            primary_cursor: 0,
+            matched_header_spec: false,
+            matched_end: None,
+        }
+    }
+}
+
+impl SpeculativeDrafter for PromptLookupDrafter<'_> {
+    fn propose(
+        &mut self,
+        out_ids: &[i32],
+        next_tok: i32,
+        max_draft: usize,
+    ) -> Result<Vec<i32>, VoiceError> {
+        let mut with_anchor = Vec::with_capacity(out_ids.len() + 1);
+        with_anchor.extend_from_slice(out_ids);
+        with_anchor.push(next_tok);
+
+        let mut just_finished_header = false;
+        if !self.header_done {
+            if !self.append_tag.is_empty() && with_anchor == self.append_tag {
+                self.header_done = true;
+                self.is_rewrite = false;
+                just_finished_header = true;
+                self.primary_cursor = 0;
+            } else if !self.rewrite_tag.is_empty() && with_anchor == self.rewrite_tag {
+                self.header_done = true;
+                self.is_rewrite = true;
+                just_finished_header = true;
+                self.primary_cursor = 0;
+            } else if with_anchor.len() >= self.append_tag.len().max(self.rewrite_tag.len()) + 2 {
+                self.header_done = true;
+            }
+        }
+
+        self.matched_header_spec = false;
+        self.matched_end = None;
+        if max_draft == 0 {
+            return Ok(Vec::new());
+        }
+
+        if !self.header_done
+            && !self.append_tag.is_empty()
+            && with_anchor.len() < self.append_tag.len()
+            && self.append_tag.starts_with(&with_anchor)
+        {
+            self.matched_header_spec = true;
+            let rem_hdr = &self.append_tag[with_anchor.len()..];
+            let mut buf = Vec::with_capacity(max_draft);
+            let hdr_take = rem_hdr.len().min(max_draft);
+            buf.extend_from_slice(&rem_hdr[..hdr_take]);
+            let body_room = max_draft.saturating_sub(buf.len());
+            buf.extend_from_slice(&self.draft_ids[..self.draft_ids.len().min(body_room)]);
+            return Ok(buf);
+        }
+
+        if !self.header_done
+            && !self.rewrite_tag.is_empty()
+            && with_anchor.len() < self.rewrite_tag.len()
+            && self.rewrite_tag.starts_with(&with_anchor)
+        {
+            self.matched_header_spec = true;
+            let rem_hdr = &self.rewrite_tag[with_anchor.len()..];
+            let mut buf = Vec::with_capacity(max_draft);
+            let hdr_take = rem_hdr.len().min(max_draft);
+            buf.extend_from_slice(&rem_hdr[..hdr_take]);
+            let body_room = max_draft.saturating_sub(buf.len());
+            let primary = if self.prev_ids.is_empty() {
+                self.draft_ids
+            } else {
+                self.prev_ids
+            };
+            buf.extend_from_slice(&primary[..primary.len().min(body_room)]);
+            return Ok(buf);
+        }
+
+        if just_finished_header {
+            let primary = if self.is_rewrite && !self.prev_ids.is_empty() {
+                self.prev_ids
+            } else {
+                self.draft_ids
+            };
+            let take = primary.len().min(max_draft);
+            self.matched_end = Some(0);
+            return Ok(primary[..take].to_vec());
+        }
+
+        let (primary, secondary) = if self.is_rewrite {
+            (self.prev_ids, self.draft_ids)
+        } else {
+            (self.draft_ids, self.prev_ids)
+        };
+        let (draft, matched_end) =
+            lookup_prompt_draft(primary, secondary, &with_anchor, self.primary_cursor, max_draft);
+        self.matched_end = matched_end;
+        Ok(draft)
+    }
+
+    fn on_verify_result(
+        &mut self,
+        out_ids: &[i32],
+        _spec_draft: &[i32],
+        accepted: usize,
+        _matched_all: bool,
+        _next_tok: i32,
+        _verified_hidden: Option<&Array>,
+    ) -> Result<(), VoiceError> {
+        if self.matched_header_spec && !self.header_done {
+            if !self.append_tag.is_empty() && out_ids.starts_with(&self.append_tag) {
+                self.header_done = true;
+                self.is_rewrite = false;
+                self.primary_cursor = out_ids.len() - self.append_tag.len();
+            } else if !self.rewrite_tag.is_empty() && out_ids.starts_with(&self.rewrite_tag) {
+                self.header_done = true;
+                self.is_rewrite = true;
+                self.primary_cursor = out_ids.len() - self.rewrite_tag.len();
+            }
+        }
+        if let Some(start_pos) = self.matched_end
+            && accepted > 0
+        {
+            self.primary_cursor = start_pos + accepted;
+        }
+        Ok(())
+    }
+}
+
+/// Number of tokens drafted per verification pass by [`EagleVoiceDrafter`] (`v0.24` 2L EAGLE-3
+/// achieves `2.744 tok/verify` at `K = 4`).
+const EAGLE_DRAFT_K: usize = 4;
+
+/// Lossless 1L/2L `EAGLE-3` speculative drafter for Pass 1 acoustic transcription powered by
+/// [`chime_mlx::EagleDraftHead`] with O(1) KV cache rewind on verification divergence.
+struct EagleVoiceDrafter<'a> {
+    engine: &'a Qwen3AsrEngine,
+    eagle: &'a EagleDraftHead,
+    kv: EagleKvState,
+    committed_kv_len: i32,
+    pending_h: Option<Array>,
+    pending_tok_emb: Option<Array>,
+}
+
+impl<'a> EagleVoiceDrafter<'a> {
+    fn new(
+        engine: &'a Qwen3AsrEngine,
+        eagle: &'a EagleDraftHead,
+        prefill_normed_h: Array,
+        prefill_embeds: &Array,
+        first_tok: i32,
+    ) -> Result<Self, VoiceError> {
+        let p_len = prefill_normed_h.shape()[1];
+        let first_arr = Array::from_slice(&[first_tok], &[1]);
+        let first_emb = engine.embed.lookup_ids(&first_arr)?;
+        let first_emb_3d = first_emb
+            .reshape(&[1, 1, first_emb.shape()[1]])
+            .map_err(|e| VoiceError::Mlx(format!("eagle first emb reshape failed: {e}")))?;
+
+        let shifted_emb = if p_len > 1 {
+            let tail = prefill_embeds
+                .try_index((.., 1..p_len, ..))
+                .map_err(|e| VoiceError::Mlx(format!("eagle prefill tail slice failed: {e}")))?;
+            let tail_cast = if tail.dtype() == first_emb_3d.dtype() {
+                tail
+            } else {
+                tail.as_dtype(first_emb_3d.dtype())
+                    .map_err(|e| VoiceError::Mlx(format!("eagle tail cast failed: {e}")))?
+            };
+            concatenate(&[&tail_cast, &first_emb_3d], 1)
+                .map_err(|e| VoiceError::Mlx(format!("eagle prefill concat failed: {e}")))?
+        } else {
+            first_emb_3d
+        };
+
+        Ok(Self {
+            engine,
+            eagle,
+            kv: eagle.new_kv_state(),
+            committed_kv_len: 0,
+            pending_h: Some(prefill_normed_h),
+            pending_tok_emb: Some(shifted_emb),
+        })
+    }
+}
+
+impl SpeculativeDrafter for EagleVoiceDrafter<'_> {
+    fn needs_hidden(&self) -> bool {
+        true
+    }
+
+    fn propose(
+        &mut self,
+        _out_ids: &[i32],
+        _next_tok: i32,
+        max_draft: usize,
+    ) -> Result<Vec<i32>, VoiceError> {
+        let k_target = max_draft.min(EAGLE_DRAFT_K);
+        if k_target == 0 {
+            return Ok(Vec::new());
+        }
+        let (Some(h_in), Some(e_in)) = (self.pending_h.take(), self.pending_tok_emb.take()) else {
+            return Ok(Vec::new());
+        };
+
+        // Sync EAGLE KV with all newly committed true backbone hidden states first.
+        let mut h_hat = self.eagle.step_draft(&h_in, &e_in, &mut self.kv)?;
+        self.committed_kv_len = self.kv.offset();
+
+        let mut draft = Vec::with_capacity(k_target);
+        for step in 0..k_target {
+            let tok_arr = self.engine.project_argmax_scalar(&h_hat)?;
+            eval([&tok_arr])
+                .map_err(|e| VoiceError::Mlx(format!("eagle draft argmax eval failed: {e}")))?;
+            let tid = tok_arr.item_cast::<i32>();
+            draft.push(tid);
+            if self.engine.cfg.eos_token_ids.contains(&tid) || step + 1 == k_target {
+                break;
+            }
+            let id_arr = Array::from_slice(&[tid], &[1]);
+            let emb = self.engine.embed.lookup_ids(&id_arr)?;
+            let emb_3d = emb
+                .reshape(&[1, 1, emb.shape()[1]])
+                .map_err(|e| VoiceError::Mlx(format!("eagle rollout emb reshape failed: {e}")))?;
+            h_hat = self.eagle.step_draft(&h_hat, &emb_3d, &mut self.kv)?;
+        }
+        Ok(draft)
+    }
+
+    fn on_verify_result(
+        &mut self,
+        _out_ids: &[i32],
+        spec_draft: &[i32],
+        accepted: usize,
+        _matched_all: bool,
+        next_tok: i32,
+        verified_hidden: Option<&Array>,
+    ) -> Result<(), VoiceError> {
+        // Rewind EAGLE KV back to last committed backbone position (O(1) buffer view).
+        self.kv.truncate(self.committed_kv_len);
+        let Some(vh) = verified_hidden else {
+            return Ok(());
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let keep_len = (accepted + 1) as i32;
+        let true_h = vh
+            .try_index((.., ..keep_len, ..))
+            .map_err(|e| VoiceError::Mlx(format!("eagle true_h slice failed: {e}")))?;
+
+        let mut true_toks = Vec::with_capacity(accepted + 1);
+        true_toks.extend_from_slice(&spec_draft[..accepted]);
+        true_toks.push(next_tok);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let id_arr = Array::from_slice(&true_toks, &[true_toks.len() as i32]);
+        let emb = self.engine.embed.lookup_ids(&id_arr)?;
+        let es = emb.shape();
+        let true_emb = emb
+            .reshape(&[1, es[0], es[1]])
+            .map_err(|e| VoiceError::Mlx(format!("eagle true_emb reshape failed: {e}")))?;
+
+        self.pending_h = Some(true_h);
+        self.pending_tok_emb = Some(true_emb);
+        Ok(())
     }
 }
 

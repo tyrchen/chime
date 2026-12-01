@@ -22,8 +22,8 @@ pub use crate::{
         apply_session_entity_bonus, decode_constrained_beam,
     },
     mlx_backend::{
-        EagleGhostHead, LoraMountSpec, LoraRouting, MlxBeamKv, MlxLoraAdapter, MlxPrefixCache,
-        MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
+        AttentionMask, EagleGhostHead, LoraMountSpec, LoraRouting, MlxBeamKv, MlxLoraAdapter,
+        MlxPrefixCache, MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
     },
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
