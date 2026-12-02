@@ -1346,4 +1346,3 @@ fn prune_sentence_fillers_with_lm(
     }
     current
 }
-

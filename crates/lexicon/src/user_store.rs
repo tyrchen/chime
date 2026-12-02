@@ -337,10 +337,11 @@ impl UserStore {
                 let next: String = row.get(1)?;
                 let c: u32 = row.get(2)?;
                 let ts: i64 = row.get(3)?;
-                self.user_bigrams
-                    .entry(prev)
-                    .or_default()
-                    .push((next, c, u64::try_from(ts).unwrap_or(0)));
+                self.user_bigrams.entry(prev).or_default().push((
+                    next,
+                    c,
+                    u64::try_from(ts).unwrap_or(0),
+                ));
             }
             for list in self.user_bigrams.values_mut() {
                 list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
@@ -389,24 +390,25 @@ impl UserStore {
         if reading.is_empty() || surface.is_empty() {
             return;
         }
-        let (new_weight, new_count) =
-            if let Some(entry) = self.habits.get_mut(&(reading, surface) as &dyn PairKeyRef) {
-                let decayed = Self::decay_weight(entry.weight, entry.last_used_epoch_secs, now_secs);
-                entry.weight = decayed + 1.0;
-                entry.last_used_epoch_secs = now_secs;
-                entry.commit_count = entry.commit_count.saturating_add(1);
-                (entry.weight, entry.commit_count)
-            } else {
-                self.habits.insert(
-                    PairKey(reading.to_string(), surface.to_string()),
-                    UserHabit {
-                        weight: 1.0,
-                        last_used_epoch_secs: now_secs,
-                        commit_count: 1,
-                    },
-                );
-                (1.0, 1)
-            };
+        let (new_weight, new_count) = if let Some(entry) =
+            self.habits.get_mut(&(reading, surface) as &dyn PairKeyRef)
+        {
+            let decayed = Self::decay_weight(entry.weight, entry.last_used_epoch_secs, now_secs);
+            entry.weight = decayed + 1.0;
+            entry.last_used_epoch_secs = now_secs;
+            entry.commit_count = entry.commit_count.saturating_add(1);
+            (entry.weight, entry.commit_count)
+        } else {
+            self.habits.insert(
+                PairKey(reading.to_string(), surface.to_string()),
+                UserHabit {
+                    weight: 1.0,
+                    last_used_epoch_secs: now_secs,
+                    commit_count: 1,
+                },
+            );
+            (1.0, 1)
+        };
 
         self.index_custom_phrase(reading, surface, new_weight);
 
@@ -482,9 +484,8 @@ impl UserStore {
                 list.retain(|(s, _)| s != surface);
             }
             if let Some(conn) = &self.conn
-                && let Ok(mut stmt) = conn.prepare_cached(
-                    "DELETE FROM user_habits WHERE reading = ?1 AND surface = ?2",
-                )
+                && let Ok(mut stmt) = conn
+                    .prepare_cached("DELETE FROM user_habits WHERE reading = ?1 AND surface = ?2")
             {
                 let _ = stmt.execute(params![reading, surface]);
             }
@@ -1205,7 +1206,11 @@ impl UserStore {
                          ON CONFLICT(app_bundle_id, surface) DO UPDATE SET
                            count = MAX(count, excluded.count)",
                     )?
-                    .execute(params![a.app_bundle_id, a.surface, merged_count])?;
+                    .execute(params![
+                        a.app_bundle_id,
+                        a.surface,
+                        merged_count
+                    ])?;
                 }
                 app_affinity_merged += 1;
             }

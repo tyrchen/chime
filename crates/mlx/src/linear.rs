@@ -151,7 +151,8 @@ impl Linear {
         }
     }
 
-    /// Appends references to this projection's backing arrays for single-barrier [`crate::eval_batch`].
+    /// Appends references to this projection's backing arrays for single-barrier
+    /// [`crate::eval_batch`].
     pub fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
         match self {
             Self::Dense { weight_t } => out.push(weight_t),

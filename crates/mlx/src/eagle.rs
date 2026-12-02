@@ -2,8 +2,8 @@
 //!
 //! Used by both:
 //! - `chime-neural` (`EagleGhostHead`: 1L & v0.24 2L Ghost-Tab phrase continuation), and
-//! - `chime-voice` (`EagleVoiceDrafter`: 1L & v0.24 2L `2.744 tok/verify` lossless speculative
-//!   Pass 1 / Pass 2 drafting).
+//! - `chime-voice` (`EagleVoiceDrafter`: 1L & v0.24 2L `2.744 tok/verify` lossless speculative Pass
+//!   1 / Pass 2 drafting).
 //!
 //! Tensor layout matches `tools/train_asr_eagle_draft.py::EagleASRDraftLayer::export_bundle`
 //! (`eagle.fc`, `eagle.{input_norm,q_proj,...}`, optional `eagle.extra_layers.{i}.*`, and
@@ -245,11 +245,13 @@ impl EagleDraftHead {
 
         let n_heads = mlx_dim(
             "eagle.num_attention_heads",
-            ecfg.num_attention_heads.unwrap_or(backbone.num_attention_heads),
+            ecfg.num_attention_heads
+                .unwrap_or(backbone.num_attention_heads),
         )?;
         let n_kv = mlx_dim(
             "eagle.num_key_value_heads",
-            ecfg.num_key_value_heads.unwrap_or(backbone.num_key_value_heads),
+            ecfg.num_key_value_heads
+                .unwrap_or(backbone.num_key_value_heads),
         )?;
         let head_dim = mlx_dim("eagle.head_dim", ecfg.head_dim.unwrap_or(backbone.head_dim))?;
         let inter_size = mlx_dim("eagle.inter_size", ecfg.inter_size)?;
@@ -367,7 +369,8 @@ impl EagleDraftHead {
                 .map_err(map_mlx_err)?;
             let after_attn = x.add(&layer.o_proj.forward(&attn)?).map_err(map_mlx_err)?;
 
-            let h2 = rms_norm(&after_attn, Some(&layer.post_norm), self.eps).map_err(map_mlx_err)?;
+            let h2 =
+                rms_norm(&after_attn, Some(&layer.post_norm), self.eps).map_err(map_mlx_err)?;
             let gu = layer.gate_up_proj.forward(&h2)?;
             let gate = silu(
                 &gu.try_index((.., .., ..self.inter_size))

@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use flume::{Receiver, Sender, Selector};
+use flume::{Receiver, Selector, Sender};
 use serde::Serialize;
 
 use crate::{

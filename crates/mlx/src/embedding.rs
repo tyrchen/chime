@@ -13,7 +13,8 @@ use crate::{Linear, MlxError, QuantConfig, map_mlx_err, take_tensor, transpose_2
 /// projection without duplicating weights in unified memory.
 #[derive(Debug, Clone)]
 pub enum Embedding {
-    /// Unquantized embedding matrix `[vocab_size, d_model]` (+ cached transpose for tied `lm_head`).
+    /// Unquantized embedding matrix `[vocab_size, d_model]` (+ cached transpose for tied
+    /// `lm_head`).
     Dense {
         /// `[vocab_size, d_model]`.
         weight: Array,
@@ -36,7 +37,8 @@ pub enum Embedding {
 }
 
 impl Embedding {
-    /// Loads a dense or quantized embedding table at `{prefix}.weight` (+ optional `.scales`/`.biases`).
+    /// Loads a dense or quantized embedding table at `{prefix}.weight` (+ optional
+    /// `.scales`/`.biases`).
     ///
     /// # Errors
     ///

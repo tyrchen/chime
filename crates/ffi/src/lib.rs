@@ -531,7 +531,11 @@ pub unsafe extern "C" fn chime_reload_user_habits(engine: *mut ChimeEngineHandle
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_get_config_json(engine: *mut ChimeEngineHandle) -> *mut c_char {
     // SAFETY: Caller contract.
-    unsafe { with_engine_ref(engine, std::ptr::null_mut(), |eng| encode_json(eng.config())) }
+    unsafe {
+        with_engine_ref(engine, std::ptr::null_mut(), |eng| {
+            encode_json(eng.config())
+        })
+    }
 }
 
 /// Updates and saves [`ChimeConfig`] from a JSON string emitted by the `SwiftUI` Settings window.
@@ -595,11 +599,8 @@ pub unsafe extern "C" fn chime_voice_bias_prompt(
             } else {
                 CStr::from_ptr(surrounding_text).to_string_lossy()
             };
-            let prompt = eng.voice_bias_prompt_with_context(
-                session_id,
-                &surrounding,
-                current_epoch_secs(),
-            );
+            let prompt =
+                eng.voice_bias_prompt_with_context(session_id, &surrounding, current_epoch_secs());
             to_c_string(&prompt)
         })
     }

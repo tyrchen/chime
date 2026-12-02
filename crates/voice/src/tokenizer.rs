@@ -40,7 +40,8 @@ impl Qwen3Tokenizer {
     /// Returns [`VoiceError::InvalidPack`] or [`VoiceError::Parse`] if files are missing or
     /// malformed.
     pub fn from_dir(dir: &Path) -> Result<Self, VoiceError> {
-        let bpe = ByteLevelBpe::from_dir(dir).map_err(|e| VoiceError::InvalidPack(e.to_string()))?;
+        let bpe =
+            ByteLevelBpe::from_dir(dir).map_err(|e| VoiceError::InvalidPack(e.to_string()))?;
 
         let mut special_tokens = HashMap::new();
         let mut special_ids = HashMap::new();

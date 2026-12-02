@@ -6,6 +6,16 @@
 
 mod linguistics;
 
+use std::collections::HashMap;
+
+use chime_lexicon::{Lexicon, UserStore, WordEntry};
+use chime_phonetics::{
+    CodeSwitchSignal, FuzzyConfig, ShuangpinScheme, SyllableId, classify_code_switch,
+    expand_shuangpin_initial, expand_shuangpin_pair, generate_typo_variants, lookup_syllable,
+};
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+
 pub use crate::linguistics::{
     apply_anti_jitter_freeze_window, apply_unmarked_pronoun_symmetry,
     promote_top_completion_into_bar,
@@ -18,16 +28,6 @@ use crate::linguistics::{
     merge_match_kind, promote_or_synthesize_pronoun_twin, prosodic_clitic_cohesion,
     select_neural_checkpoints, starts_with_tech_acronym_plus_pinyin, syntactic_transition_penalty,
 };
-
-use std::collections::HashMap;
-
-use chime_lexicon::{Lexicon, UserStore, WordEntry};
-use chime_phonetics::{
-    CodeSwitchSignal, FuzzyConfig, ShuangpinScheme, SyllableId, classify_code_switch,
-    expand_shuangpin_initial, expand_shuangpin_pair, generate_typo_variants, lookup_syllable,
-};
-use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 
 /// Provenance of a decoded candidate span, used for UI hints (e.g. subtle typo underline).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

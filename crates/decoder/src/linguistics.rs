@@ -684,9 +684,11 @@ pub(crate) fn prosodic_clitic_cohesion(
     // 3. Numeral / demonstrative + classifier (`三碗`, `两块`, `这把`, `这朵`, `哪位`)
     if prev_len == 1 {
         let mut next_chars = next_word.chars();
-        if let (Some(c1), Some(c2), None) =
-            (prev_word.chars().next(), next_chars.next(), next_chars.next())
-            && is_numeral_or_dem_classifier_chars(c1, c2)
+        if let (Some(c1), Some(c2), None) = (
+            prev_word.chars().next(),
+            next_chars.next(),
+            next_chars.next(),
+        ) && is_numeral_or_dem_classifier_chars(c1, c2)
         {
             return 0.38;
         }
@@ -912,4 +914,3 @@ pub fn apply_anti_jitter_freeze_window(
     }
     stabilized
 }
-

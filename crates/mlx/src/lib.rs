@@ -12,13 +12,12 @@ mod linear;
 
 use std::{collections::HashMap, hash::BuildHasher, path::Path};
 
-use mlx_rs::{Array, transforms::eval};
-
 pub use bpe::{ByteLevelBpe, build_gpt2_byte_encoder, pretokenize_qwen3};
 pub use eagle::{EagleBackboneShape, EagleConfig, EagleDraftHead, EagleKvState};
 pub use embedding::Embedding;
 pub use kv_cache::ChunkedKvCache;
 pub use linear::{Linear, LoraOverlay, QuantConfig};
+use mlx_rs::{Array, transforms::eval};
 
 /// Errors produced by shared `chime-mlx` Metal primitives.
 #[derive(Debug, thiserror::Error)]

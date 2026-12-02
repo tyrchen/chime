@@ -262,4 +262,3 @@ fn insert_f32_tensor(
     let bytes: Vec<u8> = values.iter().flat_map(|f| f.to_le_bytes()).collect();
     map.insert(name.to_string(), (shape, bytes));
 }
-

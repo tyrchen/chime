@@ -665,7 +665,12 @@ fn merge_rescue_out(
     if res_top_score > prev_top_score {
         primary_out.top_spike1 = rescue_out.top_spike1;
     }
-    merge_into_primary(env.left_context, beam_width, &mut primary_out.cands, rescue_out.cands);
+    merge_into_primary(
+        env.left_context,
+        beam_width,
+        &mut primary_out.cands,
+        rescue_out.cands,
+    );
 }
 
 fn make_resume_snapshot(
@@ -727,7 +732,12 @@ fn run_swap_repairs(
                 rc
             })
             .collect();
-        merge_into_primary(env.left_context, spec.out_beam, &mut primary_out.cands, adjusted);
+        merge_into_primary(
+            env.left_context,
+            spec.out_beam,
+            &mut primary_out.cands,
+            adjusted,
+        );
     }
 }
 

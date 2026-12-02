@@ -66,7 +66,8 @@ impl ByteLevelBpe {
         }
 
         // Assign sequential internal `u32` symbol IDs to all vocab tokens + any extra merge parts.
-        let mut sym_to_id_map: HashMap<String, u32> = HashMap::with_capacity(token_to_id.len() + 512);
+        let mut sym_to_id_map: HashMap<String, u32> =
+            HashMap::with_capacity(token_to_id.len() + 512);
         let mut sym_to_vocab_id: Vec<Option<u32>> = Vec::with_capacity(token_to_id.len() + 512);
         let mut sym_fallback_bytes: HashMap<u32, Box<[u8]>> = HashMap::new();
 
@@ -215,7 +216,12 @@ impl ByteLevelBpe {
             return;
         }
         syms.clear();
-        syms.extend(chunk.as_bytes().iter().map(|&b| self.byte_to_sym[usize::from(b)]));
+        syms.extend(
+            chunk
+                .as_bytes()
+                .iter()
+                .map(|&b| self.byte_to_sym[usize::from(b)]),
+        );
 
         while syms.len() >= 2 {
             let mut best_rank = u32::MAX;

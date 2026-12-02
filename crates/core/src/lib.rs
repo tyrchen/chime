@@ -37,6 +37,7 @@ use chime_phonetics::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::voice_bridge::find_phonetic_repair_span;
 pub use crate::{
     config::{
         CandidateLayout, ChimeConfig, ConfigError, EnglishToggleKey, ShiftCommitMode, VoiceConfig,
@@ -50,7 +51,6 @@ pub use crate::{
     punctuation::PunctuationState,
     sanitize::{SanitizeReport, sanitize_corpus_text},
 };
-use crate::voice_bridge::find_phonetic_repair_span;
 
 /// Maximum concurrent sessions retained in Rust regardless of leaked `IMKInputController` shells.
 pub const MAX_ACTIVE_SESSIONS: usize = 32;
@@ -1082,7 +1082,8 @@ impl ChimeEngine {
                 }
                 VirtualKey::Delete => {
                     // Idle Backspace: keep sliding `left_context` accurate in terminals AND
-                    // automatically revert any just-auto-committed Top-1 phrase immediately deleted!
+                    // automatically revert any just-auto-committed Top-1 phrase immediately
+                    // deleted!
                     self.sessions[idx].left_context.pop();
                     self.sessions[idx].last_committed_char =
                         self.sessions[idx].left_context.chars().last();

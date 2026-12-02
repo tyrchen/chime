@@ -481,8 +481,7 @@ impl MlxTransformer {
             let v_bias = raw.remove(&format!("{p}.self_attn.v_proj.bias"));
             let qkv_proj = MlxLinear::concat_outputs_lazy(&[&q_proj, &k_proj, &v_proj])?;
             let o_proj = MlxLinear::load(raw, &format!("{p}.self_attn.o_proj"), qcfg)?;
-            let post_attn_norm =
-                take_tensor(raw, &format!("{p}.post_attention_layernorm.weight"))?;
+            let post_attn_norm = take_tensor(raw, &format!("{p}.post_attention_layernorm.weight"))?;
             let gate_proj = MlxLinear::load(raw, &format!("{p}.mlp.gate_proj"), qcfg)?;
             let up_proj = MlxLinear::load(raw, &format!("{p}.mlp.up_proj"), qcfg)?;
             let gate_up_proj = MlxLinear::concat_outputs_lazy(&[&gate_proj, &up_proj])?;
@@ -1179,7 +1178,8 @@ impl MlxTransformer {
             .map_err(mlx_err)?
             .reshape(&[batch_size, step_len, q_out_dim])
             .map_err(mlx_err)?;
-        let attn_proj = forward_with_stacked_lora(&layer.o_proj, 
+        let attn_proj = forward_with_stacked_lora(
+            &layer.o_proj,
             &attn_flat,
             st_layer.and_then(|sl| sl.o.as_ref()),
             lora_scales,
@@ -1209,7 +1209,8 @@ impl MlxTransformer {
             lora_scales,
         )?;
         let gated = gate.multiply(&up).map_err(mlx_err)?;
-        let down = forward_with_stacked_lora(&layer.down_proj, 
+        let down = forward_with_stacked_lora(
+            &layer.down_proj,
             &gated,
             st_layer.and_then(|sl| sl.down.as_ref()),
             lora_scales,
@@ -1231,7 +1232,9 @@ impl MlxTransformer {
         let step_len = step_tokens.len() as i32;
         let offset_i32 = pos_offset as i32;
         let d = self.config.hidden_size as i32;
-        let mut hidden = self.embed_tokens.lookup_batch(step_tokens, 1, step_len, d)?;
+        let mut hidden = self
+            .embed_tokens
+            .lookup_batch(step_tokens, 1, step_len, d)?;
 
         let mut next_keys = Vec::with_capacity(self.config.num_hidden_layers);
         let mut next_vals = Vec::with_capacity(self.config.num_hidden_layers);
@@ -1577,7 +1580,8 @@ impl MlxTransformer {
                     .map_err(mlx_err)?
                     .reshape(&[batch_size, 1, q_out_dim])
                     .map_err(mlx_err)?;
-                let attn_proj = forward_with_stacked_lora(&layer.o_proj, 
+                let attn_proj = forward_with_stacked_lora(
+                    &layer.o_proj,
                     &attn_flat,
                     st_layer.and_then(|sl| sl.o.as_ref()),
                     lora_scales,
@@ -1605,7 +1609,8 @@ impl MlxTransformer {
                     lora_scales,
                 )?;
                 let gated = gate.multiply(&up).map_err(mlx_err)?;
-                let down = forward_with_stacked_lora(&layer.down_proj, 
+                let down = forward_with_stacked_lora(
+                    &layer.down_proj,
                     &gated,
                     st_layer.and_then(|sl| sl.down.as_ref()),
                     lora_scales,
@@ -1864,8 +1869,17 @@ impl MlxTransformer {
         let d = self.config.hidden_size as i32;
         let mut hidden = self.embed_tokens.lookup_batch(&ids, 1, len as i32, d)?;
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            let (h, _, _) =
-                self.forward_layer(l_idx, layer, &hidden, 1, len as i32, 0, None, &[], attn_mask)?;
+            let (h, _, _) = self.forward_layer(
+                l_idx,
+                layer,
+                &hidden,
+                1,
+                len as i32,
+                0,
+                None,
+                &[],
+                attn_mask,
+            )?;
             hidden = h;
         }
         rms_norm(&hidden, Some(&self.final_norm), self.config.rms_norm_eps).map_err(mlx_err)
@@ -2126,7 +2140,8 @@ impl EagleGhostHead {
     }
 
     /// Drafts a high-confidence, anti-repetition `2..=10` char Chinese continuation phrase off
-    /// `h_seq` (`[1, L, D]`) using incremental per-layer [`chime_mlx::EagleKvState`] (`O(L)` prefill
+    /// `h_seq` (`[1, L, D]`) using incremental per-layer [`chime_mlx::EagleKvState`] (`O(L)`
+    /// prefill
     /// + `O(1)` token steps), returning `None` whenever confidence or fluency is below threshold.
     ///
     /// # Errors

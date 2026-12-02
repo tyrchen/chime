@@ -239,12 +239,9 @@ impl AsyncRerankHandle {
                     }
                 }
                 if queue.is_empty() {
-                    let Some(next) = recv_next_cmd(
-                        &mut reranker,
-                        &cmd_rx,
-                        idle_limit,
-                        tier2_last_used,
-                    ) else {
+                    let Some(next) =
+                        recv_next_cmd(&mut reranker, &cmd_rx, idle_limit, tier2_last_used)
+                    else {
                         break;
                     };
                     queue.push_back(next);
@@ -684,8 +681,8 @@ struct ActorStepCtx<'a> {
 /// Coalesces burst keystroke commands in `queue` without ever dropping unrelated command classes:
 /// - Keeps only the newest `Async`/`TimedOrAsync` rerank job (preserving relative order).
 /// - Keeps only the newest `RouteADecode` and newest `RouteATimedOrAsync`.
-/// - Keeps only the newest `Ghost` job, and drops `Ghost` completely if any higher-priority
-///   typing command is queued.
+/// - Keeps only the newest `Ghost` job, and drops `Ghost` completely if any higher-priority typing
+///   command is queued.
 /// - Preserves every `Sync`, `MeanCharLogProb`, and `ConfigureTier2` in arrival order.
 fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
     if queue.len() <= 1 {

@@ -69,7 +69,10 @@ impl ChunkedKvCache {
         let prev = self.offset;
         let next = prev + l;
 
-        let needs_grow = self.bufs.as_ref().is_none_or(|kv| next > kv.keys.shape()[2]);
+        let needs_grow = self
+            .bufs
+            .as_ref()
+            .is_none_or(|kv| next > kv.keys.shape()[2]);
         if needs_grow {
             let n_steps = (Self::STEP + next - 1) / Self::STEP;
             let cap = n_steps * Self::STEP;
