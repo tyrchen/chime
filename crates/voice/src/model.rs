@@ -900,24 +900,26 @@ impl Qwen3AsrEngine {
         let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
         let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
 
-        // On final flush, back off 2 additional tokens so trailing punctuation and final syllables
-        // get full re-evaluation with the 200 ms trailing silence pad.
+        // On live preview (`is_final == false`), LocalAgreement-2 `stable_prefix_ids` accelerates
+        // responsiveness. On final flush (`is_final == true`), NEVER teacher-force unverified
+        // mid-speech preview tokens (`forced_len = 0`) — instead pass the entire `prev_out_ids`
+        // through lossless parallel `PreviewVerifyDrafter` (`verify_draft`). This runs in the same
+        // single parallel Metal verification pass on the happy path (~60 ms) while mathematically
+        // guaranteeing 100% bit-exactness with cold full-audio decoding whenever a mid-speech
+        // pause hallucinated or misheard a boundary syllable (#470, #473).
         let forced_len = if is_final {
-            cache.stable_prefix_ids.len().saturating_sub(2)
+            0
         } else {
             cache.stable_prefix_ids.len()
         };
         let had_forced_prefix = forced_len > 0;
         let forced_prefix = &cache.stable_prefix_ids[..forced_len];
         let decode_budget = max_tokens.saturating_sub(forced_prefix.len()).max(24);
-        // On final flush, speculatively verify the latest streaming preview continuation in one
-        // parallel Metal forward pass instead of re-decoding those tokens serially — guaranteed
-        // 100% bit-exact with full greedy decoding.
-        let verify_draft: &[i32] = if is_final
-            && cache.prev_out_ids.len() > forced_len
-            && cache.prev_out_ids.starts_with(forced_prefix)
-        {
-            &cache.prev_out_ids[forced_len..]
+        // On final flush, speculatively verify the entire latest streaming preview in parallel
+        // Metal batches instead of blindly forcing `stable_prefix_ids` — guaranteed 100% bit-exact
+        // with full-audio cold greedy decoding.
+        let verify_draft: &[i32] = if is_final && !cache.prev_out_ids.is_empty() {
+            &cache.prev_out_ids
         } else {
             &[]
         };
@@ -1030,7 +1032,7 @@ impl Qwen3AsrEngine {
         }
 
         if cache.cached_full_windows > completed_windows
-            || (cache.cached_full_windows > 0 && (mel_max - cache.cached_mel_max).abs() > 0.25)
+            || (cache.cached_full_windows > 0 && (mel_max - cache.cached_mel_max).abs() > 0.05)
         {
             cache.cached_full_windows = 0;
             cache.cached_window_feats = None;
@@ -1422,8 +1424,7 @@ impl Qwen3AsrEngine {
             if self.cfg.eos_token_ids.contains(&next_tok) {
                 return Ok((out_ids, false, false));
             }
-            let mut drafter =
-                EagleVoiceDrafter::new(self, eagle, normed_prefill, x, next_tok)?;
+            let mut drafter = EagleVoiceDrafter::new(self, eagle, normed_prefill, x, next_tok)?;
             let outcome = self.run_speculative_verify_loop(
                 &mut drafter,
                 next_tok,
@@ -1537,8 +1538,7 @@ impl Qwen3AsrEngine {
         if need_hidden {
             let (p, h) =
                 self.decoder_verify_tokens_with_hidden(&step_in, valid_len, caches, offset)?;
-            eval([&p, &h])
-                .map_err(|e| VoiceError::Mlx(format!("spec verify eval failed: {e}")))?;
+            eval([&p, &h]).map_err(|e| VoiceError::Mlx(format!("spec verify eval failed: {e}")))?;
             Ok((p.as_slice::<i32>().to_vec(), Some(h)))
         } else {
             let p = self.decoder_verify_tokens(&step_in, valid_len, caches, offset)?;
@@ -1755,8 +1755,8 @@ impl Qwen3AsrEngine {
             if !layer.up_loras.is_empty() {
                 up_raw = Linear::apply_loras(up_raw, &hn, &layer.up_loras)?;
             }
-            let gate = silu(gate_raw)
-                .map_err(|e| VoiceError::Mlx(format!("decoder silu failed: {e}")))?;
+            let gate =
+                silu(gate_raw).map_err(|e| VoiceError::Mlx(format!("decoder silu failed: {e}")))?;
             let gated = gate
                 .multiply(&up_raw)
                 .map_err(|e| VoiceError::Mlx(format!("decoder swiglu mul failed: {e}")))?;
@@ -2138,8 +2138,13 @@ impl SpeculativeDrafter for PromptLookupDrafter<'_> {
         } else {
             (self.draft_ids, self.prev_ids)
         };
-        let (draft, matched_end) =
-            lookup_prompt_draft(primary, secondary, &with_anchor, self.primary_cursor, max_draft);
+        let (draft, matched_end) = lookup_prompt_draft(
+            primary,
+            secondary,
+            &with_anchor,
+            self.primary_cursor,
+            max_draft,
+        );
         self.matched_end = matched_end;
         Ok(draft)
     }

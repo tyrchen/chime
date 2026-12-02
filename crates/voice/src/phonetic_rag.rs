@@ -449,15 +449,132 @@ struct DraftBilingualContext {
     lower: String,
     compact: String,
     ascii_words: Vec<(String, String)>,
-    /// Linearized sequence of `(fuzzy_mandarin_syl, folded_consonant)` across CJK chars & digits
-    /// in `draft`, enabling general cross-lingual alignment (`四比特` <-> `4-bit`, `八比特` <->
-    /// `8-bit`) without any word-specific rules.
-    spoken_syls: Vec<(String, Option<char>)>,
+    /// Linearized sequence of `(fuzzy_mandarin_syl, folded_consonant, original_char)` across CJK
+    /// chars & digits in `draft`, enabling general cross-lingual alignment (`四比特` <-> `4-bit`,
+    /// `八比特` <-> `8-bit`) without any word-specific rules.
+    spoken_syls: Vec<(String, Option<char>, Option<char>)>,
+}
+
+/// Converts a contiguous Mandarin numeral slice (`一百`, `八百`, `二十四`, `一零零`, `五`, `两百`)
+/// into its Arabic decimal string (`100`, `800`, `24`, `100`, `5`, `200`).
+fn parse_mandarin_numeral_run(run: &[char]) -> Option<String> {
+    if run.is_empty() {
+        return None;
+    }
+    let digit_val = |c: char| -> Option<u64> {
+        match c {
+            '零' | '〇' => Some(0),
+            '一' | '幺' => Some(1),
+            '二' | '两' | '俩' => Some(2),
+            '三' => Some(3),
+            '四' => Some(4),
+            '五' => Some(5),
+            '六' => Some(6),
+            '七' => Some(7),
+            '八' => Some(8),
+            '九' => Some(9),
+            _ => None,
+        }
+    };
+    let unit_val = |c: char| -> Option<u64> {
+        match c {
+            '十' => Some(10),
+            '百' => Some(100),
+            '千' => Some(1000),
+            _ => None,
+        }
+    };
+
+    let has_unit = run.iter().any(|&c| unit_val(c).is_some());
+    if !has_unit {
+        let mut out = String::with_capacity(run.len());
+        for &c in run {
+            let d = digit_val(c)?;
+            out.push(char::from(b'0' + u8::try_from(d).ok()?));
+        }
+        return Some(out);
+    }
+
+    let mut total = 0u64;
+    let mut current: Option<u64> = None;
+    for &c in run {
+        if let Some(d) = digit_val(c) {
+            current = Some(d);
+        } else {
+            let u = unit_val(c)?;
+            let mult = current.unwrap_or(1);
+            total = total.saturating_add(mult.saturating_mul(u));
+            current = None;
+        }
+    }
+    if let Some(rem) = current {
+        total = total.saturating_add(rem);
+    }
+    Some(total.to_string())
+}
+
+fn is_mandarin_numeral_char(c: char) -> bool {
+    matches!(
+        c,
+        '零' | '〇'
+            | '一'
+            | '幺'
+            | '二'
+            | '两'
+            | '俩'
+            | '三'
+            | '四'
+            | '五'
+            | '六'
+            | '七'
+            | '八'
+            | '九'
+            | '十'
+            | '百'
+            | '千'
+    )
+}
+
+/// Normalizes spoken Mandarin numerals immediately following ASCII letters (`a一百 -> a100`,
+/// `h八百 -> h800`, `g五 -> g5`, `gpt四 -> gpt4`, `qwen三 -> qwen3`) so pure-acoustic Pass 1
+/// drafts match alphanumeric entities in Pass 2 Phonetic RAG with zero bias-prompt coupling.
+fn normalize_alphanumeric_cn_numerals(lower: &str) -> String {
+    let chars: Vec<char> = lower.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(lower.len());
+    let mut i = 0usize;
+    let mut prev_was_ascii_alpha = false;
+    while i < n {
+        let c = chars[i];
+        if prev_was_ascii_alpha && is_mandarin_numeral_char(c) {
+            let start = i;
+            while i < n && is_mandarin_numeral_char(chars[i]) {
+                i += 1;
+            }
+            if let Some(digits) = parse_mandarin_numeral_run(&chars[start..i]) {
+                out.push_str(&digits);
+            } else {
+                for &ch in &chars[start..i] {
+                    out.push(ch);
+                }
+            }
+            prev_was_ascii_alpha = false;
+            continue;
+        }
+        out.push(c);
+        if c.is_ascii_alphabetic() {
+            prev_was_ascii_alpha = true;
+        } else if !c.is_whitespace() && c != '-' {
+            prev_was_ascii_alpha = false;
+        }
+        i += 1;
+    }
+    out
 }
 
 impl DraftBilingualContext {
     fn new(draft: &str, chars: &[char], char_opts: &[Vec<String>]) -> Self {
-        let lower = draft.to_ascii_lowercase();
+        let lower = normalize_alphanumeric_cn_numerals(&draft.to_ascii_lowercase());
         let compact: String = lower
             .chars()
             .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '.'))
@@ -474,13 +591,13 @@ impl DraftBilingualContext {
         let mut spoken_syls = Vec::with_capacity(chars.len());
         for (i, &c) in chars.iter().enumerate() {
             if let Some(syl) = char_opts[i].first() {
-                spoken_syls.push((syl.clone(), cjk_syllable_consonant(syl)));
+                spoken_syls.push((syl.clone(), cjk_syllable_consonant(syl), Some(c)));
             } else if let Some(dsyl) = digit_to_mandarin_fuzzy(c) {
-                spoken_syls.push((dsyl.to_string(), cjk_syllable_consonant(dsyl)));
-            } else if !spoken_syls.last().is_some_and(|(s, _)| s.is_empty()) {
+                spoken_syls.push((dsyl.to_string(), cjk_syllable_consonant(dsyl), Some(c)));
+            } else if !spoken_syls.last().is_some_and(|(s, _, _)| s.is_empty()) {
                 // Insert a clause/token boundary marker so cross-lingual CJK windows never bridge
                 // across punctuation, spaces, or interleaved ASCII tokens.
-                spoken_syls.push((String::new(), None));
+                spoken_syls.push((String::new(), None, None));
             }
         }
         Self {
@@ -590,16 +707,24 @@ impl DraftBilingualContext {
             return None;
         }
 
-        // 4. Short 1-2 letter key/code token (`Fn`, `A100`, `L4`, `G4`, `M5`): matches exact prefix
-        //    or short `<= 3` char alphanumeric code sharing the leading letter (`F1 -> Fn`, `A10 ->
-        //    A100`), never matching ordinary English prose (`Flash`).
+        // 4. Short 1-2 letter key/code token (`Fn`, `A100`, `L4`, `G4`, `M5`): when the entity
+        //    carries digits (`A100`, `G5`, `M4`), require the matched draft token to also carry
+        //    digits so bare English articles (`a`, `g`) never falsely trigger GPU/chip names;
+        //    pure-alpha 2-letter keys (`Fn`) still match `F1 -> Fn`.
         if !entry.alpha_raw.is_empty() && entry.alpha_raw.len() <= 2 {
             let lead = entry.alpha_raw.as_bytes()[0] as char;
+            let has_digits = !entry.digit_syls.is_empty();
             for (w, _) in &self.ascii_words {
-                if w.starts_with(&entry.alpha_raw)
-                    || (w.len() <= 3
-                        && w.starts_with(lead)
-                        && (w.bytes().any(|b| b.is_ascii_digit()) || w.len() <= 2))
+                let w_has_digit = w.bytes().any(|b| b.is_ascii_digit());
+                if has_digits {
+                    if w_has_digit
+                        && w.starts_with(&entry.alpha_raw)
+                        && w.len() <= entry.compact_lower.len() + 1
+                    {
+                        return Some(1);
+                    }
+                } else if w.starts_with(&entry.alpha_raw)
+                    || (w.len() <= 3 && w.starts_with(lead) && (w_has_digit || w.len() <= 2))
                 {
                     return Some(1);
                 }
@@ -609,16 +734,29 @@ impl DraftBilingualContext {
     }
 
     fn matches_cjk_consonant_skeleton(&self, target_folded: &str) -> bool {
+        const CJK_STOP_CHARS: &[char] = &[
+            '把', '的', '了', '是', '在', '我', '你', '他', '不', '要', '这', '那', '可', '能',
+            '会', '也', '都', '就', '说', '给', '和', '与', '很', '被', '让',
+        ];
         let tlen = target_folded.len();
         if tlen < 3 || self.spoken_syls.len() < tlen {
             return false;
         }
         for start in 0..=(self.spoken_syls.len() - tlen) {
             let window = &self.spoken_syls[start..start + tlen];
-            if window.iter().any(|(s, c)| s.is_empty() || c.is_none()) {
+            if window.iter().any(|(s, c, _)| s.is_empty() || c.is_none()) {
                 continue;
             }
-            let cjk_skel: String = window.iter().filter_map(|(_, c)| *c).collect();
+            // Reject ordinary Chinese grammar spans containing high-frequency function words
+            // (flight-recorder #424: `可能把` `klb` must never falsely trigger `Colab` `klb`).
+            if window
+                .iter()
+                .filter_map(|(_, _, ch)| *ch)
+                .any(|ch| CJK_STOP_CHARS.contains(&ch))
+            {
+                continue;
+            }
+            let cjk_skel: String = window.iter().filter_map(|(_, c, _)| *c).collect();
             if cjk_skel == target_folded {
                 return true;
             }
@@ -983,7 +1121,8 @@ impl PackDictRag {
 
                 if let Some((verse, dict_idx)) = matched_entry {
                     let rem_start = start + span_len;
-                    let continuation = self.match_continuation(cjk_chars, rem_start, &verse, dict_idx);
+                    let continuation =
+                        self.match_continuation(cjk_chars, rem_start, &verse, dict_idx);
                     if !require_strong_gate || span_len >= 5 || continuation.is_some() {
                         for c in &mut covered[start..start + span_len] {
                             *c = true;
@@ -1067,9 +1206,8 @@ impl PackDictRag {
                 }
                 if let Some(cont) = m.continuation {
                     let rem_start = m.start + m.span_len;
-                    let rem_str: String = chars[rem_start..rem_start + cont.cmp_len]
-                        .iter()
-                        .collect();
+                    let rem_str: String =
+                        chars[rem_start..rem_start + cont.cmp_len].iter().collect();
                     if (cont.clean != rem_str || cont.cont_cjk_len > cont.cmp_len)
                         && seen.insert(cont.clean.clone())
                     {
@@ -1317,6 +1455,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::expect_used)]
     fn pack_dict_rag_recovers_mao_poem_and_xiehouyu_via_zero_copy_mmap() {
         use chime_lexicon::{CompiledDictBuilder, Lexicon};
 
@@ -1393,6 +1532,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn unified_bilingual_phonetic_rag_matches_cross_lingual_and_rejects_distractors() {
         let idx = PhoneticMemoryIndex::from_terms([
             "4-bit",
@@ -1444,10 +1584,9 @@ mod tests {
             pm_idx.retrieve_for_draft("而写一个 postmodern。", 4),
             vec!["postmortem".to_string()]
         );
-        assert!(
-            pm_idx
-                .retrieve_for_draft("Hardware problem today.", 4)
-                .is_empty()
+        assert_eq!(
+            pm_idx.retrieve_for_draft("Hardware problem today.", 4),
+            Vec::<String>::new()
         );
 
         // Flight-recorder #142: 2-char Mandarin medial-glide near-phonetic retrieval recovers
@@ -1496,6 +1635,41 @@ mod tests {
                 .retrieve_for_draft("等一下，吧，个头很大。", 4)
                 .is_empty(),
             "cross-lingual window must never bridge across punctuation (`等，吧，个` !-> `debug`)"
+        );
+
+        // Flight-recorder #404 / #405: pure-acoustic Pass 1 emits `a一百` instead of `A100`;
+        // Pass 2 Phonetic RAG must recall ONLY `A100` (zero leak from unrelated screen terms
+        // `G5, GPU, agents, agents.md, clade, session`) and never fire on English article `a`.
+        let gpu_idx = PhoneticMemoryIndex::from_terms([
+            "A100",
+            "G5",
+            "GPU",
+            "agents",
+            "agents.md",
+            "clade",
+            "session",
+            "M4",
+        ]);
+        assert_eq!(
+            gpu_idx.retrieve_for_draft("a一百如果开始训练，那还用得着这个吗？", 6),
+            vec!["A100".to_string()]
+        );
+        assert_eq!(
+            gpu_idx.retrieve_for_draft("g五和m四芯片性能对比", 6),
+            vec!["G5".to_string(), "M4".to_string()]
+        );
+        assert!(
+            gpu_idx
+                .retrieve_for_draft("this is a test sentence", 6)
+                .is_empty(),
+            "bare English article `a` must never falsely trigger `A100`"
+        );
+        // Flight-recorder #424: common Chinese function-word span `可能把` (`klb`) must never
+        // falsely recall `Colab` (`klb`).
+        let colab_idx = PhoneticMemoryIndex::from_terms(["Colab", "Collab", "ML"]);
+        assert_eq!(
+            colab_idx.retrieve_for_draft("第二句我可能把ML说成L M。", 6),
+            vec!["ML".to_string()]
         );
     }
 }

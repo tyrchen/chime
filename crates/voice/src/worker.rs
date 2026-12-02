@@ -20,6 +20,7 @@ use std::{
 use crate::{
     VoiceError, VoiceOutputStyle,
     deliver_hygiene::{clean_deliver_residual_artifacts, strip_rolling_chunk_mid_phrase_period},
+    edit_tagger::{BidirEditTagger, EditTagDecision},
     mel::{SAMPLE_RATE, compress_long_silences, find_low_energy_split, has_speech_energy},
     model::{PreviewCancel, Qwen3AsrEngine, StreamCache},
     phonetic_rag::{PackDictRag, PhoneticMemoryIndex},
@@ -1127,8 +1128,13 @@ impl DeliveryPipeline {
 
     fn pass1_prompt(self, utt: &ActiveUtterance) -> String {
         match self {
+            // Pass 1 in TwoPassDeliver is strictly a pure acoustic transducer (`""`).
+            // All screen, personal, and pack entity grounding runs exclusively through
+            // Pass 2 unified Phonetic RAG (`PhoneticMemoryIndex` + `PackDictRag`) so
+            // unfiltered bias lists can never hijack Pass 1 attention or echo into speech.
+            Self::TwoPassDeliver => String::new(),
             Self::NativeWritten => utt.effective_prompt(true),
-            Self::TwoPassDeliver | Self::LegacyRule(_) => utt.system_prompt.clone(),
+            Self::LegacyRule(_) => utt.system_prompt.clone(),
         }
     }
 }
@@ -1169,18 +1175,154 @@ fn retry_append_only_deliver(
 ///
 /// Guarantees every non-NOOP branch passes through `clean_deliver_residual_artifacts` AND
 /// `pack_rag.apply_exact_phonetic_repairs` in one canonical place.
-fn execute_deliver_pass2(
-    eng: &Qwen3AsrEngine,
+/// Enforces Pass 2 schema & script-preservation invariants (#424):
+/// - An ungrounded `[REWRITE]` / `[REPLACE]` when `allow_rewrite == false` (no `prev:`) is a
+///   protocol violation.
+/// - Stripping `>= 80%` of CJK characters from a predominantly Chinese draft (`>= 4` Han chars)
+///   indicates an English-hallucination drift (`"I may be the one who has the L M."`).
+fn pass2_protocol_or_script_violation(
+    deliv_raw: &str,
+    allow_rewrite: bool,
+    draft: &str,
+    body: &str,
+) -> Option<&'static str> {
+    if !allow_rewrite {
+        let trimmed = deliv_raw.trim_start();
+        if trimmed.starts_with(REWRITE_PREFIX) || trimmed.starts_with(REPLACE_PREFIX) {
+            return Some("ungrounded_rewrite_without_prev");
+        }
+    }
+    let draft_cjk = draft
+        .chars()
+        .filter(|&c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        .count();
+    let body_cjk = body
+        .chars()
+        .filter(|&c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        .count();
+    if draft_cjk >= 4 && body_cjk.saturating_mul(5) < draft_cjk {
+        return Some("cjk_script_hallucination");
+    }
+    None
+}
+
+fn discover_edit_tagger_dir(model_dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Ok(env_dir) = std::env::var("CHIME_VOICE_EDIT_TAGGER_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(env_dir));
+    }
+    candidates.push(model_dir.join("edit_tagger"));
+    if let Some(parent) = model_dir.parent() {
+        candidates.push(parent.join("edit_tagger"));
+    }
+    candidates.into_iter().find(|dir| {
+        dir.join("config.json").is_file()
+            && dir.join("merges.txt").is_file()
+            && (dir.join("model.safetensors").is_file()
+                || dir.join("edit_tagger_fp16.safetensors").is_file())
+    })
+}
+
+fn try_edit_tagger_pass2(
+    tagger: &BidirEditTagger,
     utt: &ActiveUtterance,
     draft: &str,
+    rag_hits: &[String],
     allow_rewrite: bool,
-    max_tokens: usize,
-) -> DeliverPass2Outcome {
+) -> Option<DeliverPass2Outcome> {
+    let t_tag = Instant::now();
+    let decision = tagger.edit_draft(draft, rag_hits, allow_rewrite).ok()?;
+    let pass2_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match decision {
+        EditTagDecision::Append(edited) => {
+            // Protect real short utterances (e.g. `#460` `"五十。"`) if the tagger ever marks
+            // every atom `DEL` without an explicit spoken cancel cue.
+            if edited.trim().is_empty() && !should_allow_noop(draft) {
+                let fallback = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
+                let final_text = utt.pack_rag.apply_exact_phonetic_repairs(&fallback);
+                return Some(DeliverPass2Outcome {
+                    text: final_text,
+                    replace_prev: false,
+                    noop: false,
+                    rag_hits: rag_hits.to_vec(),
+                    pass2_raw: "[EDIT_TAG][EMPTY_GUARDED]".to_string(),
+                    pass2_ms,
+                    noop_guarded: true,
+                    guard_reason: "edit_tagger_empty_guarded",
+                    post_guard_text: fallback,
+                });
+            }
+            let final_text = utt.pack_rag.apply_exact_phonetic_repairs(&edited);
+            Some(DeliverPass2Outcome {
+                text: final_text,
+                replace_prev: false,
+                noop: false,
+                rag_hits: rag_hits.to_vec(),
+                pass2_raw: format!("[EDIT_TAG]{edited}"),
+                pass2_ms,
+                noop_guarded: false,
+                guard_reason: "bidir_edit_tagger",
+                post_guard_text: edited,
+            })
+        }
+        EditTagDecision::AbortNoop => {
+            if should_allow_noop(draft) {
+                return Some(DeliverPass2Outcome {
+                    text: String::new(),
+                    replace_prev: false,
+                    noop: true,
+                    rag_hits: rag_hits.to_vec(),
+                    pass2_raw: "[EDIT_TAG][NOOP]".to_string(),
+                    pass2_ms,
+                    noop_guarded: false,
+                    guard_reason: "bidir_edit_tagger_noop",
+                    post_guard_text: String::new(),
+                });
+            }
+            let fallback = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
+            let final_text = utt.pack_rag.apply_exact_phonetic_repairs(&fallback);
+            Some(DeliverPass2Outcome {
+                text: final_text,
+                replace_prev: false,
+                noop: false,
+                rag_hits: rag_hits.to_vec(),
+                pass2_raw: "[EDIT_TAG][NOOP]".to_string(),
+                pass2_ms,
+                noop_guarded: true,
+                guard_reason: "edit_tagger_noop_guarded",
+                post_guard_text: fallback,
+            })
+        }
+        EditTagDecision::RewritePrev => None,
+    }
+}
+
+fn retrieve_pass2_rag_hits(utt: &ActiveUtterance, draft: &str) -> Vec<String> {
     let mut rag_hits = utt.pack_rag.retrieve_for_draft(draft, 4);
     for hit in utt.phonetic_memory.retrieve_for_draft(draft, 6) {
         if !rag_hits.contains(&hit) && rag_hits.len() < 8 {
             rag_hits.push(hit);
         }
+    }
+    rag_hits
+}
+
+fn execute_deliver_pass2(
+    eng: &Qwen3AsrEngine,
+    edit_tagger: Option<&BidirEditTagger>,
+    utt: &ActiveUtterance,
+    draft: &str,
+    allow_rewrite: bool,
+    max_tokens: usize,
+) -> DeliverPass2Outcome {
+    let rag_hits = retrieve_pass2_rag_hits(utt, draft);
+
+    if let Some(tagger) = edit_tagger
+        && let Some(outcome) = try_edit_tagger_pass2(tagger, utt, draft, &rag_hits, allow_rewrite)
+    {
+        return outcome;
     }
     let deliv_sys = build_deliver_system_prompt_with_rag(
         &rag_hits,
@@ -1200,7 +1342,15 @@ fn execute_deliver_pass2(
 
     let raw_guarded: Option<String> = match parse_deliver_output(&deliv_raw, allow_rewrite) {
         DeliverAction::Append(body) => {
-            if allow_rewrite && has_appended_prev_leak(&utt.prev_commit, draft, body) {
+            if let Some(reason) =
+                pass2_protocol_or_script_violation(&deliv_raw, allow_rewrite, draft, body)
+            {
+                noop_guarded = true;
+                guard_reason = reason;
+                let pg = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
+                post_guard_text.clone_from(&pg);
+                Some(pg)
+            } else if allow_rewrite && has_appended_prev_leak(&utt.prev_commit, draft, body) {
                 noop_guarded = true;
                 guard_reason = "append_prev_leak_retry";
                 let fb = retry_append_only_deliver(eng, &rag_hits, draft, max_tokens);
@@ -1416,6 +1566,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
     let mut stdout = io::stdout().lock();
     let mut loaded_dir: Option<PathBuf> = None;
     let mut engine: Option<Qwen3AsrEngine> = None;
+    let mut edit_tagger: Option<BidirEditTagger> = None;
     let mut prompt_cache = WorkerPromptCache::default();
     let mut current: Option<ActiveUtterance> = None;
     let mut pending_frame: Option<InboundHostFrame> = None;
@@ -1475,6 +1626,8 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 if needs_load {
                     match Qwen3AsrEngine::load_from_dir(Path::new(&model_dir)) {
                         Ok(loaded) => {
+                            edit_tagger = discover_edit_tagger_dir(&dir_path)
+                                .and_then(|d| BidirEditTagger::load_from_dir(&d).ok());
                             engine = Some(loaded);
                             loaded_dir = Some(dir_path);
                         }
@@ -1563,7 +1716,15 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                     if draft.is_empty() {
                                         String::new()
                                     } else {
-                                        execute_deliver_pass2(eng, utt, draft, false, 256).text
+                                        execute_deliver_pass2(
+                                            eng,
+                                            edit_tagger.as_ref(),
+                                            utt,
+                                            draft,
+                                            false,
+                                            256,
+                                        )
+                                        .text
                                     }
                                 }
                                 DeliveryPipeline::NativeWritten
@@ -1620,8 +1781,8 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         // echo into the live input box!
                         let eff_prompt = pipeline.pass1_prompt(utt);
                         let eff_style = pipeline.pass1_postprocess_style();
-                        let allow_replace = pipeline == DeliveryPipeline::NativeWritten
-                            && utt.allows_replace(true);
+                        let allow_replace =
+                            pipeline == DeliveryPipeline::NativeWritten && utt.allows_replace(true);
                         let cancel = PreviewCancel::new(&control_gen, snap_gen);
                         match eng.transcribe_streaming_cancellable(
                             &utt.active_pcm,
@@ -1676,7 +1837,12 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 }
             }
             InboundHostFrame::Control(HostMsg::Flush) => {
-                finish_utterance(engine.as_ref(), current.take(), &mut stdout)?;
+                finish_utterance(
+                    engine.as_ref(),
+                    edit_tagger.as_ref(),
+                    current.take(),
+                    &mut stdout,
+                )?;
             }
         }
     }
@@ -1686,6 +1852,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
 
 fn finish_utterance<W: io::Write>(
     engine: Option<&Qwen3AsrEngine>,
+    edit_tagger: Option<&BidirEditTagger>,
     utt: Option<ActiveUtterance>,
     stdout: &mut W,
 ) -> Result<(), VoiceError> {
@@ -1719,7 +1886,7 @@ fn finish_utterance<W: io::Write>(
         .and_then(|dir| plan_debug_wav_path(&dir, utt.active_pcm.len()).map(|(p, s)| (dir, p, s)));
     let wav_path = planned_wav.as_ref().map(|(_, _, s)| s.clone());
 
-    let res = finish_utterance_inner(eng, &mut utt, wav_path, stdout);
+    let res = finish_utterance_inner(eng, edit_tagger, &mut utt, wav_path, stdout);
 
     if let Some((dir, path, _)) = planned_wav {
         spawn_save_debug_wav(dir, path, utt.active_pcm);
@@ -1729,6 +1896,7 @@ fn finish_utterance<W: io::Write>(
 
 fn finish_utterance_inner<W: io::Write>(
     eng: &Qwen3AsrEngine,
+    edit_tagger: Option<&BidirEditTagger>,
     utt: &mut ActiveUtterance,
     wav_path: Option<String>,
     stdout: &mut W,
@@ -1784,6 +1952,7 @@ fn finish_utterance_inner<W: io::Write>(
     match pipeline {
         DeliveryPipeline::TwoPassDeliver => finish_two_pass_deliver(
             eng,
+            edit_tagger,
             utt,
             &final_pcm,
             allow_replace,
@@ -1804,8 +1973,10 @@ fn finish_utterance_inner<W: io::Write>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_two_pass_deliver<W: io::Write>(
     eng: &Qwen3AsrEngine,
+    edit_tagger: Option<&BidirEditTagger>,
     utt: &mut ActiveUtterance,
     final_pcm: &[f32],
     allow_replace: bool,
@@ -1814,8 +1985,9 @@ fn finish_two_pass_deliver<W: io::Write>(
     stdout: &mut W,
 ) -> Result<(), VoiceError> {
     let t_p1 = Instant::now();
-    let pass1_res =
-        eng.transcribe_streaming(final_pcm, &utt.system_prompt, 384, &mut utt.stream_cache, true);
+    // Pure acoustic Pass 1 (`""`): matches streaming preview prompt identically and keeps
+    // unfiltered screen/memory bias lists out of the acoustic decoder.
+    let pass1_res = eng.transcribe_streaming(final_pcm, "", 384, &mut utt.stream_cache, true);
     let pass1_ms = u64::try_from(t_p1.elapsed().as_millis()).unwrap_or(u64::MAX);
     match pass1_res {
         Ok(raw_tail) => {
@@ -1839,7 +2011,7 @@ fn finish_two_pass_deliver<W: io::Write>(
                 )?;
                 return Ok(());
             }
-            let p2 = execute_deliver_pass2(eng, utt, &draft, allow_replace, 384);
+            let p2 = execute_deliver_pass2(eng, edit_tagger, utt, &draft, allow_replace, 384);
             let scaffold_changed = !p2.post_guard_text.is_empty() && p2.post_guard_text != p2.text;
             let stage_trace = serde_json::json!({
                 "guard_reason": p2.guard_reason,
@@ -1965,7 +2137,8 @@ mod tests {
         assert!(utt.allows_replace(true));
         assert!(!utt.allows_replace(false));
 
-        // Second utterance with identical prompt reuses cached Arc<PhoneticMemoryIndex> & Arc<PackDictRag>!
+        // Second utterance with identical prompt reuses cached Arc<PhoneticMemoryIndex> &
+        // Arc<PackDictRag>!
         let utt2 = ActiveUtterance::new(
             2,
             "基座, Fn",

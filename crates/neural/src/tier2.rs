@@ -25,7 +25,8 @@ use crate::{
 pub struct Tier2Config {
     /// Escalate to Tier-2 only when `cands[0].score - cands[1].score < margin_threshold`.
     pub margin_threshold: f32,
-    /// Interpolation weight for causal Tier-2 LM log-probability (`0.45` => `0.55 * T1 + 0.45 * T2`).
+    /// Interpolation weight for causal Tier-2 LM log-probability (`0.45` => `0.55 * T1 + 0.45 *
+    /// T2`).
     pub alpha: f32,
     /// Maximum number of top Tier-1 candidates to rescore in one batched GPU forward pass.
     pub top_k: usize,
@@ -121,12 +122,44 @@ struct CausalTier2 {
     closure_token_ids: Vec<u32>,
 }
 
-/// Bidirectional Cross-Encoder Listwise Judge (`v0.24` 8-layer `~88 MB` / `v0.26` 4-layer
-/// `~45 MB`) matching `tools/train_bidir_judge_v3.py` bit-for-bit.
+/// Tokenizer backend for [`BidirListwiseJudge`]: either the 36K compact vocabulary
+/// (`v0.24`/`v0.26`) or the full Qwen3 byte-level BPE vocabulary (`v0.28` 6-layer Full-BPE judge).
+#[derive(Debug)]
+enum JudgeTokenizer {
+    Compact(CompactVocab),
+    FullBpe(Box<HfBpeTokenizer>),
+}
+
+impl JudgeTokenizer {
+    fn bos_id(&self) -> u32 {
+        match self {
+            Self::Compact(_) => 0,
+            Self::FullBpe(bpe) => bpe.bos_token_id(),
+        }
+    }
+
+    const fn ctx_tail_chars(&self) -> usize {
+        match self {
+            Self::Compact(_) => 24,
+            Self::FullBpe(_) => 32,
+        }
+    }
+
+    fn encode(&self, text: &str) -> Vec<u32> {
+        match self {
+            Self::Compact(vocab) => vocab.encode(text, false),
+            Self::FullBpe(bpe) => bpe.encode(text),
+        }
+    }
+}
+
+/// Bidirectional Cross-Encoder Listwise Judge (`v0.24` 8L / `v0.26` 4L Compact, or `v0.28` 6L
+/// Full-BPE) matching `tools/train_bidir_judge_v3.py` and
+/// `tools/train_v28_keyboard_snlm_bpe_ghost.py` bit-for-bit.
 #[derive(Debug)]
 struct BidirListwiseJudge {
     mlx_model: MlxTransformer,
-    vocab: CompactVocab,
+    tokenizer: JudgeTokenizer,
     head0_w_t: Array,
     head0_b: Array,
     head2_w_t: Array,
@@ -139,7 +172,11 @@ impl BidirListwiseJudge {
         model_cfg: &ModelConfig,
         mut raw: HashMap<String, Array>,
     ) -> Result<Self, NeuralError> {
-        let vocab = load_compact_vocab(&model_dir.join("vocab.json"))?;
+        let tokenizer = if model_dir.join("merges.txt").is_file() {
+            JudgeTokenizer::FullBpe(Box::new(HfBpeTokenizer::load_dir(model_dir)?))
+        } else {
+            JudgeTokenizer::Compact(load_compact_vocab(&model_dir.join("vocab.json"))?)
+        };
         let head0_w_t = transpose_2d(&take_tensor(&mut raw, "score_head.0.weight")?)?
             .as_dtype(MlxDtype::Float32)
             .map_err(|e| NeuralError::Safetensors(e.to_string()))?;
@@ -157,7 +194,7 @@ impl BidirListwiseJudge {
         let mlx_model = MlxTransformer::from_raw_tensors(model_cfg, &mut raw)?;
 
         // Warm up bidirectional Metal shaders on a tiny synthetic beam.
-        let warm_ids = encode_bidir_judge_input(&vocab, "今天", "tianqi", &["天气", "甜气"]);
+        let warm_ids = encode_bidir_judge_input(&tokenizer, "今天", "tianqi", &["天气", "甜气"]);
         let _ = Self::eval_deltas_inner(
             &mlx_model,
             &head0_w_t,
@@ -170,7 +207,7 @@ impl BidirListwiseJudge {
 
         Ok(Self {
             mlx_model,
-            vocab,
+            tokenizer,
             head0_w_t,
             head0_b,
             head2_w_t,
@@ -185,7 +222,8 @@ impl BidirListwiseJudge {
         cands: &[NeuralBeamCandidate],
     ) -> Result<Vec<f32>, NeuralError> {
         let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
-        let (ids, markers) = encode_bidir_judge_input(&self.vocab, left_context, raw_input, &texts);
+        let (ids, markers) =
+            encode_bidir_judge_input(&self.tokenizer, left_context, raw_input, &texts);
         Self::eval_deltas_inner(
             &self.mlx_model,
             &self.head0_w_t,
@@ -257,32 +295,33 @@ fn center_judge_deltas(raw: &[f32]) -> Vec<f32> {
 }
 
 /// Encodes `(left_context, raw_input, cands)` identically to
-/// `tools/train_bidir_judge_v3.py::encode_real_beam_item`:
-/// `[0, ctx[-24:], "|" + keys[..48], "|1:", cand_0, "|2:", cand_1, ...]` truncated to `250`.
+/// `tools/train_bidir_judge_v3.py::encode_real_beam_item` (`CompactVocab`: `bos=0`, `ctx[-24:]`)
+/// and `tools/train_v28_keyboard_snlm_bpe_ghost.py::encode_bpe_group` (`FullBpe`: `bos=151643`,
+/// `ctx[-32:]`), truncated to `250`.
 fn encode_bidir_judge_input(
-    vocab: &CompactVocab,
+    tokenizer: &JudgeTokenizer,
     left_context: &str,
     raw_input: &str,
     cands: &[&str],
 ) -> (Vec<u32>, Vec<usize>) {
     let mut ids: Vec<u32> = Vec::with_capacity(96);
-    ids.push(0);
+    ids.push(tokenizer.bos_id());
 
     let ctx_chars: Vec<char> = left_context.chars().collect();
     if !ctx_chars.is_empty() {
-        let start = ctx_chars.len().saturating_sub(24);
+        let start = ctx_chars.len().saturating_sub(tokenizer.ctx_tail_chars());
         let tail: String = ctx_chars[start..].iter().collect();
-        ids.extend(vocab.encode(&tail, false));
+        ids.extend(tokenizer.encode(&tail));
     }
 
     let keys_trunc: String = raw_input.chars().take(48).collect();
-    ids.extend(vocab.encode(&format!("|{keys_trunc}"), false));
+    ids.extend(tokenizer.encode(&format!("|{keys_trunc}")));
 
     let mut markers = Vec::with_capacity(cands.len());
     for (slot_i, cand) in cands.iter().enumerate() {
         markers.push(ids.len());
-        ids.extend(vocab.encode(&format!("|{}:", slot_i + 1), false));
-        ids.extend(vocab.encode(cand, false));
+        ids.extend(tokenizer.encode(&format!("|{}:", slot_i + 1)));
+        ids.extend(tokenizer.encode(cand));
     }
 
     if ids.len() > 250 {
@@ -331,8 +370,8 @@ pub struct Tier2Reranker {
 
 impl Tier2Reranker {
     /// Loads a Tier-2 model directory onto Apple Silicon Metal unified memory, auto-detecting
-    /// `BidirListwiseJudge` (`score_head.0.weight` in `model.safetensors` / `judge_fp16.safetensors`)
-    /// vs causal `Qwen3-Base` (`vocab.json` + `merges.txt`).
+    /// `BidirListwiseJudge` (`score_head.0.weight` in `model.safetensors` /
+    /// `judge_fp16.safetensors`) vs causal `Qwen3-Base` (`vocab.json` + `merges.txt`).
     ///
     /// # Errors
     ///
@@ -342,16 +381,16 @@ impl Tier2Reranker {
         let model_cfg: ModelConfig = serde_json::from_slice(&cfg_bytes)?;
 
         // Check for a single-file bidirectional listwise judge (`judge_fp16.safetensors` or
-        // `model.safetensors` containing `score_head.0.weight` without `merges.txt`).
+        // `model.safetensors` containing `score_head.0.weight`, supporting both 36K CompactVocab
+        // and Full-BPE Qwen3 tokenizers).
         let judge_candidates = [
             model_dir.join("judge_fp16.safetensors"),
             model_dir.join("model.safetensors"),
         ];
-        if !model_dir.join("merges.txt").is_file()
-            && let Some(st_path) = judge_candidates.into_iter().find(|p| p.is_file())
-        {
-            let raw = Array::load_safetensors(&st_path)
-                .map_err(|e| NeuralError::Safetensors(format!("MLX load_safetensors failed: {e}")))?;
+        if let Some(st_path) = judge_candidates.into_iter().find(|p| p.is_file()) {
+            let raw = Array::load_safetensors(&st_path).map_err(|e| {
+                NeuralError::Safetensors(format!("MLX load_safetensors failed: {e}"))
+            })?;
             if raw.contains_key("score_head.0.weight") {
                 let judge = BidirListwiseJudge::load(model_dir, &model_cfg, raw)?;
                 return Ok(Self {
@@ -633,7 +672,7 @@ mod tests {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        let vocab = CompactVocab::from_tokens(&tokens);
+        let vocab = JudgeTokenizer::Compact(CompactVocab::from_tokens(&tokens));
         let (ids, markers) = encode_bidir_judge_input(&vocab, "今天", "tq", &["天气", "甜气"]);
         assert_eq!(ids[0], 0);
         assert_eq!(markers.len(), 2);
