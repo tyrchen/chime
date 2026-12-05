@@ -943,19 +943,26 @@ impl LatticeDecoder {
                 !(is_single_syllable_input && !st.last_is_english && st.text.chars().count() > 1)
             })
             .map(|st| {
-                // Single-syllable inputs already received a safely clamped `user_bonus` on their
-                // lattice edge; never apply `score_boost` a second time here (which would inflate
-                // habit gaps past `score_margin` and starve Stage-2 neural reranking).
-                let user_delta = if st.text.chars().count() == 1 || is_single_syllable_input {
-                    0.0
-                } else {
-                    user_store.score_boost(
-                        raw_input,
-                        &st.text,
-                        ctx.app_bundle_id,
-                        ctx.now_epoch_secs,
-                    )
-                };
+                // Single-syllable inputs and single-edge full-span words (`st.edge_count <= 1`,
+                // e.g. `nihao` -> `你好`) already received their safely clamped `user_bonus`
+                // (`[-1.5, 2.2]`) on the lattice edge. Never apply `score_boost` a second time
+                // here — double-applying an unclamped negative penalty caused a single rejection
+                // to banish the rejected word out of all candidate pages (GitHub #49).
+                // Multi-edge composed paths (`st.edge_count >= 2`) only receive a bounded delta.
+                let user_delta =
+                    if st.text.chars().count() == 1 || is_single_syllable_input || st.edge_count <= 1
+                    {
+                        0.0
+                    } else {
+                        user_store
+                            .score_boost(
+                                raw_input,
+                                &st.text,
+                                ctx.app_bundle_id,
+                                ctx.now_epoch_secs,
+                            )
+                            .clamp(-1.25, 2.20)
+                    };
                 // Demote rare single characters (`哏`, `艮`, `揯`) below top everyday 2-character
                 // words (`根据`, `根本`) ONLY when `left_context` is empty! With surrounding
                 // context (`玉` + `gui`), all homophone single characters must enter Stage-2 on
@@ -3413,5 +3420,35 @@ mod tests {
         let ms_even = valid_next_pinyin_keys("ud", ShuangpinScheme::Microsoft);
         assert_eq!(ms_even & mask_of("ae"), 0);
         assert_ne!(ms_even & mask_of("ovui"), 0);
+    }
+
+    #[test]
+    fn test_single_rejection_demotes_without_vanishing_word() {
+        let mut lex = Lexicon::new();
+        lex.insert_pinyin_word("你好", "ni hao", -2.5, false);
+        lex.insert_pinyin_word("你号", "ni hao", -3.8, false);
+        lex.insert_pinyin_word("拟好", "ni hao", -4.2, false);
+        lex.insert_pinyin_word("你", "ni", -2.0, false);
+        lex.insert_pinyin_word("好", "hao", -2.1, false);
+
+        let mut store = UserStore::new();
+        // Simulate GitHub #49: user types `nihao` and picks #2 (`你号`) once.
+        store.record_negative_feedback("nihao", "你好", "你号");
+        store.record_commit("nihao", "你号", "com.apple.Notes", 1_000);
+
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext {
+            now_epoch_secs: 1_010,
+            app_bundle_id: "com.apple.Notes",
+            ..DecodeContext::default()
+        };
+        let cands = dec.decode("nihao", &lex, &store, &ctx);
+        assert_eq!(cands[0].text, "你号");
+        // Rejected word `你好` must remain immediately accessible on Page 1 — never vanished!
+        assert!(
+            cands.iter().take(5).any(|c| c.text == "你好"),
+            "rejected word 你好 vanished from Page 1: {:?}",
+            cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
+        );
     }
 }
