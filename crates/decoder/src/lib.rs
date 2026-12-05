@@ -777,6 +777,13 @@ impl LatticeDecoder {
 
                     let clitic_bonus =
                         prosodic_clitic_cohesion(last_word, &edge.surface, st.kind, edge.kind);
+                    let adjacent_en_split_pen = if st.last_is_english && edge.is_english {
+                        // Never fracture one unbroken ASCII word into space-separated fragments
+                        // (`Ch rome`, `act ion`, `mile stone`, `Ins ights`, GitHub #40).
+                        -3.8
+                    } else {
+                        0.0
+                    };
                     let boundary_cost = if clitic_bonus > 0.0 {
                         0.0
                     } else if edge_is_affix || is_grammatical_affix(last_word) {
@@ -805,7 +812,8 @@ impl LatticeDecoder {
                         last_is_english: edge.is_english,
                         score: st.score + edge.score + direct_bg.max(skip_bg) + tg - boundary_cost
                             + clitic_bonus
-                            + syntax_pen,
+                            + syntax_pen
+                            + adjacent_en_split_pen,
                         kind: next_kind,
                         edge_count: st.edge_count.saturating_add(1),
                         max_word_chars: st.max_word_chars.max(edge_chars),
@@ -1696,9 +1704,14 @@ impl LatticeDecoder {
                     // word is neither a tech term nor proper-cased!
                     if is_generic_lower {
                         if ctx.scheme != ShuangpinScheme::Full {
-                            continue;
-                        }
-                        if !(start == 0 && end == n)
+                            // Suppress internal generic English fragments from tearing apart
+                            // Shuangpin pairs, while allowing whole-input English words (`>= 5`
+                            // chars, e.g. `action`, `chrome`, `milestone`, `insights`, #40) to
+                            // stay intact instead of splitting into `act ion` / `Ch rome`.
+                            if !(start == 0 && end == n && (end - start) >= 5) {
+                                continue;
+                            }
+                        } else if !(start == 0 && end == n)
                             && (full_is_canonical
                                 || (end - start) < 5
                                 || chime_phonetics::can_segment_exact(lower_sub))
@@ -3450,5 +3463,49 @@ mod tests {
             "rejected word 你好 vanished from Page 1: {:?}",
             cands.iter().map(|c| (&c.text, c.score)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_shuangpin_english_words_never_split_with_spurious_spaces() {
+        let mut lex = Lexicon::new();
+        // Seed generic + capitalized dictionary words mirroring GitHub #40 (`Ch rome`, `act ion`,
+        // `mile stone`, `Ins ights`).
+        lex.insert_english_term("Chrome", -4.2, true);
+        lex.insert_english_term("Ch", -4.0, false);
+        lex.insert_english_term("Rome", -4.5, false);
+        lex.insert_english_term("action", -4.4, false);
+        lex.insert_english_term("act", -4.0, false);
+        lex.insert_english_term("ion", -4.3, false);
+        lex.insert_english_term("milestone", -5.0, false);
+        lex.insert_english_term("mile", -4.1, false);
+        lex.insert_english_term("stone", -4.2, false);
+        lex.insert_english_term("insights", -4.8, false);
+        lex.insert_english_term("Ins", -4.0, false);
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext {
+            scheme: ShuangpinScheme::Xiaohe,
+            ..DecodeContext::default()
+        };
+
+        for (query, expected) in [
+            ("chrome", "Chrome"),
+            ("action", "action"),
+            ("milestone", "milestone"),
+            ("insights", "insights"),
+        ] {
+            let cands = dec.decode(query, &lex, &store, &ctx);
+            assert!(
+                cands.iter().take(3).any(|c| c.text == expected),
+                "expected intact {expected} for Shuangpin `{query}`, got {:?}",
+                cands.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+            );
+            assert!(
+                !cands.first().is_some_and(|c| c.text.contains(' ')),
+                "top candidate for Shuangpin `{query}` split with spurious space: {:?}",
+                cands.first()
+            );
+        }
     }
 }

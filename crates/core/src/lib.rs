@@ -3801,8 +3801,8 @@ mod tests {
                 let resp = engine.process_key(sid, shifted, 100);
                 assert!(resp.handled);
                 assert_eq!(resp.committed_text, format!("你好{quote}"));
-                assert!(resp.preedit_text.is_empty());
-                assert!(resp.candidates.is_empty());
+                assert_eq!(resp.preedit_text, "");
+                assert_eq!(resp.candidates, [] as [chime_decoder::Candidate; 0]);
                 assert!(!resp.inline_english_mode);
             }
         }
@@ -3824,10 +3824,10 @@ mod tests {
             }
             let next = engine.process_key(sid, key(b']', 0x1E), 100);
             assert_eq!(next.page_index, 1);
-            assert!(next.committed_text.is_empty());
+            assert_eq!(next.committed_text, "");
             let prev = engine.process_key(sid, key(b'[', 0x21), 100);
             assert_eq!(prev.page_index, 0);
-            assert!(prev.committed_text.is_empty());
+            assert_eq!(prev.committed_text, "");
             let paged = engine.process_key(sid, key(b']', 0x1E), 100);
             assert_eq!(paged.page_index, 1);
             let selected = paged.candidates[paged.highlighted_index].text.clone();
@@ -3841,8 +3841,8 @@ mod tests {
             );
             assert!(resp.handled);
             assert_eq!(resp.committed_text, format!("{selected}{quote}"));
-            assert!(resp.preedit_text.is_empty());
-            assert!(resp.candidates.is_empty());
+            assert_eq!(resp.preedit_text, "");
+            assert_eq!(resp.candidates, [] as [chime_decoder::Candidate; 0]);
         }
     }
 
@@ -3858,7 +3858,7 @@ mod tests {
             };
             let resp = engine.process_key(sid, event, 100);
             assert!(!resp.handled);
-            assert!(resp.committed_text.is_empty());
+            assert_eq!(resp.committed_text, "");
         }
         assert!(engine.toggle_punctuation(sid).chinese_punctuation);
         assert!(engine.toggle_inline_english(sid).inline_english_mode);
@@ -3869,7 +3869,7 @@ mod tests {
             };
             let resp = engine.process_key(sid, event, 100);
             assert!(!resp.handled);
-            assert!(resp.committed_text.is_empty());
+            assert_eq!(resp.committed_text, "");
             assert!(resp.inline_english_mode);
         }
         assert!(!engine.toggle_inline_english(sid).inline_english_mode);
@@ -3890,7 +3890,7 @@ mod tests {
             ] {
                 let resp = engine.process_key(sid, bypass, 100);
                 assert!(!resp.handled);
-                assert!(resp.committed_text.is_empty());
+                assert_eq!(resp.committed_text, "");
             }
             let resp = engine.process_key(sid, event, 100);
             assert!(resp.handled);
