@@ -1793,11 +1793,11 @@ impl PackDictRag {
         results
     }
 
-    /// `[MODEL-GRADUATION SCAFFOLD -> Training v2.1 Mode I-Verse]`
-    /// Deterministically repairs mathematically unambiguous (`>= 5` exact-syllable match OR
-    /// `4`-char exact match corroborated by its `Tab` continuation) misheard verses, idioms,
-    /// xiehouyu, and proverbs directly from zero-copy `mmap` `.imepack` dictionaries when the
-    /// `0.6B` Pass 2 model leaves long homophone spans unrepaired
+    /// `[MODEL-GRADUATION SCAFFOLD -> Training v2.1 Mode I-Verse | Retire when trigger_rate < 0.5%
+    /// on N>=150 real-audio eval]` Deterministically repairs mathematically unambiguous (`>= 5`
+    /// exact-syllable match OR `4`-char exact match corroborated by its `Tab` continuation)
+    /// misheard verses, idioms, xiehouyu, and proverbs directly from zero-copy `mmap` `.imepack`
+    /// dictionaries when the `0.6B` Pass 2 model leaves long homophone spans unrepaired
     /// (`我是焦杨，军是柳，杨柳青杨，直上重霄。` -> `我失骄杨君失柳，杨柳轻飏直上重霄九。`).
     #[must_use]
     pub fn apply_exact_phonetic_repairs(&self, text: &str) -> String {

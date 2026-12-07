@@ -23,6 +23,7 @@ mod session;
 mod tokenizer;
 mod vad;
 mod worker;
+mod worker_guards;
 
 pub use crate::{
     edit_tagger::{BidirEditTagger, EditTagDecision, reconstruct_from_tags, split_edit_atoms},

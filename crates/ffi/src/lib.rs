@@ -1359,4 +1359,67 @@ mod tests {
         unsafe { chime_engine_free(engine) };
         Ok(())
     }
+
+    unsafe extern "C" fn noop_wake_cb(_ctx: *mut c_void) {}
+
+    #[test]
+    fn rfc64_p5_ffi_fuzz_json_and_null_safety() -> Result<(), Box<dyn std::error::Error>> {
+        let engine = chime_engine_new();
+        assert!(!engine.is_null());
+
+        // Null-engine / null-string safety across FFI boundaries.
+        unsafe {
+            chime_sync_context_ex(std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null());
+            chime_register_async_wake_callback(engine, std::ptr::null_mut(), Some(noop_wake_cb));
+            chime_register_async_wake_callback(engine, std::ptr::null_mut(), None);
+        }
+
+        let bundle = CString::new("app.tyrchen.chime.fuzz")?;
+        let sid = unsafe { chime_session_create(engine, bundle.as_ptr()) };
+        assert_ne!(sid, 0);
+
+        let left = CString::new("前面有一段上下文")?;
+        let right = CString::new("后面还有文本")?;
+        unsafe {
+            chime_sync_context_ex(engine, sid, left.as_ptr(), right.as_ptr());
+            chime_sync_context_ex(engine, sid, std::ptr::null(), std::ptr::null());
+        }
+
+        // Malformed / adversarial JSON must return false or safe error JSON without panicking.
+        for bad in [
+            "",
+            "{",
+            "[]",
+            "null",
+            "{\"unknown_field\": 123}",
+            "{\"page_size\": -999999999999999999999}",
+        ] {
+            let cstr = CString::new(bad)?;
+            let ok = unsafe { chime_set_config_json(engine, cstr.as_ptr()) };
+            let _ = ok;
+            let sync_ptr = unsafe { chime_import_user_sync_json(engine, cstr.as_ptr()) };
+            if !sync_ptr.is_null() {
+                unsafe { chime_string_free(sync_ptr) };
+            }
+        }
+
+        let counters_ptr = unsafe { chime_runtime_counters_json(engine) };
+        assert!(!counters_ptr.is_null());
+        let counters_json = unsafe { CStr::from_ptr(counters_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { chime_string_free(counters_ptr) };
+        let parsed: serde_json::Value = serde_json::from_str(&counters_json)?;
+        assert!(parsed.get("freeze_window_triggered").is_some());
+
+        // Fuzz arbitrary ASCII bytes and key codes through `chime_process_key`.
+        for b in [0u8, b'a', b'z', b' ', b'\'', b'1', 0x7F, 0xFF] {
+            let ptr = unsafe { chime_process_key(engine, sid, b, 0, false, false, false) };
+            assert!(!ptr.is_null());
+            unsafe { chime_string_free(ptr) };
+        }
+
+        unsafe { chime_engine_free(engine) };
+        Ok(())
+    }
 }
