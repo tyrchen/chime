@@ -22,6 +22,8 @@ const MAX_SEQ_LEN: usize = 256;
 const MAX_BATCH_ROWS: usize = 256;
 /// Maximum candidate gather width per row (e.g. up to 512 allowed next tokens).
 const MAX_GATHER_WIDTH: usize = 512;
+/// Static `Private` scratch arena capacity (`12 MiB` covers `MAX_BATCH_ROWS = 256` + Multi-LoRA).
+const SCRATCH_ARENA_BYTES: usize = 12 * 1024 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -241,10 +243,11 @@ pub struct MetalBi12lModel {
     ctx: MetalContext,
     pipes: Pipelines,
     weights: LoadedBi12lWeights,
-    arena: ScratchArena,
-    /// Single unified GPU-private KV pool `[num_layers, 2 (K/V), MAX_KV_SLOTS, n_kv, head_dim]`
-    /// (`half`) so all 12 layers share ONE `MTLBuffer` allocation.
-    kv_pool: MetalBuffer,
+    /// On-demand `Private` scratchpad arena (`12 MiB` when active; dropped to `None` on idle
+    /// trim).
+    arena: Option<ScratchArena>,
+    /// On-demand unified `Private` KV pool (`48 MiB` when active; dropped to `None` on idle trim).
+    kv_pool: Option<MetalBuffer>,
     /// Byte size of one layer's K (or V) slab inside `kv_pool`.
     kv_layer_bytes: usize,
     /// Reusable shared staging buffers (zero per-step allocation).
@@ -285,15 +288,7 @@ impl MetalBi12lModel {
         let weights = load_bi12l_weights(&ctx, model_dir)?;
         let cfg = &weights.config;
 
-        // Static Private ScratchArena: 12 MiB covers `MAX_BATCH_ROWS = 256` including optional
-        // unfused `gate_up_raw` + `lora_low` when Multi-LoRA adapters are active.
-        let arena = ctx.alloc_arena(12 * 1024 * 1024)?;
-
         let kv_layer_bytes = MAX_KV_SLOTS * cfg.num_key_value_heads * cfg.head_dim * 2;
-        let kv_pool = ctx.alloc_buffer(
-            cfg.num_hidden_layers * 2 * kv_layer_bytes,
-            StorageMode::Private,
-        )?;
 
         let token_ids_buf = ctx.alloc_buffer(MAX_BATCH_ROWS * 4, StorageMode::Shared)?;
         let rope_offsets_buf = ctx.alloc_buffer(MAX_BATCH_ROWS * 4, StorageMode::Shared)?;
@@ -313,8 +308,8 @@ impl MetalBi12lModel {
             ctx,
             pipes,
             weights,
-            arena,
-            kv_pool,
+            arena: None,
+            kv_pool: None,
             kv_layer_bytes,
             token_ids_buf,
             rope_offsets_buf,
@@ -397,6 +392,47 @@ impl MetalBi12lModel {
         if self.pool_epoch == 0 {
             self.pool_epoch = 1;
         }
+    }
+
+    /// Releases the `60 MiB` GPU-private working set (`kv_pool` + `ScratchArena`) back to macOS
+    /// unified memory while idle and invalidates cached KV prefix state so the next keystroke
+    /// reallocates cleanly on demand (`< 0.1 ms`).
+    pub fn trim_memory(&mut self) {
+        self.arena = None;
+        self.kv_pool = None;
+        self.cached_prefix.clear();
+        self.cached_lora_scales.clear();
+        self.next_token_log_probs.clear();
+        self.reset_beam_pool();
+    }
+
+    fn ensure_working_memory(&mut self) -> Result<()> {
+        if self.arena.is_none() {
+            self.arena = Some(self.ctx.alloc_arena(SCRATCH_ARENA_BYTES)?);
+        }
+        if self.kv_pool.is_none() {
+            let total = self.weights.config.num_hidden_layers * 2 * self.kv_layer_bytes;
+            self.kv_pool = Some(self.ctx.alloc_buffer(total, StorageMode::Private)?);
+        }
+        Ok(())
+    }
+
+    fn arena_ref(&self) -> Result<&ScratchArena> {
+        self.arena
+            .as_ref()
+            .ok_or_else(|| MetalError::Execution("scratch arena not initialized".to_owned()))
+    }
+
+    fn arena_mut(&mut self) -> Result<&mut ScratchArena> {
+        self.arena
+            .as_mut()
+            .ok_or_else(|| MetalError::Execution("scratch arena not initialized".to_owned()))
+    }
+
+    fn kv_pool_ref(&self) -> Result<&MetalBuffer> {
+        self.kv_pool
+            .as_ref()
+            .ok_or_else(|| MetalError::Execution("kv pool not initialized".to_owned()))
     }
 
     /// Number of remaining free physical beam slots in the paged KV pool.
@@ -904,7 +940,8 @@ impl MetalBi12lModel {
 
         self.pipes.ensure_qmm_4b(&self.ctx, m)?;
         self.pipes.ensure_aux_pipes(&self.ctx)?;
-        self.arena.reset();
+        self.ensure_working_memory()?;
+        self.arena_mut()?.reset();
         let slots = self.reserve_scratch_slots(m, false)?;
         let mut batch = self.ctx.begin_batch()?;
         self.encode_backbone(&mut batch, m, m, &slots, &[])?;
@@ -916,7 +953,7 @@ impl MetalBi12lModel {
         let count = m * self.weights.config.hidden_size;
         let count_u32 = u32::try_from(count).unwrap_or(0);
         batch.set_pipeline(copy_pipe)?;
-        batch.set_buffer(0, self.arena.view_slot(slots.normed)?)?;
+        batch.set_buffer(0, self.arena_ref()?.view_slot(slots.normed)?)?;
         batch.set_buffer(1, self.hidden_io_buf.view())?;
         batch.set_bytes(2, &count_u32)?;
         batch.dispatch_threads((count, 1, 1), (128.min(count), 1, 1))?;
@@ -1027,27 +1064,33 @@ impl MetalBi12lModel {
 
         self.pipes.ensure_qmm_4b(&self.ctx, m)?;
         self.pipes.ensure_aux_pipes(&self.ctx)?;
-        self.arena.reset();
-
+        self.ensure_working_memory()?;
         let q_dim = eagle.num_attention_heads * eagle.head_dim;
         let kv_dim = eagle.num_key_value_heads * eagle.head_dim;
-        let s_tok_emb = self.arena.alloc_slot(m * d * 2)?;
-        let s_fused = self.arena.alloc_slot(m * d * 2 * 2)?;
-        let s_hidden = self.arena.alloc_slot(m * d * 2)?;
-        let s_normed = self.arena.alloc_slot(m * d * 2)?;
-        let s_qkv = self.arena.alloc_slot(m * (q_dim + 2 * kv_dim) * 2)?;
-        let s_q_rot = self.arena.alloc_slot(m * q_dim * 2)?;
-        let s_attn = self.arena.alloc_slot(m * q_dim * 2)?;
-        let s_gate_up = self.arena.alloc_slot(m * eagle.inter_size * 2)?;
+        let (s_tok_emb, s_fused, s_hidden, s_normed, s_qkv, s_q_rot, s_attn, s_gate_up) = {
+            let arena = self.arena_mut()?;
+            arena.reset();
+            (
+                arena.alloc_slot(m * d * 2)?,
+                arena.alloc_slot(m * d * 2 * 2)?,
+                arena.alloc_slot(m * d * 2)?,
+                arena.alloc_slot(m * d * 2)?,
+                arena.alloc_slot(m * (q_dim + 2 * kv_dim) * 2)?,
+                arena.alloc_slot(m * q_dim * 2)?,
+                arena.alloc_slot(m * q_dim * 2)?,
+                arena.alloc_slot(m * eagle.inter_size * 2)?,
+            )
+        };
 
-        let v_tok_emb = self.arena.view_slot(s_tok_emb)?;
-        let v_fused = self.arena.view_slot(s_fused)?;
-        let v_hidden = self.arena.view_slot(s_hidden)?;
-        let v_normed = self.arena.view_slot(s_normed)?;
-        let v_qkv = self.arena.view_slot(s_qkv)?;
-        let v_q_rot = self.arena.view_slot(s_q_rot)?;
-        let v_attn = self.arena.view_slot(s_attn)?;
-        let v_gate_up = self.arena.view_slot(s_gate_up)?;
+        let arena = self.arena_ref()?;
+        let v_tok_emb = arena.view_slot(s_tok_emb)?;
+        let v_fused = arena.view_slot(s_fused)?;
+        let v_hidden = arena.view_slot(s_hidden)?;
+        let v_normed = arena.view_slot(s_normed)?;
+        let v_qkv = arena.view_slot(s_qkv)?;
+        let v_q_rot = arena.view_slot(s_q_rot)?;
+        let v_attn = arena.view_slot(s_attn)?;
+        let v_gate_up = arena.view_slot(s_gate_up)?;
 
         let m_u32 = u32::try_from(m).unwrap_or(0);
         let d_u32 = u32::try_from(d).unwrap_or(0);
@@ -1212,7 +1255,9 @@ impl MetalBi12lModel {
 
         // 4. Final `eagle.out_norm` on the last row -> copy to `hidden_io_buf[0..D]`
         let last_off = (m - 1) * d * 2;
-        let last_hidden = self.arena.view_slot((s_hidden.0 + last_off, d * 2))?;
+        let last_hidden = self
+            .arena_ref()?
+            .view_slot((s_hidden.0 + last_off, d * 2))?;
         let last_norm_p = NormParams {
             m: 1,
             d: d_u32,
@@ -1253,7 +1298,8 @@ impl MetalBi12lModel {
         if active_lora {
             self.pipes.ensure_lora_pipes(&self.ctx)?;
         }
-        self.arena.reset();
+        self.ensure_working_memory()?;
+        self.arena_mut()?.reset();
         let slots = self.reserve_scratch_slots(m, active_lora)?;
         let mut batch = self.ctx.begin_batch()?;
 
@@ -1262,7 +1308,7 @@ impl MetalBi12lModel {
         // Project ONLY the final row (`m - 1`) of `normed` through tied 8-bit `embed_tokens`!
         let last_row_off = (m - 1) * cfg.hidden_size * 2;
         let last_norm = self
-            .arena
+            .arena_ref()?
             .view_slot((slots.normed.0 + last_row_off, cfg.hidden_size * 2))?;
         self.encode_quant_matmul(
             &mut batch,
@@ -1297,7 +1343,8 @@ impl MetalBi12lModel {
         if active_lora {
             self.pipes.ensure_lora_pipes(&self.ctx)?;
         }
-        self.arena.reset();
+        self.ensure_working_memory()?;
+        self.arena_mut()?.reset();
         let slots = self.reserve_scratch_slots(m, active_lora)?;
         let mut batch = self.ctx.begin_batch()?;
 
@@ -1314,7 +1361,7 @@ impl MetalBi12lModel {
         };
         let wa = &self.weights.weight_arena;
         batch.set_pipeline(&self.pipes.snlm_gather_q8)?;
-        batch.set_buffer(0, self.arena.view_slot(slots.normed)?)?;
+        batch.set_buffer(0, self.arena_ref()?.view_slot(slots.normed)?)?;
         batch.set_buffer(1, self.gather_ids_buf.view())?;
         batch.set_buffer(2, self.weights.embed_tokens.w_q.view(wa)?)?;
         batch.set_buffer(3, self.weights.embed_tokens.scales.view(wa)?)?;
@@ -1327,27 +1374,29 @@ impl MetalBi12lModel {
     }
 
     fn reserve_scratch_slots(&mut self, m: usize, need_lora: bool) -> Result<ScratchSlots> {
-        let cfg = &self.weights.config;
-        let q_dim = cfg.num_attention_heads * cfg.head_dim;
-        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let h = self.weights.config.hidden_size;
+        let inter = self.weights.config.intermediate_size;
+        let q_dim = self.weights.config.num_attention_heads * self.weights.config.head_dim;
+        let kv_dim = self.weights.config.num_key_value_heads * self.weights.config.head_dim;
+        let arena = self.arena_mut()?;
         let gate_up_raw = if need_lora {
-            Some(self.arena.alloc_slot(m * cfg.intermediate_size * 2 * 2)?)
+            Some(arena.alloc_slot(m * inter * 2 * 2)?)
         } else {
             None
         };
         let lora_low = if need_lora {
             // Up to rank 64 per adapter (`m * 64 * 4 B <= 64 KiB` for m = 256).
-            Some(self.arena.alloc_slot(m * 64 * 4)?)
+            Some(arena.alloc_slot(m * 64 * 4)?)
         } else {
             None
         };
         Ok(ScratchSlots {
-            hidden: self.arena.alloc_slot(m * cfg.hidden_size * 2)?,
-            normed: self.arena.alloc_slot(m * cfg.hidden_size * 2)?,
-            qkv: self.arena.alloc_slot(m * (q_dim + 2 * kv_dim) * 2)?,
-            q_rot: self.arena.alloc_slot(m * q_dim * 2)?,
-            attn_out: self.arena.alloc_slot(m * q_dim * 2)?,
-            gate_up: self.arena.alloc_slot(m * cfg.intermediate_size * 2)?,
+            hidden: arena.alloc_slot(m * h * 2)?,
+            normed: arena.alloc_slot(m * h * 2)?,
+            qkv: arena.alloc_slot(m * (q_dim + 2 * kv_dim) * 2)?,
+            q_rot: arena.alloc_slot(m * q_dim * 2)?,
+            attn_out: arena.alloc_slot(m * q_dim * 2)?,
+            gate_up: arena.alloc_slot(m * inter * 2)?,
             gate_up_raw,
             lora_low,
         })
@@ -1427,20 +1476,16 @@ impl MetalBi12lModel {
         #[allow(clippy::cast_precision_loss)]
         let attn_scale = 1.0_f32 / (cfg.head_dim as f32).sqrt();
 
-        let v_hidden = self.arena.view_slot(slots.hidden)?;
-        let v_normed = self.arena.view_slot(slots.normed)?;
-        let v_qkv = self.arena.view_slot(slots.qkv)?;
-        let v_q_rot = self.arena.view_slot(slots.q_rot)?;
-        let v_attn = self.arena.view_slot(slots.attn_out)?;
-        let v_gate_up = self.arena.view_slot(slots.gate_up)?;
-        let v_gate_up_raw = slots
-            .gate_up_raw
-            .map(|s| self.arena.view_slot(s))
-            .transpose()?;
-        let v_lora_low = slots
-            .lora_low
-            .map(|s| self.arena.view_slot(s))
-            .transpose()?;
+        let arena = self.arena_ref()?;
+        let kv_pool = self.kv_pool_ref()?;
+        let v_hidden = arena.view_slot(slots.hidden)?;
+        let v_normed = arena.view_slot(slots.normed)?;
+        let v_qkv = arena.view_slot(slots.qkv)?;
+        let v_q_rot = arena.view_slot(slots.q_rot)?;
+        let v_attn = arena.view_slot(slots.attn_out)?;
+        let v_gate_up = arena.view_slot(slots.gate_up)?;
+        let v_gate_up_raw = slots.gate_up_raw.map(|s| arena.view_slot(s)).transpose()?;
+        let v_lora_low = slots.lora_low.map(|s| arena.view_slot(s)).transpose()?;
 
         let active_loras: Vec<(usize, f32)> = self
             .loras
@@ -1494,12 +1539,9 @@ impl MetalBi12lModel {
 
         // 2. All 12 Transformer layers inside the same single encoder (7 dispatches/layer)!
         for (l_idx, layer) in self.weights.layers.iter().enumerate() {
-            let k_view = self
-                .kv_pool
-                .slice(l_idx * 2 * self.kv_layer_bytes, self.kv_layer_bytes)?;
-            let v_view = self
-                .kv_pool
-                .slice((l_idx * 2 + 1) * self.kv_layer_bytes, self.kv_layer_bytes)?;
+            let k_view = kv_pool.slice(l_idx * 2 * self.kv_layer_bytes, self.kv_layer_bytes)?;
+            let v_view =
+                kv_pool.slice((l_idx * 2 + 1) * self.kv_layer_bytes, self.kv_layer_bytes)?;
 
             // 2a. Zero-barrier 1-SG Input RMSNorm -> `normed`
             batch.set_pipeline(&self.pipes.rms_norm)?;

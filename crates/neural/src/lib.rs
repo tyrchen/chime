@@ -477,7 +477,7 @@ impl SafetensorsReranker {
                 let _ = mlx_rs::memory::clear_cache();
             }
             TransformerEngine::Metal(m) => {
-                m.model.borrow_mut().reset_beam_pool();
+                m.model.borrow_mut().trim_memory();
             }
         }
     }

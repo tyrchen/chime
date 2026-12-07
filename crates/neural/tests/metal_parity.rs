@@ -425,5 +425,19 @@ fn stage2_lora_router_smartpunct_eagle_parity() {
         }
         println!("[MULTI-LORA BEAM B=4 scales={scales:?}] max_diff={b_max:.5}");
         assert!(b_max < 0.03, "Multi-LoRA beam max_diff={b_max}");
+
+        // 4. Verify idle `trim_memory()` releases KV/scratch pools and seamlessly reallocates!
+        metal_m.trim_memory();
+        metal_m
+            .ensure_prefix_cached_with_scales(&prefix, &scales)
+            .unwrap();
+        let after_lps = metal_m.next_token_log_probs();
+        let after_top1 = after_lps
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        assert_eq!(after_top1, mlx_top1, "post-trim_memory top1 mismatch");
     }
 }
