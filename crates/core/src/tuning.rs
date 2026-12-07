@@ -72,8 +72,8 @@ impl Default for TimingBudgetConfig {
             commit_flush_timeout_ms: 140,
             oov_rerank_budget_ms: 25,
             sentence_rerank_budget_ms: 35,
-            exempt_uninteracted_freeze: false,
-            flush_whenever_route_a_pending: false,
+            exempt_uninteracted_freeze: true,
+            flush_whenever_route_a_pending: true,
         }
     }
 }

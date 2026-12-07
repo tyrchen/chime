@@ -168,7 +168,7 @@ enum ActorCmd {
     ConfigureTier2 {
         model_dir: Option<PathBuf>,
         config: Tier2Config,
-        reply_tx: Sender<Result<bool, String>>,
+        reply_tx: Option<Sender<Result<bool, String>>>,
     },
     SetSearchConfig {
         beam_cfg: crate::BeamSearchConfig,
@@ -408,12 +408,23 @@ impl AsyncRerankHandle {
             .send(ActorCmd::ConfigureTier2 {
                 model_dir: model_dir.map(Path::to_path_buf),
                 config,
-                reply_tx,
+                reply_tx: Some(reply_tx),
             })
             .map_err(|e| format!("worker channel closed: {e}"))?;
         reply_rx
             .recv()
             .map_err(|e| format!("tier2 reply channel closed: {e}"))?
+    }
+
+    /// Non-blocking fire-and-forget variant of [`Self::configure_tier2`] so UI / config reload
+    /// paths never block the main thread waiting on Tier-2 weight loading (`clade:RFC-64` M1.3 /
+    /// M4.2).
+    pub fn configure_tier2_async(&self, model_dir: Option<&Path>, config: Tier2Config) {
+        let _ = self.cmd_tx.try_send(ActorCmd::ConfigureTier2 {
+            model_dir: model_dir.map(Path::to_path_buf),
+            config,
+            reply_tx: None,
+        });
     }
 
     /// Returns `true` when an optional local Tier-2 reranker is currently mounted.
@@ -725,7 +736,7 @@ fn apply_configure_tier2(
     last_used: &mut Instant,
     model_dir: Option<&Path>,
     config: Tier2Config,
-    reply_tx: &Sender<Result<bool, String>>,
+    reply_tx: Option<&Sender<Result<bool, String>>>,
 ) {
     let res = if let Some(dir) = model_dir {
         match reranker.attach_tier2(dir, config) {
@@ -749,7 +760,9 @@ fn apply_configure_tier2(
         flag.store(false, Ordering::Relaxed);
         Ok(false)
     };
-    let _ = reply_tx.send(res);
+    if let Some(tx) = reply_tx {
+        let _ = tx.send(res);
+    }
 }
 
 fn run_route_a_request(
@@ -1018,6 +1031,7 @@ fn execute_route_a_timed(
             false
         }
         Err(flume::RecvTimeoutError::Timeout) => {
+            let tier2_started_at = Instant::now();
             if !ctx.reranker.has_tier2()
                 && let Some((ref dir, cfg)) = *ctx.tier2_saved_spec
             {
@@ -1034,8 +1048,12 @@ fn execute_route_a_timed(
             ) && out.first().map(|c| c.text.as_str()) != prev_top.as_deref()
             {
                 ctx.tier2_changed_top1.fetch_add(1, Ordering::Relaxed);
+                // Measure `elapsed_ms` from Tier-2 execution start (not `dispatched_at`) so the
+                // intentional 95..215 ms burst coalesce + 80 ms pause debounce never causes the
+                // anti-jitter freeze guard to discard Tier-2's upgrade (`clade:RFC-64` M1.1).
+                let _ = dispatched_at;
                 let elapsed_ms =
-                    u64::try_from(dispatched_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    u64::try_from(tier2_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let _ = ctx.route_a_result_tx.try_send(RouteAResult {
                     session_id,
                     generation_id,
@@ -1181,7 +1199,7 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
                 ctx.tier2_last_used,
                 model_dir.as_deref(),
                 config,
-                &reply_tx,
+                reply_tx.as_ref(),
             );
         }
     }

@@ -238,6 +238,8 @@ struct InputSession {
     /// Space or punctuation before the coalesce timer expires).
     #[cfg(feature = "neural-mlx")]
     pending_route_a_gen: Option<u64>,
+    #[cfg(feature = "neural-mlx")]
+    pending_tier2_gen: Option<u64>,
     /// Most recent finalized voice dictation commit `(text, epoch_secs)` for passive keyboard
     /// retype correction learning and unified rolling context.
     last_voice_commit: Option<(String, u64)>,
@@ -282,6 +284,8 @@ impl InputSession {
             last_route_a_checkpoint_len: 0,
             #[cfg(feature = "neural-mlx")]
             pending_route_a_gen: None,
+            #[cfg(feature = "neural-mlx")]
+            pending_tier2_gen: None,
             last_voice_commit: None,
             last_voice_log_id: 0,
         }
@@ -322,6 +326,7 @@ impl InputSession {
             self.ema_key_gap_ms = 0.0;
             self.last_route_a_checkpoint_len = 0;
             self.pending_route_a_gen = None;
+            self.pending_tier2_gen = None;
         }
     }
 
@@ -742,7 +747,7 @@ impl ChimeEngine {
         } else {
             None
         };
-        let _ = worker.configure_tier2(target_dir.as_deref(), t2_cfg);
+        worker.configure_tier2_async(target_dir.as_deref(), t2_cfg);
     }
 
     #[cfg(not(feature = "neural-mlx"))]
@@ -1326,6 +1331,27 @@ impl ChimeEngine {
         false
     }
 
+    /// Returns `true` when `session_id` has an in-flight asynchronous Route A or Phase-2 Tier-2
+    /// decode for its current `generation_id` that macOS polling should keep awaiting
+    /// (`clade:RFC-64` M1.3).
+    #[must_use]
+    pub fn has_pending_async_work(&self, session_id: u64) -> bool {
+        #[cfg(feature = "neural-mlx")]
+        {
+            self.sessions.iter().any(|s| {
+                s.id == session_id
+                    && !s.user_touched_candidates
+                    && (s.pending_route_a_gen == Some(s.generation_id)
+                        || s.pending_tier2_gen == Some(s.generation_id))
+            })
+        }
+        #[cfg(not(feature = "neural-mlx"))]
+        {
+            let _ = session_id;
+            false
+        }
+    }
+
     /// Polls completed asynchronous Stage-2 neural reranks and asynchronous Route A neural beam
     /// decodes, applying the Anti-Jitter Freeze Window before refreshing the candidate bar.
     #[cfg(not(feature = "neural-mlx"))]
@@ -1457,6 +1483,9 @@ impl ChimeEngine {
             {
                 if ra.is_tier2 {
                     self.counters.inc_tier2_dropped_stale();
+                    if self.sessions[pos].pending_tier2_gen == Some(ra.generation_id) {
+                        self.sessions[pos].pending_tier2_gen = None;
+                    }
                 }
                 if self.sessions[pos].pending_route_a_gen == Some(ra.generation_id) {
                     self.sessions[pos].pending_route_a_gen = None;
@@ -1482,6 +1511,9 @@ impl ChimeEngine {
             // Route A (`BI-12L` constrained neural beam) is the authoritative semantic decoder;
             // Stage-1 Frame-0 is only an instant 0.3 ms placeholder while Route A completes.
             self.sessions[pos].pending_route_a_gen = None;
+            if ra.is_tier2 {
+                self.sessions[pos].pending_tier2_gen = None;
+            }
             let exempt_freeze = self.tuning.timing.exempt_uninteracted_freeze
                 && !self.sessions[pos].user_touched_candidates;
             let final_cands = if exempt_freeze {
@@ -2358,6 +2390,7 @@ impl ChimeEngine {
         self.build_snapshot(idx, true, String::new())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn recompute_session(&mut self, idx: usize, now_epoch_secs: u64) -> EngineResponse {
         self.sessions[idx].generation_id = self.sessions[idx].generation_id.saturating_add(1);
         self.sessions[idx].selected_global_idx = 0;
@@ -2368,6 +2401,7 @@ impl ChimeEngine {
         #[cfg(feature = "neural-mlx")]
         {
             self.sessions[idx].pending_route_a_gen = None;
+            self.sessions[idx].pending_tier2_gen = None;
         }
 
         if self.sessions[idx].raw_buffer.is_empty() {
@@ -2429,12 +2463,20 @@ impl ChimeEngine {
             ) {
                 RouteADispatch::Sync(route_a_cands) => {
                     cands = route_a_cands;
+                    if worker.has_tier2() {
+                        self.sessions[idx].pending_tier2_gen =
+                            Some(self.sessions[idx].generation_id);
+                    }
                 }
                 RouteADispatch::PendingAsync => {
                     // Frame-0 fast return: render Stage-1 immediately without blocking the macOS
                     // main thread; record `pending_route_a_gen` so Space/punctuation commit can
                     // flush any coalescing decode cleanly instead of falling back to Stage-1.
                     self.sessions[idx].pending_route_a_gen = Some(self.sessions[idx].generation_id);
+                    if worker.has_tier2() {
+                        self.sessions[idx].pending_tier2_gen =
+                            Some(self.sessions[idx].generation_id);
+                    }
                 }
                 RouteADispatch::SkipMidSyllable => {
                     // User is mid-syllable on a trailing consonant that will be superseded in
@@ -3163,6 +3205,7 @@ impl ChimeEngine {
                 });
                 if self.tuning.timing.flush_whenever_route_a_pending || within_legacy_window {
                     self.sessions[idx].pending_route_a_gen = None;
+                    self.sessions[idx].pending_tier2_gen = None;
                     let session_id = self.sessions[idx].id;
                     let generation_id = self.sessions[idx].generation_id;
                     if let Some(ra) = self.async_reranker.as_ref().and_then(|worker| {

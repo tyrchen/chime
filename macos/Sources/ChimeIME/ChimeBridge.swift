@@ -1527,7 +1527,9 @@ public final class ChimeEngineBridge {
     private func scheduleAsyncRerankPoll(controllerKey: ObjectIdentifier, sessionId: UInt64) {
         pollTasks[controllerKey]?.cancel()
         pollTasks[controllerKey] = Task { @MainActor [weak self] in
-            for delayMs in [15, 35, 55, 75, 100, 120, 150] {
+            // Continue polling across Phase-1 (Tier-1 Route A) and Phase-2 (Tier-2 pause upgrade)
+            // until Rust reports no pending async work for the current generation (`RFC-64` M1.3).
+            for delayMs in [15, 35, 55, 75, 100, 120, 150, 180] {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 if Task.isCancelled { return }
                 guard let self, let handle = self.handle, let slot = self.slots[controllerKey], slot.sessionId == sessionId else {
@@ -1542,7 +1544,9 @@ public final class ChimeEngineBridge {
                             preservePosition: true
                         )
                     }
-                    return
+                    if !chime_has_pending_async_work(handle, sessionId) {
+                        return
+                    }
                 }
             }
         }

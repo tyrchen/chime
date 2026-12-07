@@ -520,6 +520,22 @@ pub unsafe extern "C" fn chime_runtime_counters_json(
     }
 }
 
+/// Returns `true` while `session_id` still has pending asynchronous Route A or Phase-2 Tier-2
+/// neural work for its current generation so macOS polling continues until Tier-2 lands
+/// (`clade:RFC-64` M1.3).
+///
+/// # Safety
+///
+/// `engine` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_has_pending_async_work(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+) -> bool {
+    // SAFETY: Caller contract.
+    unsafe { with_engine_ref(engine, false, |eng| eng.has_pending_async_work(session_id)) }
+}
+
 /// C callback used by [`chime_session_rescore_guided`] to score a batch of candidate prefixes or
 /// full sentences on an external accelerator (such as iOS `CoreML` Apple Neural Engine).
 ///
