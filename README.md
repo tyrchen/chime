@@ -12,25 +12,25 @@
 
 **Chime** 是一款专为 **macOS 14+（Apple Silicon）** 打造的 **100% 本地离线、零遥测**中文神经拼音与离线双语语音输入法，使用 **Rust** 编写核心解码、语音推理与 MLX Metal 引擎、**Swift 6** 编写原生 `InputMethodKit` 界面。
 
-在 **`v0.34.0`**（含 RFC-64 真实分布精度、内存与响应延迟全阶段优化）中，Chime 全面升级了端侧神经拼音、离线双语语音与本地润色架构：
-- **键盘拼音引擎 · 真实分布校准 + 零阻塞推送唤醒**：基于 **`139.6 MB` BI-12L `SOUP-50 + SNLM`**（`v0.30.0`），引入**在线个人分布校准融合权重**（1–2 字独立输入准确率 `+4.36%`、个人真实回放 `86.20%` Top-1 / `96.70%` Hit@5）、**Shared Prefix KV 束搜索内存瘦身**、`dev_suite` **`95.47%`** / 盲测 `test_holdout` **`95.54%`**（`p50 = 88.0 ms`，`polyphone_context` `100.0%`）；同时修复长句快打上屏路径（85 ms/key 模拟下实际 Committed Top-1 **`55.00% → 90.00%`**、Stage-1 占位上屏率 `66.67% → 11.67%`），并用 GPU worker 主动推送唤醒取代固定轮询、`SQLite` 单事务批量写盘，支持 `ue ↔ ve` 默认兼容、单音节全量翻页、6 套清淡素雅主题、`EAGLE-1L` 灰字 `Tab` 续写与 `.chimesync` 跨设备同步。
-- **双档离线双语语音 + 统一单 `1.7B` 润色归属 + `78 KB` 因果神经 VAD v2**：支持一键切换 `v0.23.0` 标准版 `0.6B`（`456 MB`）与 `Mac Pro 1.7B`（`807 MB`）声学模型，配合 `v0.28.4` `BidirEditTagger`（`74 MB`）、`v0.34.0` 共享 `Qwen3-1.7B` `rewrite_lora`（`15.3 MB`，与选区语音改写共用单一常驻 `1.7B` 实例，消除第二份 ~1.2 GB 重复驻留）以及 `HotwordBiasTrie` 词表级热词偏置、基于真实解码 log-prob 的高置信直通门控、有状态 `AVAudioConverter` 抗混叠重采样和 `180 ms` 尾音保护窗。
+在 **`v0.35.0`**（完整落地 `RFC-64` 真实分布准确率、内存瘦身与响应速度全阶段升级）中，Chime 全面升级了端侧神经拼音、离线双语语音与本地润色架构：
+- **键盘拼音引擎 · 真实分布校准 + 零阻塞推送唤醒**：基于 **`139.6 MB` BI-12L `SOUP-50 + SNLM`**（`v0.30.0`），引入**在线个人分布校准融合权重**（1–2 字独立输入准确率 `+4.36%`、个人真实回放 `86.20%` Top-1 / `96.70%` Hit@5）、**Shared Prefix KV 束搜索内存瘦身**与多音字读音先验，`dev_suite` 达 **`95.47%`**、盲测 `test_holdout` 达 **`95.54%`**（`p50 = 88.0 ms`，`polyphone_context` `100.0%`）；同时修复长句快打上屏路径（85 ms/key 模拟下实际 Committed Top-1 **`55.00% → 90.00%`**、Stage-1 占位上屏率 `66.67% → 11.67%`），用 GPU worker 主动推送唤醒取代固定轮询、`SQLite` 单事务批量写盘，并支持 `ue ↔ ve` 默认兼容、单音节全量翻页、6 套清淡素雅主题、`EAGLE-1L` 灰字 `Tab` 续写与 `.chimesync` 跨设备同步。
+- **双档离线双语语音 + 统一单 `1.7B` 润色归属 + `78 KB` 因果神经 VAD v2**：支持一键切换 `v0.23.0` 标准版 `0.6B`（`456 MB`）与 `Mac Pro 1.7B`（`807 MB`）声学模型，配合 `v0.28.4` `BidirEditTagger`（`74.4 MB`）、`v0.34.0` 共享 `Qwen3-1.7B` `rewrite_lora`（`15.3 MB`，与选区语音改写共用单一常驻 `1.7B` 进程，彻底消除第二份 ~1.2 GB 重复驻留，三进程全开峰值降至 `1.72 GiB`、空闲 150s 自动归零回落至单宿主 `~159 MiB`）以及 `HotwordBiasTrie` 词表级热词偏置、基于真实解码 log-prob 的高置信直通门控、有状态 `AVAudioConverter` 抗混叠重采样和 `180 ms` 尾音保护窗。
 
 - **在线交互体验与下载中心**：[https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
 - **学术论文预印本（PDF）**：[*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf)（Typst 源码位于 [`paper/`](paper/)）
-- **最新发布版本（`v0.34.0`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **最新发布版本（`v0.35.0`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## 下载与安装（`v0.34.0`）
+## 下载与安装（`v0.35.0`）
 
 系统要求：**macOS 14.0（Sonoma）/ macOS 15（Sequoia）/ macOS 26（Tahoe）及以上**，搭载 **Apple Silicon（`M1` / `M2` / `M3` / `M4` / `M5`）** 的 Mac。
 
 | 发布产物 | 下载直链 | 体积 | 说明 |
 | :--- | :--- | ---: | :--- |
-| **macOS 全功能安装包（`.pkg`）** | [**`Chime-v0.34.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `163 MB` | 内置 `v0.30.0` BI-12L SNLM + `EAGLE-1L` + 智能标点头 + `78 KB` 因果神经 VAD v2（`macOS 14.0+` 全兼容 Metal 库）；安装至 `~/Library/Input Methods/Chime.app`，此后升级走 **`18.2 MB` 瘦身差分包**，**无需密码/指纹、静默完成且自动同步更新已安装模型** |
-| **便携版应用包（`.zip`）** | [**`Chime-v0.34.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `163 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
-| **瘦身增量应用包（自动更新）** | [**`Chime-app-v0.34.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.34.0/Chime-app-v0.34.0-macos-arm64.zip) | `18.2 MB` | 仅包含 App 二进制与资源，供内置更新器静默差分升级使用 |
+| **macOS 全功能安装包（`.pkg`）** | [**`Chime-v0.35.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `157 MB` | 内置 `v0.30.0` BI-12L SNLM + `EAGLE-1L` + 智能标点头 + `78 KB` 因果神经 VAD v2（`macOS 14.0+` 全兼容 Metal 库）；安装至 `~/Library/Input Methods/Chime.app`，此后升级走 **`18.0 MB` 瘦身差分包**，**无需密码/指纹、静默完成且自动同步更新已安装模型** |
+| **便携版应用包（`.zip`）** | [**`Chime-v0.35.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `157 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
+| **瘦身增量应用包（自动更新）** | [**`Chime-app-v0.35.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.35.0/Chime-app-v0.35.0-macos-arm64.zip) | `18.0 MB` | 仅包含 App 二进制与资源，供内置更新器静默差分升级使用 |
 | **双向语音润色引擎（`v0.28.4`）** | [**`chime-voice-edit-tagger-v0.28.4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.28.4/chime-voice-edit-tagger-v0.28.4.zip) | `74.4 MB` | 6 层双向 `Qwen3-0.6B` 51K 无损词表 `BF16 + 4-bit MLX` 编辑标注引擎，Pass 2 耗时 **`2–5 ms`**、数学零幻觉/零截断；可在 **偏好设置 → 语音输入** 一键按需安装 |
 | **统一润色 & 改写 LoRA（`v0.34.0`）** | [**`chime-rewrite-lora-qwen3-1.7b-r16-v14.zip`**](https://github.com/tyrchen/chime/releases/download/v0.34.0/chime-rewrite-lora-qwen3-1.7b-r16-v14.zip) | `15.3 MB` | Rank-16 `v14` 统一语音润色与选区改写 LoRA，挂载于单一常驻 `Qwen3-1.7B` 改写进程（支持 `[HISTORY]` 跨模态上下文与 `KEEP` 早退） |
 | **标准版离线语音包（0.6B · 默认推荐）** | [**`chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.23.0/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip) | `456 MB` | 默认推荐：`Wave 15` 联合编解码 QAT（`a4e8d4-g64`），双语技术词偏置 + 自动 ITN 与句首重说回退、零静音回声；推荐在 **偏好设置 → 语音输入** 一键安装 |
@@ -116,11 +116,19 @@
 | `v0.17.0` · + 可选 `<500 MB` `14B-BI-16L` Tier-2（门控 14.8%） | `139.6 MB` (+481 MB) | `96.7%+` | `96.26%` (`MRR 0.976`) | `94.36%` (`MRR 0.9543`, `p50 93.4 ms`) | — | — |
 | **`v0.18.0–v0.22.0` · 动态个人实体 + Route-A 混合简拼 + 混输纠错 + `.chimesync` 跨端同步（纯单模型）** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (`MRR 0.9707`) | **`94.06%`** (**`MRR 0.9530`**, `code_switch +5.08%`) | — | **`82.07%`** (`Hit@5 91.25%`) |
 | **`v0.18.0–v0.22.0` · + 可选 `<500 MB` `14B-BI-16L` Tier-2（门控 14.5%）** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.10%`** (`MRR 0.9746`) | **`94.55%`** (`MRR 0.9560`) | — | — |
-| **`v0.34.0+` · `v0.30.0` BI-12L + 融合权重校准 + Shared Prefix KV + 多音字先验（纯单模型）** | **`139.6 MB`** | **`95.0%+`** | **`95.47%`** (`MRR 0.9711`) | **`95.54%`** (**`p50 88.0 ms`**, `polyphone 100%`) | — | — |
+| **`v0.35.0` · `v0.30.0` BI-12L + 融合权重校准 + Shared Prefix KV + 多音字先验（纯单模型）** | **`139.6 MB`** | **`95.0%+`** | **`95.47%`** (`MRR 0.9711`) | **`95.54%`** (**`p50 88.0 ms`**, `polyphone 100%`) | — | **`82.07%`** (`Hit@5 91.25%`) |
 
-> **真实输入体验（Engine-Level 节拍与个人回放基准）**：在模拟真实快打（`85 ms/key`, `110 ms Space`）的 `chime bench --engine-timing` 测试中，RFC-64 修复未交互防抖豁免与 pending Route-A 提交 flush 后，长句实际 **Committed Top-1** 从 `55.00%` 提升至 **`90.00% (+35.0%)`**，Stage-1 占位上屏率从 `66.67%` 降至 **`11.67%`**；在 1,000 条真实个人打字回放中，1–2 字独立输入准确率从 `80.06%` 跃升至 **`84.42% (+4.36%)`**。
+### `v0.35.0` 真实输入体验与内存实测前后对比（Apple Silicon 本机）
 
-### 离线双语语音 ASR & Chime Deliver Protocol v1 演进（`v0.19.0 → v0.34.0` · Wave 5 → Wave 15 / Pro 1.7B + 统一单 1.7B 润色）
+| 评测维度 | `v0.34.0` 基线 | `v0.35.0` 实测 | 改善幅度 |
+| :--- | ---: | ---: | :--- |
+| **真实快打上屏（`test_holdout` 60 句，85 ms/key + 110 ms Space）Committed Top-1** | `55.00%` | **`90.00%`** | **`+35.00%`**（Stage-1 占位上屏 `66.67% → 11.67%`，提交等待 `p50 10.8 ms`） |
+| **个人真实回放（1,000 条保留集）1–2 字独立输入 / 单字 / 整体 Top-1** | `80.06% / 72.26% / 85.00%` | **`84.42% / 75.68% / 86.20%`** | **`+4.36% / +3.42% / +1.20%`**（`Hit@5 96.70%`） |
+| **实体同音干扰对抗集（`entity_distractor_suite.tsv`）** | — | **`91.67%`** (`11/12`) | `max_entity_bonus` 由 `9.5` 校准至 `4.5`，防高频热词误劫持 |
+| **语音 + 改写全开三进程峰值 RSS（单 `1.7B` 归属）** | `~2.8–3.0 GiB`（双 1.7B 峰值） | **`1.72 GiB`**（宿主 `159 MiB` + 语音 `1.00 GiB` + 改写 `562 MiB`） | **峰值省 `~1.1–1.2 GiB`**；空闲 150s worker 归零回落至 **`~159 MiB`**（冷启动 `43 MiB`） |
+| **Stage-1 增量词图微基准（挂载全量 40 万词 `core.imedict`）** | `< 800 μs` | **`p50 = 31.2 μs`**（`p95 594 μs`, `p99 755 μs`） | 单事务 SQLite WAL 写入 + GPU 推送唤醒（零固定轮询） |
+
+### 离线双语语音 ASR & Chime Deliver Protocol v1 演进（`v0.19.0 → v0.35.0` · Wave 5 → Wave 15 / Pro 1.7B + 统一单 1.7B 润色）
 
 | 版本与模型配置（120K 词表 `Qwen3-ASR`） | 模型体积 | `FLEURS` CER ↓ | `ASCEND` 实声混说 ↓ | 技术词有偏置 CER / 召回 | `Deliver-75` (`Act` / `FR` / `Sil`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
