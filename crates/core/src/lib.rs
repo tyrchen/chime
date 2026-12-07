@@ -2874,17 +2874,92 @@ impl ChimeEngine {
         let abbreviated = self.config.scheme != ShuangpinScheme::Full
             && shuangpin_initial_mask(self.config.scheme, lower_raw.as_bytes()).contains(&true);
         let merge_cfg = self.tuning.merge;
+        let fusion_cfg = self.tuning.fusion;
+        let has_left_ctx = !effective_left.trim().is_empty();
+        // Extract trailing 1..4 char token from `effective_left` for personal bigram lookup.
+        let prev_tail_2: String = effective_left
+            .trim_end()
+            .chars()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let prev_tail_1: String = effective_left
+            .trim_end()
+            .chars()
+            .last()
+            .map_or_default(|c| c.to_string());
+        let stage1_top_score = stage1_full.first().map_or(0.0_f32, |c| c.score);
+        let stage1_score_map: HashMap<&str, f32> = stage1_full
+            .iter()
+            .map(|c| {
+                (
+                    c.text.as_str(),
+                    (c.score - stage1_top_score).clamp(-12.0, 0.0),
+                )
+            })
+            .collect();
+
         for nc in ncands {
-            let habit_bonus = if nc.is_exact && nc.text.chars().count() >= 2 {
-                (self
-                    .user_store
-                    .score_boost(&lower_raw, &nc.text, app_bundle_id, now_epoch_secs)
-                    * merge_cfg.habit_scale)
-                    .clamp(merge_cfg.habit_min_clamp, merge_cfg.habit_max_clamp)
+            let final_score = if fusion_cfg.enabled {
+                let is_no_ctx_short = !has_left_ctx && nc.text.chars().count() <= 2;
+                let lex_rel = stage1_score_map
+                    .get(nc.text.as_str())
+                    .copied()
+                    .unwrap_or(-6.0);
+                let user_habit = if nc.is_exact {
+                    self.user_store
+                        .score_boost(&lower_raw, &nc.text, app_bundle_id, now_epoch_secs)
+                } else {
+                    0.0
+                };
+                let user_bigram = if prev_tail_2.is_empty() {
+                    0.0
+                } else {
+                    self.user_store
+                        .bigram_boost(&prev_tail_2, &nc.text)
+                        .max(self.user_store.bigram_boost(&prev_tail_1, &nc.text))
+                };
+                // Preserve any closure delta baked into `nc.score - (nc.lm_log_prob +
+                // nc.channel_cost)`
+                let closure_delta = nc.score - (nc.lm_log_prob + nc.channel_cost);
+                fusion_cfg.score(
+                    nc.lm_log_prob + closure_delta,
+                    nc.channel_cost,
+                    lex_rel,
+                    is_no_ctx_short,
+                    user_habit,
+                    user_bigram,
+                    nc.is_exact,
+                )
             } else {
-                0.0
+                let habit_bonus = if nc.is_exact && nc.text.chars().count() >= 2 {
+                    (self.user_store.score_boost(
+                        &lower_raw,
+                        &nc.text,
+                        app_bundle_id,
+                        now_epoch_secs,
+                    ) * merge_cfg.habit_scale)
+                        .clamp(merge_cfg.habit_min_clamp, merge_cfg.habit_max_clamp)
+                } else {
+                    0.0
+                };
+                let short_lex_bonus = if !has_left_ctx
+                    && nc.text.chars().count() <= 2
+                    && merge_cfg.short_no_ctx_lex_alpha > 0.0
+                {
+                    let lex_rel = stage1_score_map
+                        .get(nc.text.as_str())
+                        .copied()
+                        .unwrap_or(-6.0);
+                    merge_cfg.short_no_ctx_lex_alpha * lex_rel
+                } else {
+                    0.0
+                };
+                nc.score + habit_bonus + short_lex_bonus
             };
-            let final_score = nc.score + habit_bonus;
             min_neural_score = min_neural_score.min(final_score);
             merged_full.push(Candidate {
                 text: nc.text,

@@ -325,6 +325,11 @@ enum Commands {
         /// (simulates fixed Tier-2 Swift polling vs legacy stop-on-first-poll).
         #[arg(long, default_value_t = false)]
         swift_continue_poll: bool,
+        /// Optional path (in local temp dir) to dump strictly numerical candidate features from
+        /// the earlier training split of `--replay` for offline listwise fusion weight fitting
+        /// (`RFC-64` M2.3).
+        #[arg(long)]
+        dump_train_features: Option<PathBuf>,
     },
 }
 
@@ -748,6 +753,7 @@ fn main() -> Result<()> {
             space_delay_ms,
             max_cases,
             swift_continue_poll,
+            dump_train_features,
         } => {
             let tuning_cfg = if let Some(tp) = tuning.as_deref() {
                 chime_core::TuningConfig::load_from_path(tp)?
@@ -857,6 +863,7 @@ fn main() -> Result<()> {
                     beam_width,
                     &tuning_cfg,
                     attribution.as_deref(),
+                    dump_train_features.as_deref(),
                     record.as_deref(),
                     &tag,
                 )?;

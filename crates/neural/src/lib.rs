@@ -713,6 +713,7 @@ impl SafetensorsReranker {
     /// [`DynamicEntity`] entries ready for direct Route A beam injection.
     #[must_use]
     pub fn prepare_dynamic_entities(&self, raw: &[(String, String, f32)]) -> Vec<DynamicEntity> {
+        let cap = self.channel_cfg.max_entity_bonus.clamp(0.5, 9.5);
         let unk = self.vocab.unk_token;
         raw.iter()
             .filter_map(|(py, surf, boost)| {
@@ -721,7 +722,7 @@ impl SafetensorsReranker {
                     return None;
                 }
                 #[allow(clippy::cast_precision_loss)]
-                let scaled_bonus = (*boost * (ids.len().max(1) as f32)).min(9.5);
+                let scaled_bonus = (*boost * (ids.len().max(1) as f32)).min(cap);
                 Some(DynamicEntity {
                     pinyin: py.to_ascii_lowercase(),
                     surface: surf.clone(),

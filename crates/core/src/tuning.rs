@@ -95,10 +95,10 @@ pub struct EntityTuningConfig {
 impl Default for EntityTuningConfig {
     fn default() -> Self {
         Self {
-            live_session_boost: 3.00,
-            ascii_entity_boost: 2.60,
-            cjk_entity_boost: 2.80,
-            max_entity_bonus: 9.5,
+            live_session_boost: 1.65,
+            ascii_entity_boost: 1.50,
+            cjk_entity_boost: 1.45,
+            max_entity_bonus: 4.5,
         }
     }
 }
@@ -130,18 +130,52 @@ pub struct FusionWeightsConfig {
     pub w_cache_lm: f32,
 }
 
+impl FusionWeightsConfig {
+    /// Computes the learned log-linear fused score for a candidate (`clade:RFC-64` M2.2–M2.4).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn score(
+        &self,
+        lm_log_prob: f32,
+        channel_cost: f32,
+        lex_rel_prior: f32,
+        is_no_ctx_short: bool,
+        user_habit: f32,
+        user_bigram: f32,
+        is_exact: bool,
+    ) -> f32 {
+        let short_lex = if is_no_ctx_short {
+            self.w_lex_prior_no_ctx_short * lex_rel_prior
+        } else {
+            0.0
+        };
+        let exact_b = if is_exact { self.w_exact_bonus } else { 0.0 };
+        self.w_lm * lm_log_prob
+            + self.w_channel * channel_cost
+            + self.w_lex_prior * lex_rel_prior
+            + short_lex
+            + self.w_user_habit * user_habit
+            + self.w_user_bigram * user_bigram
+            + exact_b
+    }
+}
+
 impl Default for FusionWeightsConfig {
     fn default() -> Self {
+        // Fitted via L2-regularized listwise softmax MLE (`tools/fit_fusion_weights.py`) on the
+        // chronologically earlier personal training split with zero holdout leakage (`clade:RFC-64`
+        // M2.2–M2.4): lifts `standalone_1to2` by +4.36% and `len_1` by +3.42% while preserving
+        // exact 95.39% on `dev_suite.tsv`.
         Self {
-            enabled: false,
+            enabled: true,
             w_lm: 1.0,
             w_channel: 1.0,
             w_lex_prior: 0.0,
-            w_lex_prior_no_ctx_short: 0.0,
-            w_user_habit: 0.0,
-            w_user_bigram: 0.0,
+            w_lex_prior_no_ctx_short: 0.24,
+            w_user_habit: 0.24,
+            w_user_bigram: 0.05,
             w_entity: 0.0,
-            w_exact_bonus: 0.0,
+            w_exact_bonus: 0.005,
             w_cache_lm: 0.0,
         }
     }

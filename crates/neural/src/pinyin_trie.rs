@@ -44,6 +44,13 @@ pub struct ChannelConfig {
     /// 我今天去`, `nzaigm -> 你在干嘛`, `tongguohomebrewanzhuangxbanben -> 通过 Homebrew
     /// 安装新版本`).
     pub allow_mixed_jianpin: bool,
+    /// Unified channel penalty applied when splitting contiguous lowercase English letters across
+    /// adjacent English tokens (`vs` + `code` vs `VSCode`), shared identically between beam search
+    /// and `exact_channel_cost_with_lattice` (`clade:RFC-64` M2.3).
+    pub english_split_penalty: f32,
+    /// Upper bound (nats) on any single dynamic session/personal entity span boost
+    /// (`clade:RFC-64` M2.5).
+    pub max_entity_bonus: f32,
 }
 
 impl Default for ChannelConfig {
@@ -59,6 +66,8 @@ impl Default for ChannelConfig {
             enable_canonical_neighbor_typos: false,
             canonical_neighbor_window: None,
             allow_mixed_jianpin: false,
+            english_split_penalty: -4.20,
+            max_entity_bonus: 4.50,
         }
     }
 }
@@ -1158,7 +1167,11 @@ impl TokenPinyinIndex {
                                 self.en_multi.contains_key(joined)
                                     || self.en_canonical_case.contains_key(joined)
                             });
-                        let en_split_pen = if splits_curated_en { -3.60 } else { 0.0 };
+                        let en_split_pen = if splits_curated_en {
+                            ChannelConfig::default().english_split_penalty
+                        } else {
+                            0.0
+                        };
                         let next_cost = cost + edge.channel_cost + en_split_pen;
                         let next_ex = ex && edge.is_exact;
                         let next_en_start = if edge.is_english {

@@ -2008,7 +2008,7 @@ fn decode_constrained_beam_single(
                 // lowercase letters without pressing Space (`vs` + `code` vs `VSCode`, `clip` +
                 // `py` vs `Clippy`, `cop` + `il` + `ot` vs `Copilot`, `Swift` + `UI` vs `SwiftUI`).
                 let en_split_pen = if parent.last_was_english && edge.is_english {
-                    -5.20
+                    channel_cfg.english_split_penalty
                 } else {
                     0.0
                 };
