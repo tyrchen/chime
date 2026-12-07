@@ -40,6 +40,88 @@ use crate::{
 
 /// Default idle warm-residency timeout (`120` seconds) before the worker exits to reclaim RAM.
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 120;
+
+/// Cumulative Pass-2 decision-path counters recorded into every flight-recorder `stage_trace`
+/// (`clade:RFC-64` M0.7).
+struct Pass2DecisionCounters {
+    keep: AtomicU64,
+    repair: AtomicU64,
+    replace_prev: AtomicU64,
+    noop: AtomicU64,
+    skipped_high_conf: AtomicU64,
+    skipped_unavailable: AtomicU64,
+    truncated_preflight: AtomicU64,
+    fallback_light_clean: AtomicU64,
+    other: AtomicU64,
+}
+
+static PASS2_DECISIONS: Pass2DecisionCounters = Pass2DecisionCounters {
+    keep: AtomicU64::new(0),
+    repair: AtomicU64::new(0),
+    replace_prev: AtomicU64::new(0),
+    noop: AtomicU64::new(0),
+    skipped_high_conf: AtomicU64::new(0),
+    skipped_unavailable: AtomicU64::new(0),
+    truncated_preflight: AtomicU64::new(0),
+    fallback_light_clean: AtomicU64::new(0),
+    other: AtomicU64::new(0),
+};
+
+fn record_pass2_decision(guard_reason: &str, replace_prev: bool, noop: bool) -> &'static str {
+    if guard_reason == "high_conf_skip_pass2" {
+        PASS2_DECISIONS
+            .skipped_high_conf
+            .fetch_add(1, Ordering::Relaxed);
+        "skipped_high_conf"
+    } else if guard_reason == "rewrite_backend_unavailable" {
+        PASS2_DECISIONS
+            .skipped_unavailable
+            .fetch_add(1, Ordering::Relaxed);
+        "skipped_unavailable"
+    } else if guard_reason == "preflight_token_budget_skip" {
+        PASS2_DECISIONS
+            .truncated_preflight
+            .fetch_add(1, Ordering::Relaxed);
+        "truncated_preflight"
+    } else if guard_reason == "stock_acoustic_light_clean_fallback" {
+        PASS2_DECISIONS
+            .fallback_light_clean
+            .fetch_add(1, Ordering::Relaxed);
+        "fallback_light_clean"
+    } else if noop {
+        PASS2_DECISIONS.noop.fetch_add(1, Ordering::Relaxed);
+        "noop"
+    } else if replace_prev {
+        PASS2_DECISIONS.replace_prev.fetch_add(1, Ordering::Relaxed);
+        "replace_prev"
+    } else if guard_reason.contains("keep") || guard_reason == "none" {
+        PASS2_DECISIONS.keep.fetch_add(1, Ordering::Relaxed);
+        "keep"
+    } else if guard_reason.contains("repair")
+        || guard_reason.contains("polish")
+        || guard_reason.contains("tagger")
+    {
+        PASS2_DECISIONS.repair.fetch_add(1, Ordering::Relaxed);
+        "repair"
+    } else {
+        PASS2_DECISIONS.other.fetch_add(1, Ordering::Relaxed);
+        "other"
+    }
+}
+
+fn snapshot_pass2_decisions() -> serde_json::Value {
+    serde_json::json!({
+        "keep": PASS2_DECISIONS.keep.load(Ordering::Relaxed),
+        "repair": PASS2_DECISIONS.repair.load(Ordering::Relaxed),
+        "replace_prev": PASS2_DECISIONS.replace_prev.load(Ordering::Relaxed),
+        "noop": PASS2_DECISIONS.noop.load(Ordering::Relaxed),
+        "skipped_high_conf": PASS2_DECISIONS.skipped_high_conf.load(Ordering::Relaxed),
+        "skipped_unavailable": PASS2_DECISIONS.skipped_unavailable.load(Ordering::Relaxed),
+        "truncated_preflight": PASS2_DECISIONS.truncated_preflight.load(Ordering::Relaxed),
+        "fallback_light_clean": PASS2_DECISIONS.fallback_light_clean.load(Ordering::Relaxed),
+        "other": PASS2_DECISIONS.other.load(Ordering::Relaxed),
+    })
+}
 /// Target frame period between incremental streaming preview decodes on short utterances (`< 6 s`,
 /// ~7.5 FPS smooth live text; lock-free `PreviewCancel` aborts immediately on `Fn` key-up).
 const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(130);
@@ -1230,7 +1312,8 @@ impl DeliveryPipeline {
             // already lives natively in Qwen3-ASR's core vocab AND triggers prefix-collision
             // induction-head prompt copying (`GitHub` -> `git, rust, qwen4-rs, ...`). Keep up
             // to 6 high-signal OOV/proper/mixed-case/compound/CJK entities for Pass 1 while
-            // Pass 2 (`Rewrite-LoRA` + Phonetic RAG) still receives the full unfiltered `rag_terms`.
+            // Pass 2 (`Rewrite-LoRA` + Phonetic RAG) still receives the full unfiltered
+            // `rag_terms`.
             Self::TwoPassDeliver | Self::LegacyRule(_) => sanitize_pass1_prompt(&utt.system_prompt),
             Self::NativeWritten => utt.effective_prompt(true),
         }
@@ -1248,10 +1331,8 @@ fn sanitize_pass1_prompt(raw: &str) -> String {
         if term.is_empty() || term.starts_with("mode:") || term.starts_with("prev:") {
             continue;
         }
-        let is_short_lower_ascii = term.len() <= 4
-            && term
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b == b' ');
+        let is_short_lower_ascii =
+            term.len() <= 4 && term.bytes().all(|b| b.is_ascii_lowercase() || b == b' ');
         if is_short_lower_ascii {
             continue;
         }
@@ -1638,7 +1719,12 @@ fn run_unified_polish_if_supported(
             return None;
         }
         model
-            .run_voice_unified_polish_speculative_with_history(draft, ctx_terms, prev_commit, history)
+            .run_voice_unified_polish_speculative_with_history(
+                draft,
+                ctx_terms,
+                prev_commit,
+                history,
+            )
             .ok()
             .map(|(dec, _, _)| dec)
     })
@@ -1738,13 +1824,26 @@ fn run_semantic_repair_slow_channel(draft: &str, rag_hits: &[String]) -> Option<
 ///   `搞错`, `改成`, `换成`, `重说`, `重来`, `no`, `wait`, `sorry`, `actually`, `I mean`, `oops`,
 ///   `scratch`, `rather`, `instead`, `算了`, `不用`, `不要`), the repair is always allowed.
 /// - Without any spoken repair cue (normal declarative statements or either-or questions such as
-///   flight-recorder #803 `"A吗？还是说B？"` or #808 `"EKS显然不太适合，我们想做到..."`),
-///   reject `EDIT` if it silently deletes `>= 6` substantive characters or injects duplicated
-///   clauses.
+///   flight-recorder #803 `"A吗？还是说B？"` or #808 `"EKS显然不太适合，我们想做到..."`), reject
+///   `EDIT` if it silently deletes `>= 6` substantive characters or injects duplicated clauses.
 fn is_safe_semantic_repair_edit(draft: &str, repaired: &str) -> bool {
     const ZH_REPAIR_CUES: &[&str] = &[
-        "不对", "不是", "说错", "搞错", "写错", "改成", "换成", "改一下", "重说", "重来", "算了",
-        "不用", "不要", "错了", "其实", "应该",
+        "不对",
+        "不是",
+        "说错",
+        "搞错",
+        "写错",
+        "改成",
+        "换成",
+        "改一下",
+        "重说",
+        "重来",
+        "算了",
+        "不用",
+        "不要",
+        "错了",
+        "其实",
+        "应该",
     ];
     const EN_REPAIR_CUES: &[&str] = &[
         "no", "wait", "sorry", "actually", "mean", "scratch", "oops", "rather", "instead", "nope",
@@ -1761,7 +1860,8 @@ fn is_safe_semantic_repair_edit(draft: &str, repaired: &str) -> bool {
     let clean_draft = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
     let draft_sub = count_dedup_substantive_chars(&clean_draft);
     let rep_sub = count_dedup_substantive_chars(repaired);
-    // Without a repair cue, allow small cleanups/ITN/polish, but NEVER silently drop a whole clause!
+    // Without a repair cue, allow small cleanups/ITN/polish, but NEVER silently drop a whole
+    // clause!
     rep_sub + 5 >= draft_sub && rep_sub <= draft_sub + 4
 }
 
@@ -1915,8 +2015,8 @@ const PREPOLISH_MULTI_TURN_MIN_CHARS: usize = 36;
 
 /// Splits `draft` against completed leading sentences already pre-polished in the background.
 ///
-/// - When `has_prev_commit` is true and `draft` is short (`< 36` chars), returns `(None, draft)`
-///   so short cross-turn `REPLACE:` corrections still inspect `prev_commit`.
+/// - When `has_prev_commit` is true and `draft` is short (`< 36` chars), returns `(None, draft)` so
+///   short cross-turn `REPLACE:` corrections still inspect `prev_commit`.
 /// - Always leaves at least the final sentence/clause un-cached so end-of-utterance self-repairs
 ///   are evaluated fresh at `fn_up`.
 /// - If the next eligible leading sentence is already in-flight on `--rewrite-worker`, waits up to
@@ -2070,7 +2170,9 @@ fn try_unified_polish_pass2(
                 guard_reason,
             ))
         }
-        chime_rewrite::VoiceRepairDecision::Cancel if cached_prefix.is_none() && should_allow_noop(draft) => {
+        chime_rewrite::VoiceRepairDecision::Cancel
+            if cached_prefix.is_none() && should_allow_noop(draft) =>
+        {
             Some(DeliverPass2Outcome {
                 text: String::new(),
                 replace_prev: false,
@@ -2600,7 +2702,9 @@ impl ActiveUtterance {
                     .filter(|resp| resp.supported && !resp.cancel && !resp.replace_prev)
                     .and_then(|resp| {
                         let out = match resp.repaired {
-                            Some(ref edited) if is_safe_semantic_repair_edit(&sent_owned, edited) => {
+                            Some(ref edited)
+                                if is_safe_semantic_repair_edit(&sent_owned, edited) =>
+                            {
                                 edited.clone()
                             }
                             None => clean_transcript_with_style(
@@ -2935,12 +3039,12 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
 
                     if should_pause_roll || should_hard_roll {
                         let (split, is_pause_boundary) = if should_pause_roll {
-                            // Keep a natural 200 ms acoustic tail and discard trailing dead silence.
+                            // Keep a natural 200 ms acoustic tail and discard trailing dead
+                            // silence.
                             let keep_tail = SAMPLE_RATE / 5;
-                            let speech_end = utt
-                                .active_pcm
-                                .len()
-                                .saturating_sub(utt.trailing_silence_samples.saturating_sub(keep_tail));
+                            let speech_end = utt.active_pcm.len().saturating_sub(
+                                utt.trailing_silence_samples.saturating_sub(keep_tail),
+                            );
                             (speech_end.max(SAMPLE_RATE), true)
                         } else {
                             (
@@ -3049,7 +3153,8 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         utt.last_preview_samples = utt.active_pcm.len();
                         let approx_secs = utt.active_pcm.len().div_ceil(SAMPLE_RATE);
                         let preview_budget = (approx_secs * 10 + 12).clamp(24, 160);
-                        let has_pass2_neural = edit_tagger.is_some() || has_unified_polish_backend();
+                        let has_pass2_neural =
+                            edit_tagger.is_some() || has_unified_polish_backend();
                         let pipeline =
                             DeliveryPipeline::resolve(eng, has_pass2_neural, utt.output_style);
                         // For two-pass `mode: deliver` models (Wave 5+), Pass 1 streaming preview
@@ -3071,8 +3176,9 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                             Some(cancel),
                         );
                         // Stamp target cadence from preview start (with a tiny 35 ms floor after
-                        // completion) so live text streams smoothly at ~5–7 FPS while `PreviewCancel`
-                        // guarantees instant lock-free preemption on `Fn` key-up `Flush`.
+                        // completion) so live text streams smoothly at ~5–7 FPS while
+                        // `PreviewCancel` guarantees instant lock-free preemption on `Fn` key-up
+                        // `Flush`.
                         let min_next_stamp = Instant::now()
                             .checked_sub(preview_interval.saturating_sub(Duration::from_millis(35)))
                             .unwrap_or(preview_started_at);
@@ -3332,8 +3438,12 @@ fn finish_two_pass_deliver<W: io::Write>(
             }
             let p2 = execute_deliver_pass2(eng, edit_tagger, utt, &draft, allow_replace, true, 384);
             let scaffold_changed = !p2.post_guard_text.is_empty() && p2.post_guard_text != p2.text;
+            let pass2_decision = record_pass2_decision(p2.guard_reason, p2.replace_prev, p2.noop);
+            let pass2_counters = snapshot_pass2_decisions();
             let stage_trace = serde_json::json!({
                 "guard_reason": p2.guard_reason,
+                "pass2_decision": pass2_decision,
+                "pass2_counters": pass2_counters,
                 "post_guard": p2.post_guard_text,
                 "post_scaffold": p2.text,
                 "scaffold_changed": scaffold_changed,
@@ -3587,7 +3697,8 @@ mod tests {
             "能讲一下现在过去几个小时里面输入法的整体改进吗？"
         ));
         assert!(!should_allow_noop("我觉得这个方案整体非常合理。"));
-        // Flight-recorder #750: CJK-adjacent English hesitation (`然后um, ...`) is stripped cleanly.
+        // Flight-recorder #750: CJK-adjacent English hesitation (`然后um, ...`) is stripped
+        // cleanly.
         assert_eq!(
             strip_residual_en_hesitations("然后um, ranging service"),
             "然后 ranging service"
@@ -4020,7 +4131,8 @@ mod tests {
         let long_draft = format!("{s1}{s2}{s3}");
 
         if let Ok(mut st) = state.0.lock() {
-            st.cache.insert(s1.to_string(), "第一句已润色。".to_string());
+            st.cache
+                .insert(s1.to_string(), "第一句已润色。".to_string());
             st.inflight.insert(s2.to_string());
         }
 

@@ -8,14 +8,15 @@ use chime_phonetics::{
     can_segment_strict_orthography, canonical_syllable, expand_shuangpin_initial,
     expand_shuangpin_pair, generate_typo_variants, lookup_syllable,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::NeuralError;
 
 /// Acoustic and keystroke channel log-probability parameters for [`TokenPinyinIndex`] lattice
 /// construction (centralized to eliminate scattered magic numbers and length cliffs).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChannelConfig {
     /// Additional log-prob cost layered on top of `FuzzyConfig::fuzzy_penalty`.
     pub fuzzy_extra_cost: f32,

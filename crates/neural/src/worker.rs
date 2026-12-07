@@ -96,6 +96,9 @@ pub struct RouteAResult {
     pub candidates: Vec<NeuralBeamCandidate>,
     /// End-to-end elapsed time in milliseconds since `dispatched_at`.
     pub elapsed_ms: u64,
+    /// True when this result came from the Phase-2 Tier-2 reranker upgrade rather than Phase-1
+    /// Tier-1 Route A (`RFC-64 M0.7`).
+    pub is_tier2: bool,
 }
 
 /// Asynchronous post-commit neural ghost suggestion job (`SmartPunctHead` + `EagleGhostHead`),
@@ -167,6 +170,10 @@ enum ActorCmd {
         config: Tier2Config,
         reply_tx: Sender<Result<bool, String>>,
     },
+    SetSearchConfig {
+        beam_cfg: crate::BeamSearchConfig,
+        channel_cfg: crate::ChannelConfig,
+    },
 }
 
 /// Thread-safe (`Send + Sync`) handle to the dedicated MLX Metal GPU actor thread.
@@ -183,6 +190,7 @@ pub struct AsyncRerankHandle {
     tier2_active: Arc<AtomicBool>,
     worker_busy: Arc<AtomicBool>,
     route_a_seq: Arc<AtomicU64>,
+    tier2_changed_top1: Arc<AtomicU64>,
 }
 
 impl AsyncRerankHandle {
@@ -220,6 +228,8 @@ impl AsyncRerankHandle {
         let busy_flag = Arc::clone(&worker_busy);
         let route_a_seq = Arc::new(AtomicU64::new(0));
         let worker_route_a_seq = Arc::clone(&route_a_seq);
+        let tier2_changed_top1 = Arc::new(AtomicU64::new(0));
+        let worker_tier2_changed = Arc::clone(&tier2_changed_top1);
 
         std::thread::spawn(move || {
             let mut reranker = match SafetensorsReranker::load_dir_with_loras(&dir_owned, &loras) {
@@ -288,6 +298,7 @@ impl AsyncRerankHandle {
                         tier2_saved_spec: &mut tier2_saved_spec,
                         tier2_last_used: &mut tier2_last_used,
                         route_a_seq: &worker_route_a_seq,
+                        tier2_changed_top1: &worker_tier2_changed,
                     };
                     execute_actor_cmd(cmd, &mut ctx)
                 }));
@@ -317,7 +328,31 @@ impl AsyncRerankHandle {
             tier2_active,
             worker_busy,
             route_a_seq,
+            tier2_changed_top1,
         })
+    }
+
+    /// Returns the total number of times Phase-2 Tier-2 reranking changed the Top-1 candidate.
+    #[must_use]
+    pub fn tier2_changed_top1_count(&self) -> u64 {
+        self.tier2_changed_top1.load(Ordering::Relaxed)
+    }
+
+    /// Resets the worker's Tier-2 Top-1 change counter (used by benchmarks and diagnostics).
+    pub fn reset_tier2_counters(&self) {
+        self.tier2_changed_top1.store(0, Ordering::Relaxed);
+    }
+
+    /// Updates Route A [`BeamSearchConfig`] and [`ChannelConfig`] on the background GPU actor.
+    pub fn set_search_config(
+        &self,
+        beam_cfg: crate::BeamSearchConfig,
+        channel_cfg: crate::ChannelConfig,
+    ) {
+        let _ = self.cmd_tx.try_send(ActorCmd::SetSearchConfig {
+            beam_cfg,
+            channel_cfg,
+        });
     }
 
     /// Preempts any in-flight asynchronous Route A beam search immediately (called on commit,
@@ -777,6 +812,7 @@ struct ActorStepCtx<'a> {
     tier2_saved_spec: &'a mut Option<(PathBuf, Tier2Config)>,
     tier2_last_used: &'a mut Instant,
     route_a_seq: &'a AtomicU64,
+    tier2_changed_top1: &'a AtomicU64,
 }
 
 /// Coalesces burst keystroke commands in `queue` without ever dropping unrelated command classes:
@@ -819,6 +855,7 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
             ActorCmd::Sync { .. }
             | ActorCmd::MeanCharLogProb { .. }
             | ActorCmd::ConfigureTier2 { .. }
+            | ActorCmd::SetSearchConfig { .. }
             | ActorCmd::TrimMemory => {}
         }
     }
@@ -846,6 +883,7 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
             ActorCmd::Sync { .. }
             | ActorCmd::MeanCharLogProb { .. }
             | ActorCmd::ConfigureTier2 { .. }
+            | ActorCmd::SetSearchConfig { .. }
             | ActorCmd::TrimMemory => true,
         }
     });
@@ -958,6 +996,7 @@ fn execute_route_a_timed(
             generation_id,
             candidates: out.clone(),
             elapsed_ms,
+            is_tier2: false,
         });
     }
     // Phase 2 (Two-Tier typing-pause debounce + lazy wake after idle unload): skip Tier-2
@@ -994,6 +1033,7 @@ fn execute_route_a_timed(
                 &mut out,
             ) && out.first().map(|c| c.text.as_str()) != prev_top.as_deref()
             {
+                ctx.tier2_changed_top1.fetch_add(1, Ordering::Relaxed);
                 let elapsed_ms =
                     u64::try_from(dispatched_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let _ = ctx.route_a_result_tx.try_send(RouteAResult {
@@ -1001,6 +1041,7 @@ fn execute_route_a_timed(
                     generation_id,
                     candidates: out,
                     elapsed_ms,
+                    is_tier2: true,
                 });
             }
             false
@@ -1034,6 +1075,7 @@ fn execute_rerank_job(
     });
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
     match cmd {
         ActorCmd::Async(job) => execute_rerank_job(&job, None, ctx),
@@ -1092,6 +1134,13 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
         ActorCmd::FlushRouteA => {}
         ActorCmd::TrimMemory => {
             ctx.reranker.trim_memory();
+        }
+        ActorCmd::SetSearchConfig {
+            beam_cfg,
+            channel_cfg,
+        } => {
+            ctx.reranker.set_beam_config(beam_cfg);
+            ctx.reranker.set_channel_config(channel_cfg);
         }
         ActorCmd::Ghost(job) => {
             // Brief 60 ms pause debounce before firing lowest-priority post-commit ghost inference

@@ -501,6 +501,25 @@ pub unsafe extern "C" fn chime_poll_async_rerank(
     }
 }
 
+/// Returns a JSON snapshot of runtime diagnostic counters (`freeze_window_triggered`,
+/// `commit_stage1_under_80ms_rule`, `tier2_changed_top1`, `tier2_displayed`, etc.) for
+/// flight-recorder diagnostics (`clade:RFC-64` M0.7).
+///
+/// # Safety
+///
+/// `engine` must be valid. Non-null return must be freed via [`chime_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_runtime_counters_json(
+    engine: *mut ChimeEngineHandle,
+) -> *mut c_char {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_ref(engine, std::ptr::null_mut(), |eng| {
+            encode_json(&eng.runtime_counters())
+        })
+    }
+}
+
 /// C callback used by [`chime_session_rescore_guided`] to score a batch of candidate prefixes or
 /// full sentences on an external accelerator (such as iOS `CoreML` Apple Neural Engine).
 ///

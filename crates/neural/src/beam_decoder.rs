@@ -14,6 +14,7 @@ use std::{
 };
 
 use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ScoringMode,
@@ -85,7 +86,8 @@ pub struct NeuralBeamCandidate {
 
 /// Centralized hyperparameters for Route A constrained beam search (replaces scattered magic
 /// constants and arbitrary sentence-length cutoffs).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BeamSearchConfig {
     /// Early-sentence funnel multiplier applied during the ambiguous prefix window.
     pub early_funnel_multiplier: usize,
@@ -250,6 +252,7 @@ struct BeamDecodeEnv<'a> {
     allow_traditional: bool,
     is_pinyin_conditioned: bool,
     bcfg: BeamSearchConfig,
+    ccfg: ChannelConfig,
     dynamic_entities: &'a [DynamicEntity],
     cancel: Option<BeamCancelToken<'a>>,
 }
@@ -273,12 +276,17 @@ struct PassOptions<'a> {
 }
 
 impl<'a> PassOptions<'a> {
-    fn rescue(raw_input: &'a str, lower_input: &'a str, beam_width: usize) -> Self {
+    fn rescue(
+        raw_input: &'a str,
+        lower_input: &'a str,
+        beam_width: usize,
+        channel_cfg: ChannelConfig,
+    ) -> Self {
         Self {
             raw_input,
             lower_input,
             beam_width,
-            channel_cfg: ChannelConfig::default(),
+            channel_cfg,
             wide_beam_window: None,
             capture_snapshot: false,
             reuse: PrefixReuse::Fresh,
@@ -784,7 +792,7 @@ fn run_swap_repairs(
         if env.is_cancelled() {
             return;
         }
-        let mut opts = PassOptions::rescue(rep, rep, spec.pass_beam);
+        let mut opts = PassOptions::rescue(rep, rep, spec.pass_beam, env.ccfg);
         opts.reuse = make_resume_snapshot(primary_out, swap_i.saturating_sub(6), *swap_i);
         let rep_out = decode_constrained_beam_single(env, kv_cache, opts);
         if env.is_cancelled() {
@@ -835,7 +843,7 @@ fn run_escalation_and_garden_path(
         && beam_width < bcfg.rescue_beam_width
         && needs_escalation
     {
-        let opts = PassOptions::rescue(raw_input, lower_input, bcfg.rescue_beam_width);
+        let opts = PassOptions::rescue(raw_input, lower_input, bcfg.rescue_beam_width, env.ccfg);
         let escalated = decode_constrained_beam_single(env, kv_cache, opts);
         if env.is_cancelled() {
             return;
@@ -862,7 +870,7 @@ fn run_escalation_and_garden_path(
         } else {
             (0, (n / 2).clamp(8, 14))
         };
-        let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6));
+        let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6), env.ccfg);
         opts.wide_beam_window = Some((lo, hi));
         opts.reuse = make_resume_snapshot(primary_out, lo, n);
         let escalated = decode_constrained_beam_single(env, kv_cache, opts);
@@ -944,6 +952,57 @@ pub fn decode_constrained_beam_cancellable(
     dynamic_entities: &[DynamicEntity],
     cancel: Option<BeamCancelToken<'_>>,
 ) -> Vec<NeuralBeamCandidate> {
+    decode_constrained_beam_with_config(
+        mlx_model,
+        kv_cache,
+        pinyin_index,
+        left_context,
+        app_bundle_id,
+        prefix_ids,
+        lora_scales,
+        closure_token_ids,
+        closure_weight,
+        raw_input,
+        scheme,
+        fuzzy,
+        pangu_spacing,
+        mode,
+        beam_width,
+        is_pinyin_conditioned,
+        beam_cache,
+        dynamic_entities,
+        cancel,
+        BeamSearchConfig::default(),
+        ChannelConfig::default(),
+    )
+}
+
+/// Configurable variant of [`decode_constrained_beam_cancellable`] accepting explicit
+/// [`BeamSearchConfig`] and [`ChannelConfig`] parameters (loadable from TOML for tuning).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_constrained_beam_with_config(
+    mlx_model: &MlxTransformer,
+    kv_cache: &mut MlxPrefixCache,
+    pinyin_index: &TokenPinyinIndex,
+    left_context: &str,
+    app_bundle_id: &str,
+    prefix_ids: &[u32],
+    lora_scales: &[f32],
+    closure_token_ids: &[u32],
+    closure_weight: f32,
+    raw_input: &str,
+    scheme: ShuangpinScheme,
+    fuzzy: FuzzyConfig,
+    pangu_spacing: bool,
+    mode: ScoringMode,
+    beam_width: usize,
+    is_pinyin_conditioned: bool,
+    beam_cache: Option<&mut RouteABeamCache>,
+    dynamic_entities: &[DynamicEntity],
+    cancel: Option<BeamCancelToken<'_>>,
+    bcfg: BeamSearchConfig,
+    ccfg: ChannelConfig,
+) -> Vec<NeuralBeamCandidate> {
     let n = raw_input.len();
     if n == 0 || beam_width == 0 || cancel.is_some_and(BeamCancelToken::is_cancelled) {
         return Vec::new();
@@ -953,7 +1012,6 @@ pub fn decode_constrained_beam_cancellable(
     let allow_traditional = left_context
         .chars()
         .any(|c| ('\u{4E00}'..='\u{9FA5}').contains(&c) && is_obvious_traditional_char(c));
-    let bcfg = BeamSearchConfig::default();
 
     let env = BeamDecodeEnv {
         mlx_model,
@@ -971,6 +1029,7 @@ pub fn decode_constrained_beam_cancellable(
         allow_traditional,
         is_pinyin_conditioned,
         bcfg,
+        ccfg,
         dynamic_entities,
         cancel,
     };
@@ -986,7 +1045,7 @@ pub fn decode_constrained_beam_cancellable(
             raw_input,
             lower_input: &lower_input,
             beam_width,
-            channel_cfg: ChannelConfig::default(),
+            channel_cfg: ccfg,
             wide_beam_window: None,
             capture_snapshot: true,
             reuse: primary_reuse,
@@ -1098,10 +1157,10 @@ fn run_non_canonical_rescues(
             || is_ppl_catastrophic(primary_out, bcfg)
             || (!has_ascii_cs && primary_out.top_spike1.surprisal >= 9.5))
     {
-        let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6));
+        let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6), env.ccfg);
         opts.channel_cfg = ChannelConfig {
             allow_mixed_jianpin: true,
-            ..ChannelConfig::default()
+            ..env.ccfg
         };
         let jp_out = decode_constrained_beam_single(env, kv_cache, opts);
         merge_into_primary(
@@ -1173,11 +1232,11 @@ fn run_canonical_typo_rescue(
         None
     };
 
-    let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6));
+    let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6), env.ccfg);
     opts.channel_cfg = ChannelConfig {
         enable_canonical_neighbor_typos: true,
         canonical_neighbor_window: neighbor_window,
-        ..ChannelConfig::default()
+        ..env.ccfg
     };
     opts.reuse = neighbor_window.map_or(PrefixReuse::Fresh, |(lo, _)| {
         make_resume_snapshot(primary_out, lo.saturating_sub(6), n)
@@ -1232,6 +1291,7 @@ fn decode_constrained_beam_single(
         allow_traditional,
         is_pinyin_conditioned,
         bcfg,
+        ccfg: _,
         dynamic_entities,
         cancel,
     } = env;

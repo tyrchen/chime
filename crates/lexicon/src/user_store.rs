@@ -641,6 +641,40 @@ impl UserStore {
         Ok(out)
     }
 
+    /// Reads chronological `(TypingSample, created_secs)` rows directly from a local `SQLite`
+    /// database in strict read-only mode so live WAL writers are never disturbed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LexiconError::Sqlite`] if opening or querying the database fails.
+    pub fn export_typing_samples_readonly(
+        db_path: &Path,
+    ) -> Result<Vec<(TypingSample, u64)>, LexiconError> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT left_context, raw_keys, committed_surface, app_bundle_id, created_secs
+             FROM typing_samples ORDER BY created_secs ASC, id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let created_raw: i64 = row.get(4)?;
+            out.push((
+                TypingSample {
+                    left_context: row.get(0)?,
+                    raw_keys: row.get(1)?,
+                    committed_surface: row.get(2)?,
+                    app_bundle_id: row.get(3)?,
+                },
+                u64::try_from(created_raw).unwrap_or(0),
+            ));
+        }
+        Ok(out)
+    }
+
     /// Looks up custom user-coined phrases matching exact `reading` via the `Cedar` trie.
     #[must_use]
     pub fn lookup_custom_phrases(&self, reading: &str) -> &[(String, f32)] {

@@ -161,6 +161,7 @@ char *chime_voice_polish_text(
     const char *output_style,
     bool pangu_spacing
 );
+char *chime_runtime_counters_json(ChimeEngineHandle *engine);
 
 void chime_string_free(char *ptr);
 

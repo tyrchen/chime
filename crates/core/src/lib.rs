@@ -8,9 +8,11 @@ pub mod config;
 pub mod datetime;
 pub mod emoji;
 pub mod key;
+pub mod metrics;
 pub mod personalize;
 pub mod punctuation;
 pub mod sanitize;
+pub mod tuning;
 mod voice_bridge;
 
 use std::{
@@ -48,6 +50,7 @@ pub use crate::{
         ShiftCommitMode, VoiceConfig,
     },
     key::{KeyEvent, VirtualKey},
+    metrics::{RuntimeCounters, RuntimeCountersSnapshot},
     personalize::{
         ImePackManifest, InstalledImePack, PackBuildOptions, PersonalizeError, TrainingRecord,
         build_colab_training_jsonl, build_imepack_dir, build_imepack_v2, discover_installed_packs,
@@ -55,6 +58,10 @@ pub use crate::{
     },
     punctuation::PunctuationState,
     sanitize::{SanitizeReport, sanitize_corpus_text},
+    tuning::{
+        EntityTuningConfig, FusionWeightsConfig, MergeTuningConfig, TimingBudgetConfig,
+        TuningConfig,
+    },
 };
 
 /// Maximum concurrent sessions retained in Rust regardless of leaked `IMKInputController` shells.
@@ -423,6 +430,11 @@ pub struct ChimeEngine {
     /// chars then compacted to ~600 chars on a `\n` turn boundary for GPU KV Prefix Cache reuse).
     /// Consumed exclusively by Pass 2 `[HISTORY]` (`v13+`); NEVER fed into Pass 1 acoustics.
     app_discourse_history: HashMap<String, (String, Instant)>,
+    /// Strongly-typed tuning hyperparameters (loadable from TOML via `CHIME_TUNING_CONFIG` or
+    /// [`ChimeEngine::set_tuning_config`], `clade:RFC-64` M5.2).
+    tuning: TuningConfig,
+    /// Lock-free runtime diagnostic counters (`clade:RFC-64` M0.7).
+    counters: RuntimeCounters,
 }
 
 impl Default for ChimeEngine {
@@ -454,6 +466,82 @@ impl ChimeEngine {
             live_context_entities: VecDeque::with_capacity(64),
             app_rolling_context: HashMap::new(),
             app_discourse_history: HashMap::new(),
+            tuning: TuningConfig::load_from_env(),
+            counters: RuntimeCounters::default(),
+        }
+    }
+
+    /// Initializes an engine with pre-mounted [`Lexicon`], [`UserStore`], and optional MLX GPU
+    /// worker (used by engine-level timing benchmarks and integration tests).
+    #[cfg(feature = "neural-mlx")]
+    #[must_use]
+    pub fn with_custom_assets(
+        config: ChimeConfig,
+        lexicon: Lexicon,
+        user_store: UserStore,
+        async_reranker: Option<AsyncRerankHandle>,
+        tuning: TuningConfig,
+    ) -> Self {
+        if let Some(worker) = async_reranker.as_ref() {
+            worker.set_search_config(tuning.beam, tuning.channel);
+        }
+        Self {
+            app_support_dir: None,
+            bundle_resources_dir: None,
+            config,
+            lexicon,
+            user_store,
+            decoder: LatticeDecoder::new(),
+            async_reranker,
+            installed_packs_count: 0,
+            installed_packs_meta: Vec::new(),
+            inline_english_mode: false,
+            sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
+            next_session_id: 1,
+            recent_entities: VecDeque::with_capacity(64),
+            live_context_entities: VecDeque::with_capacity(64),
+            app_rolling_context: HashMap::new(),
+            app_discourse_history: HashMap::new(),
+            tuning,
+            counters: RuntimeCounters::default(),
+        }
+    }
+
+    /// Returns the active [`TuningConfig`].
+    #[must_use]
+    pub const fn tuning_config(&self) -> TuningConfig {
+        self.tuning
+    }
+
+    /// Replaces the active [`TuningConfig`] and pushes updated beam/channel parameters to the
+    /// background MLX worker when attached.
+    pub fn set_tuning_config(&mut self, tuning: TuningConfig) {
+        self.tuning = tuning;
+        #[cfg(feature = "neural-mlx")]
+        if let Some(worker) = self.async_reranker.as_ref() {
+            worker.set_search_config(tuning.beam, tuning.channel);
+        }
+    }
+
+    /// Returns a point-in-time snapshot of [`RuntimeCountersSnapshot`].
+    #[must_use]
+    pub fn runtime_counters(&self) -> RuntimeCountersSnapshot {
+        #[cfg(feature = "neural-mlx")]
+        let tier2_changed = self
+            .async_reranker
+            .as_ref()
+            .map_or(0, AsyncRerankHandle::tier2_changed_top1_count);
+        #[cfg(not(feature = "neural-mlx"))]
+        let tier2_changed = 0;
+        self.counters.snapshot(tier2_changed)
+    }
+
+    /// Resets all runtime diagnostic counters (including the worker's Tier-2 counter).
+    pub fn reset_runtime_counters(&self) {
+        self.counters.reset();
+        #[cfg(feature = "neural-mlx")]
+        if let Some(worker) = self.async_reranker.as_ref() {
+            worker.reset_tier2_counters();
         }
     }
 
@@ -496,6 +584,8 @@ impl ChimeEngine {
             live_context_entities: VecDeque::with_capacity(64),
             app_rolling_context: HashMap::new(),
             app_discourse_history: HashMap::new(),
+            tuning: TuningConfig::load_from_env(),
+            counters: RuntimeCounters::default(),
         };
         engine.reload_assets();
         Ok(engine)
@@ -987,7 +1077,11 @@ impl ChimeEngine {
     }
 
     /// App-scoped variant of [`Self::ingest_live_context_text`].
-    pub fn ingest_live_context_text_for_app(&mut self, raw_text: &str, app_bundle_id: &str) -> usize {
+    pub fn ingest_live_context_text_for_app(
+        &mut self,
+        raw_text: &str,
+        app_bundle_id: &str,
+    ) -> usize {
         let trimmed = raw_text.trim();
         if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
             return 0;
@@ -1361,6 +1455,9 @@ impl ChimeEngine {
                 || self.sessions[pos].user_touched_candidates
                 || !self.sessions[pos].partial_prefix.is_empty()
             {
+                if ra.is_tier2 {
+                    self.counters.inc_tier2_dropped_stale();
+                }
                 if self.sessions[pos].pending_route_a_gen == Some(ra.generation_id) {
                     self.sessions[pos].pending_route_a_gen = None;
                 }
@@ -1381,26 +1478,46 @@ impl ChimeEngine {
                 &displayed,
                 ra.candidates,
             );
+            let merged_top1 = merged.first().map(|c| c.text.clone());
             // Route A (`BI-12L` constrained neural beam) is the authoritative semantic decoder;
             // Stage-1 Frame-0 is only an instant 0.3 ms placeholder while Route A completes.
-            // Never freeze Slot #1 to a Stage-1 placeholder inside a normal neural decode budget
-            // (`max(freeze_ms, 350 ms)`), and NEVER freeze onto a `TypoCorrected` Stage-1 guess
-            // when neural decoding found an exact semantic match.
             self.sessions[pos].pending_route_a_gen = None;
-            let route_a_freeze_ms = if displayed
-                .first()
-                .is_some_and(|c| c.kind == MatchKind::TypoCorrected)
-            {
-                u64::MAX
+            let exempt_freeze = self.tuning.timing.exempt_uninteracted_freeze
+                && !self.sessions[pos].user_touched_candidates;
+            let final_cands = if exempt_freeze {
+                self.counters.inc_freeze_exempted();
+                merged
             } else {
-                freeze_ms.max(350)
+                let route_a_freeze_ms = if displayed
+                    .first()
+                    .is_some_and(|c| c.kind == MatchKind::TypoCorrected)
+                {
+                    u64::MAX
+                } else {
+                    freeze_ms.max(self.tuning.timing.route_a_freeze_floor_ms)
+                };
+                apply_anti_jitter_freeze_window(
+                    &displayed,
+                    merged,
+                    ra.elapsed_ms,
+                    route_a_freeze_ms,
+                )
             };
-            self.sessions[pos].all_candidates = apply_anti_jitter_freeze_window(
-                &displayed,
-                merged,
-                ra.elapsed_ms,
-                route_a_freeze_ms,
-            );
+            let final_top1 = final_cands.first().map(|c| c.text.as_str());
+            let top1_was_frozen = merged_top1.as_deref().is_some()
+                && final_top1 != merged_top1.as_deref()
+                && displayed.first().map(|c| c.text.as_str()) == final_top1;
+            if top1_was_frozen {
+                self.counters.inc_freeze_triggered();
+                if ra.is_tier2 {
+                    self.counters.inc_tier2_dropped_frozen();
+                }
+            } else if ra.is_tier2 {
+                self.counters.inc_tier2_displayed();
+            } else {
+                self.counters.inc_route_a_delivered();
+            }
+            self.sessions[pos].all_candidates = final_cands;
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
                 updated_for_target = true;
@@ -1724,7 +1841,8 @@ impl ChimeEngine {
                 | VirtualKey::PageDown
                 | VirtualKey::Other(0x73 | 0x77) => {
                     // Cursor moved to an unknown document offset; clear cached `left_context` so
-                    // stale trailing CJK never injects a stray Pangu space after English/whitespace.
+                    // stale trailing CJK never injects a stray Pangu space after
+                    // English/whitespace.
                     self.sessions[idx].left_context.clear();
                     self.sessions[idx].last_committed_char = None;
                     self.sessions[idx].ghost_suggestion = None;
@@ -2331,6 +2449,7 @@ impl ChimeEngine {
                         effective_left,
                         &raw_clone,
                         cands,
+                        self.tuning.timing,
                     );
                 }
             }
@@ -2495,7 +2614,8 @@ impl ChimeEngine {
 
         let mut extra_stage1_candidates: Vec<(String, f32, bool)> = Vec::new();
         let mut has_stage1_exact = false;
-        let bm_cfg = chime_neural::BeamSearchConfig::default();
+        let bm_cfg = self.tuning.beam;
+        let ch_cfg = self.tuning.channel;
         for lc in stage1_cands {
             if lc.consumed_bytes == raw_clone.len()
                 && matches!(
@@ -2511,7 +2631,10 @@ impl ChimeEngine {
                         has_stage1_exact = true;
                         (0.0, true)
                     }
-                    MatchKind::Fuzzy => (-(self.config.fuzzy.fuzzy_penalty + 0.85), false),
+                    MatchKind::Fuzzy => (
+                        -(self.config.fuzzy.fuzzy_penalty + ch_cfg.fuzzy_extra_cost),
+                        false,
+                    ),
                     MatchKind::Abbreviation => (-1.35, false),
                     _ => (bm_cfg.swap_channel_cost, false),
                 };
@@ -2708,11 +2831,14 @@ impl ChimeEngine {
         // An omitted final (including inside the sentence) is not a spelling correction.
         let abbreviated = self.config.scheme != ShuangpinScheme::Full
             && shuangpin_initial_mask(self.config.scheme, lower_raw.as_bytes()).contains(&true);
+        let merge_cfg = self.tuning.merge;
         for nc in ncands {
             let habit_bonus = if nc.is_exact && nc.text.chars().count() >= 2 {
-                self.user_store
+                (self
+                    .user_store
                     .score_boost(&lower_raw, &nc.text, app_bundle_id, now_epoch_secs)
-                    .clamp(-0.55, 0.85)
+                    * merge_cfg.habit_scale)
+                    .clamp(merge_cfg.habit_min_clamp, merge_cfg.habit_max_clamp)
             } else {
                 0.0
             };
@@ -2798,6 +2924,7 @@ impl ChimeEngine {
         effective_left: String,
         raw_clone: &str,
         mut cands: Vec<Candidate>,
+        timing: TimingBudgetConfig,
     ) -> Vec<Candidate> {
         let has_left_ctx = !effective_left.trim().is_empty();
         let lead_full_count = cands
@@ -2837,7 +2964,9 @@ impl ChimeEngine {
                     scoring_mode: ScoringMode::OpenContextual,
                     dispatched_at: Instant::now(),
                 };
-                if let Some(bonuses) = worker.submit_with_budget(job, Duration::from_millis(25)) {
+                if let Some(bonuses) = worker
+                    .submit_with_budget(job, Duration::from_millis(timing.oov_rerank_budget_ms))
+                {
                     let mut reranked: Vec<Candidate> = sc_indices
                         .iter()
                         .zip(bonuses)
@@ -2966,7 +3095,9 @@ impl ChimeEngine {
             },
             dispatched_at: Instant::now(),
         };
-        let Some(bonuses) = worker.submit_with_budget(job, Duration::from_millis(35)) else {
+        let Some(bonuses) =
+            worker.submit_with_budget(job, Duration::from_millis(timing.sentence_rerank_budget_ms))
+        else {
             return reassemble(all_full, middle_partial, raw_fallback);
         };
         let env_before = scored_indices
@@ -3023,31 +3154,49 @@ impl ChimeEngine {
             && !self.sessions[idx].user_touched_candidates
             && self.sessions[idx].partial_prefix.is_empty()
             && !self.sessions[idx].raw_buffer.is_empty()
-            && self.sessions[idx].pending_route_a_gen == Some(self.sessions[idx].generation_id)
-            && self.sessions[idx]
-                .last_recompute_at
-                .is_some_and(|t| t.elapsed() <= Duration::from_millis(80))
         {
-            self.sessions[idx].pending_route_a_gen = None;
-            let session_id = self.sessions[idx].id;
-            let generation_id = self.sessions[idx].generation_id;
-            if let Some(ra) = self.async_reranker.as_ref().and_then(|worker| {
-                worker.flush_and_wait_route_a(session_id, generation_id, Duration::from_millis(140))
-            }) && !ra.candidates.is_empty()
-            {
-                let app_bundle_id = self.sessions[idx].app_bundle_id.clone();
-                let effective_left = self.effective_left_context(idx);
-                let raw_clone = self.sessions[idx].raw_buffer.clone();
-                let mut displayed = self.sessions[idx].all_candidates.clone();
-                emoji::strip_emoji_candidates(&mut displayed);
-                self.sessions[idx].all_candidates = self.merge_route_a_candidates(
-                    &app_bundle_id,
-                    &effective_left,
-                    &raw_clone,
-                    now_epoch_secs,
-                    &displayed,
-                    ra.candidates,
-                );
+            let route_a_pending =
+                self.sessions[idx].pending_route_a_gen == Some(self.sessions[idx].generation_id);
+            if route_a_pending {
+                let within_legacy_window = self.sessions[idx].last_recompute_at.is_some_and(|t| {
+                    t.elapsed() <= Duration::from_millis(self.tuning.timing.commit_flush_max_age_ms)
+                });
+                if self.tuning.timing.flush_whenever_route_a_pending || within_legacy_window {
+                    self.sessions[idx].pending_route_a_gen = None;
+                    let session_id = self.sessions[idx].id;
+                    let generation_id = self.sessions[idx].generation_id;
+                    if let Some(ra) = self.async_reranker.as_ref().and_then(|worker| {
+                        worker.flush_and_wait_route_a(
+                            session_id,
+                            generation_id,
+                            Duration::from_millis(self.tuning.timing.commit_flush_timeout_ms),
+                        )
+                    }) && !ra.candidates.is_empty()
+                    {
+                        self.counters.inc_commit_route_a_flushed();
+                        let app_bundle_id = self.sessions[idx].app_bundle_id.clone();
+                        let effective_left = self.effective_left_context(idx);
+                        let raw_clone = self.sessions[idx].raw_buffer.clone();
+                        let mut displayed = self.sessions[idx].all_candidates.clone();
+                        emoji::strip_emoji_candidates(&mut displayed);
+                        self.sessions[idx].all_candidates = self.merge_route_a_candidates(
+                            &app_bundle_id,
+                            &effective_left,
+                            &raw_clone,
+                            now_epoch_secs,
+                            &displayed,
+                            ra.candidates,
+                        );
+                    } else {
+                        self.counters.inc_commit_route_a_timeout();
+                    }
+                } else {
+                    self.counters.inc_commit_stage1_under_80ms();
+                }
+            } else if self.async_reranker.is_some() {
+                self.counters.inc_commit_route_a_ready();
+            } else {
+                self.counters.inc_commit_stage1_only();
             }
         }
 
@@ -3378,6 +3527,7 @@ impl ChimeEngine {
         let now = Instant::now();
         // 1. Live screen/window/clipboard & 1-correction entities (highest priority, both ASCII &
         //    CJK, 10-min TTL, RAM-only).
+        let ent_cfg = self.tuning.entity;
         for entry in self.live_context_entities.iter().rev() {
             if now.saturating_duration_since(entry.last_seen) >= Duration::from_mins(10) {
                 continue;
@@ -3389,7 +3539,7 @@ impl ChimeEngine {
                 && raw_clean.contains(key.as_str())
                 && !out.iter().any(|(_, s, _)| s == surf)
             {
-                out.push((key.clone(), surf.clone(), 3.00));
+                out.push((key.clone(), surf.clone(), ent_cfg.live_session_boost));
                 if out.len() >= 16 {
                     break;
                 }
@@ -3419,14 +3569,14 @@ impl ChimeEngine {
                     .map(|b| char::from(b.to_ascii_lowercase()))
                     .collect();
                 if compact.len() >= 3 && raw_clean.contains(&compact) {
-                    out.push((compact, ent, 2.60));
+                    out.push((compact, ent, ent_cfg.ascii_entity_boost));
                 }
             } else if raw_clean.len() >= 4
                 && let Some(py_spaced) = chime_lexicon::annotate_chinese_word(&ent, &overrides)
             {
                 let compact: String = py_spaced.chars().filter(|c| !c.is_whitespace()).collect();
                 if compact.len() >= 4 && raw_clean.contains(&compact) {
-                    out.push((compact, ent, 2.80));
+                    out.push((compact, ent, ent_cfg.cjk_entity_boost));
                 }
             }
         }
@@ -3596,7 +3746,8 @@ impl ChimeEngine {
         if ch == 0 {
             if event.virtual_key() == VirtualKey::Return {
                 let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
-                let was_tainted = std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
+                let was_tainted =
+                    std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
                 if !was_tainted && !typed_word.is_empty() {
                     self.learn_inline_english_word(idx, &typed_word, now_epoch_secs);
                 }
@@ -3655,8 +3806,8 @@ impl ChimeEngine {
             return base_unhandled;
         }
 
-        // 4. Word-boundary delimiters (`Space` or sentence punctuation) trigger spelling check
-        //    and cross-modal personal English entity learning (non-secure, untainted tokens only).
+        // 4. Word-boundary delimiters (`Space` or sentence punctuation) trigger spelling check and
+        //    cross-modal personal English entity learning (non-secure, untainted tokens only).
         if matches!(ch, b' ' | b',' | b'.' | b'!' | b'?' | b';' | b':') {
             self.sessions[idx].en_last_autocorrect = None;
             let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
@@ -4251,10 +4402,14 @@ mod tests {
         let mut engine = ChimeEngine::default();
         let sid = engine.create_session("com.mitchellh.ghostty");
 
-        // 1. Direct boundary helper: ONLY CJK <-> ASCII alnum gets a space; never EN+EN or after space!
+        // 1. Direct boundary helper: ONLY CJK <-> ASCII alnum gets a space; never EN+EN or after
+        //    space!
         assert_eq!(apply_boundary_pangu_spacing("你好", "Rust", true), " Rust");
         assert_eq!(apply_boundary_pangu_spacing("Rust", "你好", true), " 你好");
-        assert_eq!(apply_boundary_pangu_spacing("hello", "world", true), "world");
+        assert_eq!(
+            apply_boundary_pangu_spacing("hello", "world", true),
+            "world"
+        );
         assert_eq!(apply_boundary_pangu_spacing("你好 ", "Rust", true), "Rust");
         assert_eq!(apply_boundary_pangu_spacing("Rust ", "你好", true), "你好");
         assert_eq!(apply_boundary_pangu_spacing("", "Rust", true), "Rust");
@@ -4817,7 +4972,8 @@ mod tests {
             .join("\n");
         assert!(
             !non_history_lines.contains("cineapps"),
-            "unverified ASR OOV hallucination must not pollute Pass 1 or personal memory: {non_history_lines}"
+            "unverified ASR OOV hallucination must not pollute Pass 1 or personal memory: \
+             {non_history_lines}"
         );
         assert!(is_phonetic_repair_of_voice(
             "cineapps还有什么需要去做的事情呢？",
@@ -4835,9 +4991,18 @@ mod tests {
         // Acronym, split-token, and compound-word phonetic repair capture (Stage 1B):
         assert!(is_phonetic_repair_of_voice("写到IFC里面去。", "RFC"));
         assert!(is_phonetic_repair_of_voice("写个FC文档。", "RFC"));
-        assert!(is_phonetic_repair_of_voice("网上没有一个ISDN的数据库吗？", "ISBN"));
-        assert!(is_phonetic_repair_of_voice("我现在自己的C NAPS怎么样？", "Synapse"));
-        assert!(is_phonetic_repair_of_voice("然后在TestFly里面设置。", "TestFlight"));
+        assert!(is_phonetic_repair_of_voice(
+            "网上没有一个ISDN的数据库吗？",
+            "ISBN"
+        ));
+        assert!(is_phonetic_repair_of_voice(
+            "我现在自己的C NAPS怎么样？",
+            "Synapse"
+        ));
+        assert!(is_phonetic_repair_of_voice(
+            "然后在TestFly里面设置。",
+            "TestFlight"
+        ));
         // Unverified ALLCAPS/CamelCase ASR commits must NEVER self-poison Pass 1 or `user_habits`:
         engine.record_voice_commit(sid, "写到IFC里面然后在TestFly验证ISDN。", 1_710_000_015);
         let after_raw_voice = engine.voice_bias_prompt(sid, 1_710_000_016);
@@ -4850,9 +5015,11 @@ mod tests {
             !after_raw_non_history.contains("IFC")
                 && !after_raw_non_history.contains("TestFly")
                 && !after_raw_non_history.contains("ISDN"),
-            "unverified ASR acronyms/CamelCase must not self-poison user_habits: {after_raw_non_history}"
+            "unverified ASR acronyms/CamelCase must not self-poison user_habits: \
+             {after_raw_non_history}"
         );
-        // L2 Scene Memory isolation: Chrome `文体` preference must not overtake Ghostty's 20x `问题`.
+        // L2 Scene Memory isolation: Chrome `文体` preference must not overtake Ghostty's 20x
+        // `问题`.
         for _ in 0..20 {
             engine.user_store.record_commit(
                 "wenti",
@@ -4864,15 +5031,18 @@ mod tests {
         engine
             .user_store
             .record_negative_feedback("wenti", "问题", "文体");
-        let ghostty_wenti = engine
-            .user_store
-            .score_boost("wenti", "问题", "com.mitchellh.ghostty", 1_710_000_019);
-        let ghostty_wenti_alt = engine
-            .user_store
-            .score_boost("wenti", "文体", "com.mitchellh.ghostty", 1_710_000_019);
+        let ghostty_wenti =
+            engine
+                .user_store
+                .score_boost("wenti", "问题", "com.mitchellh.ghostty", 1_710_000_019);
+        let ghostty_wenti_alt =
+            engine
+                .user_store
+                .score_boost("wenti", "文体", "com.mitchellh.ghostty", 1_710_000_019);
         assert!(
             ghostty_wenti > ghostty_wenti_alt,
-            "Ghostty L2 scene affinity for 问题 ({ghostty_wenti}) must beat cross-app override 文体 ({ghostty_wenti_alt})"
+            "Ghostty L2 scene affinity for 问题 ({ghostty_wenti}) must beat cross-app override \
+             文体 ({ghostty_wenti_alt})"
         );
         engine.inline_english_mode = true;
         for &b in b"Synapse " {
@@ -4881,7 +5051,8 @@ mod tests {
         let after_en_type = engine.voice_bias_prompt(sid, 1_710_000_025);
         assert!(
             after_en_type.contains("Synapse"),
-            "typed inline English entity `Synapse` must enter voice memory immediately: {after_en_type}"
+            "typed inline English entity `Synapse` must enter voice memory immediately: \
+             {after_en_type}"
         );
     }
 
@@ -5108,7 +5279,10 @@ mod tests {
                 break;
             }
         }
-        assert!(compacted, "exceeding 1200 chars must trigger block compaction");
+        assert!(
+            compacted,
+            "exceeding 1200 chars must trigger block compaction"
+        );
         let cur = &store["com.apple.Terminal"].0;
         assert!(
             cur.chars().count() <= 700,
