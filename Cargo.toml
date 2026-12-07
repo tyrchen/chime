@@ -54,3 +54,9 @@ chime-rewrite = { version = "0.34.0", path = "crates/rewrite" }
 
 [patch.crates-io]
 mlx-sys = { path = "ios/vendor/mlx-sys" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

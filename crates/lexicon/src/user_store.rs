@@ -595,6 +595,25 @@ impl UserStore {
         }
     }
 
+    /// Executes `f` inside a single `BEGIN IMMEDIATE ... COMMIT` SQLite transaction when a WAL
+    /// connection is open, collapsing multi-statement commit persistence (`record_commit`,
+    /// `record_bigram`, `record_typing_sample`, `record_timeline_event`, etc.) into ONE atomic
+    /// WAL sync (`clade:RFC-64` M4.5).
+    pub fn with_batch_transaction<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let begun = self
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.execute_batch("BEGIN IMMEDIATE").is_ok());
+        let out = f(self);
+        if begun
+            && let Some(conn) = &self.conn
+            && conn.execute_batch("COMMIT").is_err()
+        {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        out
+    }
+
     /// Appends an opt-in local typing sample (never called during `secure_input`) for Colab
     /// training.
     pub fn record_typing_sample(&self, sample: &TypingSample, now_secs: u64) {

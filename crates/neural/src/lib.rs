@@ -24,14 +24,15 @@ pub use crate::{
     },
     mlx_backend::{
         AttentionMask, EagleGhostHead, LoraMountSpec, LoraRouterHead, LoraRouting, MlxBeamKv,
-        MlxLoraAdapter, MlxPrefixCache, MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
+        MlxLoraAdapter, MlxPrefixCache, MlxTransformer, SMART_PUNCT_LABELS, SharedPrefixKv,
+        SmartPunctHead,
     },
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
     transformer::{ModelConfig, QuantizationConfig, TinyModelBuilder},
     worker::{
-        AsyncRerankHandle, GhostJob, GhostResult, RerankJob, RerankResult, RouteADecodeRequest,
-        RouteAResult,
+        AsyncRerankHandle, AsyncWakeCallback, GhostJob, GhostResult, RerankJob, RerankResult,
+        RouteADecodeRequest, RouteAResult,
     },
 };
 

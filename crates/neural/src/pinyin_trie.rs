@@ -51,6 +51,9 @@ pub struct ChannelConfig {
     /// Upper bound (nats) on any single dynamic session/personal entity span boost
     /// (`clade:RFC-64` M2.5).
     pub max_entity_bonus: f32,
+    /// Scale factor on `P(reading | char)` soft prior penalties for rare archaic polyphone
+    /// readings on single-character tokens (`clade:RFC-64` M2.7).
+    pub polyphone_prior_scale: f32,
 }
 
 impl Default for ChannelConfig {
@@ -68,7 +71,70 @@ impl Default for ChannelConfig {
             allow_mixed_jianpin: false,
             english_split_penalty: -4.20,
             max_entity_bonus: 4.50,
+            polyphone_prior_scale: 0.45,
         }
+    }
+}
+
+/// Soft log-prior `log P(reading | char)` penalty (`<= 0.0`) for rare/bound heteronym readings of
+/// high-frequency Mandarin polyphone characters on standalone single-character tokens
+/// (`clade:RFC-64` M2.7). Multi-character compounds (`会计`, `说服`, `秘鲁`) keep `0.0`.
+#[must_use]
+fn polyphone_reading_prior_cost(token_surface: &str, syllable: &str) -> f32 {
+    let mut chars = token_surface.chars();
+    let Some(ch) = chars.next() else {
+        return 0.0;
+    };
+    if chars.next().is_some() {
+        return 0.0;
+    }
+    match (ch, syllable) {
+        ('的', "di")
+        | ('会', "kuai")
+        | ('给' | '奇', "ji")
+        | ('说', "shui")
+        | ('大', "dai")
+        | ('数', "shuo")
+        | ('度', "duo")
+        | ('省', "xing")
+        | ('石', "dan")
+        | ('秘', "bi")
+        | ('吓', "he")
+        | ('埋', "man")
+        | ('脉', "mo")
+        | ('差', "ci") => -2.2,
+        ('和', "huo")
+        | ('没', "mo")
+        | ('着', "zhuo")
+        | ('宿', "xiu")
+        | ('落', "la" | "lao")
+        | ('卡', "qia") => -1.7,
+        ('了', "liao")
+        | ('得', "dei")
+        | ('着', "zhao")
+        | ('都', "du")
+        | ('传', "zhuan")
+        | ('藏', "zang")
+        | ('降', "xiang")
+        | ('差', "chai")
+        | ('率', "shuai")
+        | ('模', "mu")
+        | ('校', "jiao")
+        | ('血', "xie")
+        | ('露', "lou")
+        | ('壳', "qiao")
+        | ('削', "xue")
+        | ('塞', "se")
+        | ('称', "chen") => -1.2,
+        ('行', "hang")
+        | ('还', "huan")
+        | ('乐', "yue")
+        | ('便', "pian")
+        | ('角', "jue")
+        | ('薄', "bo")
+        | ('剥', "bao")
+        | ('盛', "cheng") => -0.7,
+        _ => 0.0,
     }
 }
 
@@ -828,7 +894,13 @@ impl TokenPinyinIndex {
                     } else {
                         0.0
                     };
-                    let eff_cost = acc_cost + trad_pen;
+                    let poly_pen = if depth == 1 && cfg.polyphone_prior_scale > 0.0 {
+                        polyphone_reading_prior_cost(self.token_str(tid), &lower[start..cur_end])
+                            * cfg.polyphone_prior_scale
+                    } else {
+                        0.0
+                    };
+                    let eff_cost = acc_cost + trad_pen + poly_pen;
                     let entry =
                         best_map
                             .entry((tid, cur_end))

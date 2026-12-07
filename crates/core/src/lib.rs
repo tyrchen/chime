@@ -33,6 +33,8 @@ use chime_lexicon::{
 };
 pub use chime_lexicon::{UserSyncImportReport, UserSyncSnapshot};
 #[cfg(feature = "neural-mlx")]
+pub use chime_neural::AsyncWakeCallback;
+#[cfg(feature = "neural-mlx")]
 use chime_neural::{
     AsyncRerankHandle, LoraMountSpec, RerankJob, RouteADecodeRequest, ScoringMode, Tier2Config,
 };
@@ -196,6 +198,9 @@ struct InputSession {
     /// Per-byte 2D touch-zone neighbor hints aligned 1:1 with `raw_buffer`.
     touch_hints: Vec<TouchKeyHint>,
     left_context: String,
+    /// Trailing text immediately after the cursor (`clade:RFC-64` M2.6) used to switch mid-line
+    /// insertion into `ScoringMode::OpenContextual`.
+    right_context: String,
     last_committed_char: Option<char>,
     punctuation: PunctuationState,
     all_candidates: Vec<Candidate>,
@@ -258,6 +263,7 @@ impl InputSession {
             raw_buffer: String::new(),
             touch_hints: Vec::new(),
             left_context: String::new(),
+            right_context: String::new(),
             last_committed_char: None,
             punctuation: PunctuationState::default(),
             all_candidates: Vec::new(),
@@ -402,6 +408,19 @@ fn append_block_sliding_window(
     entry.1 = now;
 }
 
+#[cfg(feature = "neural-mlx")]
+#[derive(Default)]
+struct AsyncWakeSlot(Option<AsyncWakeCallback>);
+
+#[cfg(feature = "neural-mlx")]
+impl std::fmt::Debug for AsyncWakeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AsyncWakeSlot")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
 /// Core IME engine managing layered `mmap` lexicons, `SQLite` WAL user store, Stage-2 worker, and
 /// LRU sessions.
 #[derive(Debug)]
@@ -414,6 +433,8 @@ pub struct ChimeEngine {
     decoder: LatticeDecoder,
     #[cfg(feature = "neural-mlx")]
     async_reranker: Option<AsyncRerankHandle>,
+    #[cfg(feature = "neural-mlx")]
+    async_wake_cb: AsyncWakeSlot,
     installed_packs_count: usize,
     installed_packs_meta: Vec<InstalledPackSummary>,
     inline_english_mode: bool,
@@ -462,6 +483,8 @@ impl ChimeEngine {
             decoder: LatticeDecoder::new(),
             #[cfg(feature = "neural-mlx")]
             async_reranker: None,
+            #[cfg(feature = "neural-mlx")]
+            async_wake_cb: AsyncWakeSlot::default(),
             installed_packs_count: 0,
             installed_packs_meta: Vec::new(),
             inline_english_mode: false,
@@ -498,6 +521,7 @@ impl ChimeEngine {
             user_store,
             decoder: LatticeDecoder::new(),
             async_reranker,
+            async_wake_cb: AsyncWakeSlot::default(),
             installed_packs_count: 0,
             installed_packs_meta: Vec::new(),
             inline_english_mode: false,
@@ -516,6 +540,16 @@ impl ChimeEngine {
     #[must_use]
     pub const fn tuning_config(&self) -> TuningConfig {
         self.tuning
+    }
+
+    /// Registers a push-notification callback fired by the background Metal GPU worker immediately
+    /// after emitting an async Route-A, rerank, or ghost result (`clade:RFC-64` M4.2).
+    #[cfg(feature = "neural-mlx")]
+    pub fn set_async_wake_callback(&mut self, cb: Option<AsyncWakeCallback>) {
+        self.async_wake_cb.0.clone_from(&cb);
+        if let Some(worker) = self.async_reranker.as_ref() {
+            worker.set_wake_callback(cb);
+        }
     }
 
     /// Replaces the active [`TuningConfig`] and pushes updated beam/channel parameters to the
@@ -580,6 +614,8 @@ impl ChimeEngine {
             decoder: LatticeDecoder::new(),
             #[cfg(feature = "neural-mlx")]
             async_reranker: None,
+            #[cfg(feature = "neural-mlx")]
+            async_wake_cb: AsyncWakeSlot::default(),
             installed_packs_count: 0,
             installed_packs_meta: Vec::new(),
             inline_english_mode: false,
@@ -598,6 +634,7 @@ impl ChimeEngine {
 
     /// Hot-reloads `config.toml`, mounted `.imedict` dictionaries, `.imepack` cartridges,
     /// `macOS` text replacements, and Stage-2 neural model + `Multi-LoRA` sidecar adapters!
+    #[allow(clippy::too_many_lines)]
     pub fn reload_assets(&mut self) {
         if let Some(dir) = &self.app_support_dir
             && let Ok(cfg) = ChimeConfig::load_or_init(&dir.join("config.toml"))
@@ -680,10 +717,17 @@ impl ChimeEngine {
                 } else {
                     bundle_neural_dir.filter(|b| b.join("model.safetensors").exists())
                 };
+                // Drop the previous Metal GPU worker BEFORE loading the replacement so peak RSS
+                // during asset hot-reload never holds two resident model copies (`clade:RFC-64`
+                // M4.5).
+                self.decoder.set_reranker(None);
+                self.async_reranker = None;
                 if let Some(n_dir) = chosen_neural
                     && let Ok(worker) =
                         AsyncRerankHandle::spawn_from_dir_with_loras(&n_dir, lora_specs)
                 {
+                    worker.set_search_config(self.tuning.beam, self.tuning.channel);
+                    worker.set_wake_callback(self.async_wake_cb.0.clone());
                     // When Route A constrained autoregressive beam decoding is available, Stage-1
                     // stays 100% pure CPU (<0.3ms) instead of firing a redundant synchronous
                     // 12-layer midpoint MLX forward pass right before Route A!
@@ -697,8 +741,6 @@ impl ChimeEngine {
                     }
                     self.async_reranker = Some(worker);
                     self.sync_tier2_worker();
-                } else {
-                    self.decoder.set_reranker(None);
                 }
             }
             #[cfg(not(feature = "neural-mlx"))]
@@ -1044,6 +1086,18 @@ impl ChimeEngine {
     /// Passing an empty string explicitly clears stale `left_context` (e.g., cursor at start of
     /// field/line or after `Cmd+A/V/X/Z`) so Pangu auto-spacing never fires against stale CJK.
     pub fn sync_surrounding_context(&mut self, session_id: u64, surrounding_left: &str) {
+        self.sync_surrounding_context_with_right(session_id, surrounding_left, "");
+    }
+
+    /// Extended surrounding-context sync that also captures up to 32 characters immediately after
+    /// the cursor (`surrounding_right`, `clade:RFC-64` M2.6) so mid-line insertion switches Route A
+    /// to [`ScoringMode::OpenContextual`].
+    pub fn sync_surrounding_context_with_right(
+        &mut self,
+        session_id: u64,
+        surrounding_left: &str,
+        surrounding_right: &str,
+    ) {
         let app_id = self
             .sessions
             .iter()
@@ -1061,6 +1115,11 @@ impl ChimeEngine {
                 let start = chars.len().saturating_sub(128);
                 sess.left_context = chars[start..].iter().collect();
                 sess.last_committed_char = sess.left_context.chars().last();
+            }
+            if surrounding_right.is_empty() {
+                sess.right_context.clear();
+            } else {
+                sess.right_context = surrounding_right.chars().take(32).collect();
             }
         }
         if !surrounding_left.is_empty() {
@@ -2347,23 +2406,45 @@ impl ChimeEngine {
     }
 
     fn effective_left_context(&self, idx: usize) -> String {
+        const MAX_CTX_CHARS: usize = 128;
         let app_id = &self.sessions[idx].app_bundle_id;
-        let mut effective_left = self.sessions[idx].left_context.clone();
-        if effective_left.trim().is_empty()
+        let direct_left = &self.sessions[idx].left_context;
+        let direct_chars = direct_left.chars().count();
+        let mut effective_left = String::new();
+        // Always supplement short AX line context with recent per-app rolling commits (not only
+        // when AX returns empty, `clade:RFC-64` M2.6), deduplicating any trailing overlap and
+        // preserving `\n` turn boundaries within the 128-char window.
+        if direct_chars < MAX_CTX_CHARS
             && !app_id.is_empty()
             && let Some((rolling, ts)) = self.app_rolling_context.get(app_id)
             && Instant::now().saturating_duration_since(*ts) < Duration::from_mins(20)
+            && !rolling.trim().is_empty()
         {
-            // Feed at most the last 128 chars of this app's unified keyboard+voice rolling history
-            // (preserving `\n` turn boundaries so a previous submitted command never glues directly
-            // onto a brand-new sentence).
-            let char_cnt = rolling.chars().count();
-            if char_cnt > 128 {
-                let tail: String = rolling.chars().skip(char_cnt - 128).collect();
-                effective_left.push_str(&tail);
+            if direct_left.trim().is_empty() || rolling.ends_with(direct_left.as_str()) {
+                let char_cnt = rolling.chars().count();
+                if char_cnt > MAX_CTX_CHARS {
+                    effective_left.extend(rolling.chars().skip(char_cnt - MAX_CTX_CHARS));
+                } else {
+                    effective_left.push_str(rolling);
+                }
             } else {
-                effective_left.push_str(rolling);
+                let budget = MAX_CTX_CHARS.saturating_sub(direct_chars + 1);
+                if budget > 0 {
+                    let r_chars = rolling.chars().count();
+                    let prefix: String = if r_chars > budget {
+                        rolling.chars().skip(r_chars - budget).collect()
+                    } else {
+                        rolling.clone()
+                    };
+                    effective_left.push_str(&prefix);
+                    if !prefix.ends_with('\n') && !direct_left.starts_with('\n') {
+                        effective_left.push('\n');
+                    }
+                }
+                effective_left.push_str(direct_left);
             }
+        } else {
+            effective_left.push_str(direct_left);
         }
         effective_left.push_str(&self.sessions[idx].partial_prefix);
         effective_left
@@ -2455,6 +2536,7 @@ impl ChimeEngine {
                 self.sessions[idx].generation_id,
                 &app_clone,
                 &effective_left,
+                !self.sessions[idx].right_context.trim().is_empty(),
                 &raw_clone,
                 now_epoch_secs,
                 burst_coalesce_ms,
@@ -2622,6 +2704,7 @@ impl ChimeEngine {
         generation_id: u64,
         app_bundle_id: &str,
         effective_left: &str,
+        has_right_ctx: bool,
         raw_clone: &str,
         now_epoch_secs: u64,
         burst_coalesce_ms: u64,
@@ -2766,7 +2849,7 @@ impl ChimeEngine {
             scheme: self.config.scheme,
             fuzzy: self.config.fuzzy,
             pangu_spacing: self.config.pangu_spacing,
-            scoring_mode: if is_single_syl_ctx {
+            scoring_mode: if is_single_syl_ctx || has_right_ctx {
                 ScoringMode::OpenContextual
             } else {
                 ScoringMode::ClosedSentence
@@ -3388,103 +3471,102 @@ impl ChimeEngine {
         };
         let is_ephemeral_dt =
             datetime::is_ephemeral_date_time_expansion(&tail_reading, &chosen.text);
-        if !is_ephemeral_dt {
-            if global_idx > 0
-                && let Some(top_rejected) = self.sessions[idx].all_candidates.first()
-                && top_rejected.consumed_bytes == chosen.consumed_bytes
-            {
-                self.user_store.record_negative_feedback(
-                    &tail_reading,
-                    &top_rejected.text,
-                    &chosen.text,
-                );
-                // 1-correction instant cross-modal promotion: when the user explicitly selects a
-                // non-#1 high-information entity on keyboard, immediately promote it to the shared
-                // live entity bus so BOTH Keyboard and Voice recall it on the very next turn
-                // (`0 ms`).
-                if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
-                    let _ = self.promote_live_entity(&final_text);
-                }
-            } else if let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
-                && *prev_reading == full_keys
-                && *prev_word != final_text
-            {
-                self.user_store
-                    .record_negative_feedback(&full_keys, prev_word, &final_text);
-                if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
-                    let _ = self.promote_live_entity(&final_text);
-                }
-            }
+        let top_rejected_pair = if !is_ephemeral_dt
+            && global_idx > 0
+            && let Some(top_rejected) = self.sessions[idx].all_candidates.first()
+            && top_rejected.consumed_bytes == chosen.consumed_bytes
+        {
+            Some(top_rejected.text.clone())
+        } else {
+            None
+        };
+        let auto_commit_override = if !is_ephemeral_dt
+            && top_rejected_pair.is_none()
+            && let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
+            && *prev_reading == full_keys
+            && *prev_word != final_text
+        {
+            Some(prev_word.clone())
+        } else {
+            None
+        };
+        let high_info_entity = !is_ephemeral_dt
+            && (top_rejected_pair.is_some() || auto_commit_override.is_some())
+            && voice_bridge::is_high_information_entity(&self.lexicon, &final_text);
 
-            self.user_store
-                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-        }
-
-        // Implicit post-voice keyboard correction feedback: if within 60s of a voice commit the
-        // user types a phonetically matching replacement word (`受精体` -> Backspace + `瘦金体`),
-        // immediately elevate the corrected entity AND record the exact `(wrong -> right)` pair
-        // on the unified millisecond input timeline for offline scoring & local adaptation.
         let now_ms = now_epoch_secs.saturating_mul(1000);
         let last_voice_log_id = self.sessions[idx].last_voice_log_id;
-        if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()
-            && now_epoch_secs.saturating_sub(voice_ts) <= 60
-            && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, &final_text)
+        let voice_repair_span = if let Some((voice_text, voice_ts)) =
+            self.sessions[idx].last_voice_commit.as_ref()
+            && now_epoch_secs.saturating_sub(*voice_ts) <= 60
         {
-            // 1-correction instant cross-modal promotion: purge the misrecognized span, boost
-            // SQLite weight 3x, AND push into the shared live entity bus so the next voice
-            // utterance recalls the exact fix at 0 ms!
-            if let Some(wrong_reading) = voice_bridge::derive_entity_reading(&wrong_span) {
-                self.user_store
-                    .demote_or_purge_misrecognition(&wrong_reading, &wrong_span);
-            }
-            self.user_store
-                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-            self.user_store
-                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-            let _ = self.promote_live_entity(&final_text);
-            self.user_store.record_timeline_event(
-                now_ms,
-                "keyboard_repair",
-                &app_id,
-                &final_text,
-                &wrong_span,
-                &final_text,
-                last_voice_log_id,
-            );
-        } else if self.config.record_training_samples || self.config.voice.debug_mode {
-            self.user_store.record_timeline_event(
-                now_ms,
-                "keyboard",
-                &app_id,
-                &final_text,
-                "",
-                "",
-                0,
-            );
-        }
-
-        // Online contextual bigram learning (`prev_word -> final_text`)!
+            find_phonetic_repair_span(voice_text, &final_text)
+        } else {
+            None
+        };
+        let voice_repair_wrong_reading = voice_repair_span
+            .as_deref()
+            .and_then(voice_bridge::derive_entity_reading);
         let prev_word = self.sessions[idx].last_committed_word.clone();
-        if !prev_word.is_empty() {
-            self.user_store
-                .record_bigram(&prev_word, &final_text, now_epoch_secs);
+        let left_ctx_snapshot = self.sessions[idx].left_context.clone();
+        let record_training = self.config.record_training_samples;
+        let record_timeline = record_training || self.config.voice.debug_mode;
+
+        // Batch all per-commit SQLite WAL writes into a single atomic transaction (`clade:RFC-64`
+        // M4.5).
+        self.user_store.with_batch_transaction(|store| {
+            if !is_ephemeral_dt {
+                if let Some(ref rejected) = top_rejected_pair {
+                    store.record_negative_feedback(&tail_reading, rejected, &chosen.text);
+                } else if let Some(ref prev_word_rej) = auto_commit_override {
+                    store.record_negative_feedback(&full_keys, prev_word_rej, &final_text);
+                }
+                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+            }
+
+            if let Some(ref wrong_span) = voice_repair_span {
+                if let Some(ref wrong_reading) = voice_repair_wrong_reading {
+                    store.demote_or_purge_misrecognition(wrong_reading, wrong_span);
+                }
+                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_timeline_event(
+                    now_ms,
+                    "keyboard_repair",
+                    &app_id,
+                    &final_text,
+                    wrong_span,
+                    &final_text,
+                    last_voice_log_id,
+                );
+            } else if record_timeline {
+                store.record_timeline_event(now_ms, "keyboard", &app_id, &final_text, "", "", 0);
+            }
+
+            if !prev_word.is_empty() {
+                store.record_bigram(&prev_word, &final_text, now_epoch_secs);
+            }
+
+            if record_training {
+                store.record_typing_sample(
+                    &TypingSample {
+                        left_context: left_ctx_snapshot,
+                        raw_keys: learn_key.clone(),
+                        committed_surface: final_text.clone(),
+                        app_bundle_id: app_id.clone(),
+                    },
+                    now_epoch_secs,
+                );
+            }
+        });
+
+        if high_info_entity || voice_repair_span.is_some() {
+            let _ = self.promote_live_entity(&final_text);
         }
         self.sessions[idx]
             .last_committed_word
             .clone_from(&final_text);
         self.record_session_entity(&final_text);
-
-        if self.config.record_training_samples {
-            self.user_store.record_typing_sample(
-                &TypingSample {
-                    left_context: self.sessions[idx].left_context.clone(),
-                    raw_keys: learn_key.clone(),
-                    committed_surface: final_text.clone(),
-                    app_bundle_id: app_id,
-                },
-                now_epoch_secs,
-            );
-        }
 
         let spaced_output = apply_boundary_pangu_spacing(
             &self.sessions[idx].left_context,
@@ -5434,5 +5516,31 @@ mod tests {
             !prompt_b.contains("先把代码跑一下") && !prompt_b.contains("cargo test"),
             "Notes session must NOT leak Terminal discourse history: {prompt_b}"
         );
+    }
+
+    #[test]
+    fn rfc64_p4_effective_left_supplements_short_ax_and_tracks_right_context() {
+        let mut engine = ChimeEngine::new(ChimeConfig::default());
+        let sid = engine.create_session("com.apple.Notes");
+        engine.record_app_rolling_context("com.apple.Notes", "昨天讨论了重构方案。");
+        engine.sync_surrounding_context_with_right(sid, "今天准备", "上线测试");
+
+        let idx = engine.sessions.iter().position(|s| s.id == sid).unwrap();
+        let eff = engine.effective_left_context(idx);
+        assert!(
+            eff.contains("昨天讨论了重构方案。") && eff.ends_with("今天准备"),
+            "short AX left_context must be supplemented by rolling app context, got: {eff}"
+        );
+        assert_eq!(engine.sessions[idx].right_context, "上线测试");
+
+        // When AX text already matches the rolling tail, do not duplicate it.
+        engine.sync_surrounding_context_with_right(sid, "昨天讨论了重构方案。", "");
+        let eff_dedup = engine.effective_left_context(idx);
+        assert_eq!(
+            eff_dedup.matches("昨天讨论了重构方案。").count(),
+            1,
+            "overlapping rolling tail must not be duplicated: {eff_dedup}"
+        );
+        assert!(engine.sessions[idx].right_context.is_empty());
     }
 }

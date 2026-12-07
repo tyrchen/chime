@@ -249,6 +249,95 @@ pub unsafe extern "C" fn chime_sync_context(
     }
 }
 
+/// Synchronizes both left and right surrounding document text around the cursor (`clade:RFC-64`
+/// M2.6).
+///
+/// # Safety
+///
+/// `engine` must be valid; `surrounding_left` and `surrounding_right` may be null or valid
+/// NUL-terminated UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_sync_context_ex(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    surrounding_left: *const c_char,
+    surrounding_right: *const c_char,
+) {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), |eng| {
+            let left = if surrounding_left.is_null() {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                CStr::from_ptr(surrounding_left).to_string_lossy()
+            };
+            let right = if surrounding_right.is_null() {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                CStr::from_ptr(surrounding_right).to_string_lossy()
+            };
+            eng.sync_surrounding_context_with_right(session_id, &left, &right);
+        });
+    }
+}
+
+/// C callback signature fired by the background Metal GPU worker immediately upon emitting an
+/// asynchronous Route-A, rerank, or ghost result (`clade:RFC-64` M4.2).
+///
+/// The callback MUST be non-blocking and thread-safe (e.g., `DispatchQueue.main.async`).
+pub type ChimeAsyncWakeCallbackFn = unsafe extern "C" fn(ctx: *mut c_void);
+
+#[cfg(feature = "neural-mlx")]
+struct SendWakeCtx(*mut c_void);
+#[cfg(feature = "neural-mlx")]
+impl SendWakeCtx {
+    const fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+// SAFETY: Caller guarantees `ctx` remains valid and thread-safe until unregistered (pass `NULL`
+// callback) or engine destruction.
+#[cfg(feature = "neural-mlx")]
+unsafe impl Send for SendWakeCtx {}
+#[cfg(feature = "neural-mlx")]
+unsafe impl Sync for SendWakeCtx {}
+
+/// Registers (or clears when `cb` is `NULL`) a push-notification callback invoked from the GPU
+/// worker thread whenever an async result is ready to poll (`clade:RFC-64` M4.2).
+///
+/// # Safety
+///
+/// `engine` must be valid. When `cb` is `Some`, `ctx` must remain valid and safe to pass across
+/// threads until unregistered via `cb = None` or `chime_engine_free(engine)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_register_async_wake_callback(
+    engine: *mut ChimeEngineHandle,
+    ctx: *mut c_void,
+    cb: Option<ChimeAsyncWakeCallbackFn>,
+) {
+    #[cfg(feature = "neural-mlx")]
+    {
+        let wrapped = cb.map(|cb_fn| {
+            let wake_ctx = SendWakeCtx(ctx);
+            let cb_arc: chime_core::AsyncWakeCallback = std::sync::Arc::new(move || {
+                // SAFETY: Caller guarantees `cb_fn` and `wake_ctx` are thread-safe and valid.
+                unsafe {
+                    cb_fn(wake_ctx.as_ptr());
+                }
+            });
+            cb_arc
+        });
+        // SAFETY: Caller contract.
+        unsafe {
+            with_engine_mut(engine, (), |eng| {
+                eng.set_async_wake_callback(wrapped);
+            });
+        }
+    }
+    #[cfg(not(feature = "neural-mlx"))]
+    let _ = (engine, ctx, cb);
+}
+
 /// Toggles inline English mode on a clean `< 250ms` single Left-Shift tap, returning JSON.
 ///
 /// # Safety

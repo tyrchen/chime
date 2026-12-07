@@ -658,24 +658,53 @@ pub struct RouteABeamCache {
     full_is_canonical: bool,
     beam_width: usize,
     raw_input: String,
-    /// Sorted `(pinyin, surface)` signature of dynamic personal/session entities active when this
-    /// cache snapshot was recorded so `RouteABeamCache` stays active even with personal entities.
-    dyn_keys: Vec<(String, String)>,
+    /// Matched entity spans `(start, end, surface)` active when this cache snapshot was recorded.
+    /// Keying on spans rather than the full dynamic entity set prevents newly matching entities
+    /// later in the sentence from invalidating cached prefix steps (`clade:RFC-64` M4.4).
+    dyn_spans: Vec<(usize, usize, String)>,
     /// Outgoing `(dst_byte, BeamHyp)` transitions emitted from each source byte `src in
-    /// 0..raw_input.len()`. Replaying `src in 0..reuse_until` for `dst >= reuse_until` preserves
-    /// every multi-character token spanning across `reuse_until`.
+    /// 0..raw_input.len()`, capped by [`MAX_SAVED_OUTGOING_BYTES`] (`clade:RFC-64` M4.3).
     saved_outgoing: Vec<Vec<(usize, BeamHyp)>>,
     /// Saved `root_kv` used for `parent_kv = None` hypotheses.
     saved_root_kv: Option<MlxBeamKv>,
 }
 
+/// Hard GPU memory budget (`16 MiB`) for `RouteABeamCache::saved_outgoing` suffix KV snapshots
+/// (`clade:RFC-64` M4.3).
+const MAX_SAVED_OUTGOING_BYTES: usize = 16 * 1024 * 1024;
+
 impl RouteABeamCache {
     /// Clears all cached beam states and KV handles.
     pub fn clear(&mut self) {
         self.raw_input.clear();
-        self.dyn_keys.clear();
+        self.dyn_spans.clear();
         self.saved_outgoing.clear();
         self.saved_root_kv = None;
+    }
+
+    /// Trims oldest outgoing step buckets when total cached suffix KV bytes exceed
+    /// [`MAX_SAVED_OUTGOING_BYTES`].
+    fn enforce_byte_budget(&mut self) {
+        let mut total_bytes = 0usize;
+        let mut keep_from = self.saved_outgoing.len();
+        for (src, bucket) in self.saved_outgoing.iter().enumerate().rev() {
+            let bucket_bytes: usize = bucket
+                .iter()
+                .map(|(_, h)| {
+                    h.parent_kv
+                        .as_ref()
+                        .map_or(0, MlxBeamKv::estimated_suffix_bytes)
+                })
+                .sum();
+            if total_bytes.saturating_add(bucket_bytes) > MAX_SAVED_OUTGOING_BYTES {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(bucket_bytes);
+            keep_from = src;
+        }
+        for bucket in self.saved_outgoing.iter_mut().take(keep_from) {
+            bucket.clear();
+        }
     }
 }
 
@@ -1552,6 +1581,15 @@ fn decode_constrained_beam_single(
     // Check if we can reuse prefix outgoing transitions & KV-Caches from either an in-flight
     // `prefix_resume` (lossless rescue pass skipping `0..resume_pos`) OR persistent `beam_cache`
     // on TRUE monotonic keystroke appends / Backspace shrinks!
+    let mut current_dyn_spans: Vec<(usize, usize, String)> = Vec::new();
+    for (s, spans) in dyn_by_start.iter().enumerate() {
+        for &(e, ent_idx) in spans {
+            current_dyn_spans.push((s, e, dynamic_entities[ent_idx].surface.clone()));
+        }
+    }
+    current_dyn_spans.sort();
+    current_dyn_spans.dedup();
+
     let mut start_pos = 1usize;
     let mut reused_prefix = false;
     let mut next_saved_outgoing: Option<Vec<Vec<(usize, BeamHyp)>>> =
@@ -1582,19 +1620,30 @@ fn decode_constrained_beam_single(
         && cache.pangu_spacing == pangu_spacing
         && cache.full_is_canonical == full_is_canonical
         && cache.beam_width == beam_width
-        && cache.dyn_keys.len() == dynamic_entities.len()
-        && cache
-            .dyn_keys
-            .iter()
-            .zip(dynamic_entities.iter())
-            .all(|((py, s), e)| py == &e.pinyin && s == &e.surface)
         && cache.saved_root_kv.is_some()
         && (raw_input.starts_with(&cache.raw_input) || cache.raw_input.starts_with(raw_input))
     {
         let common_prefix = raw_input.len().min(cache.raw_input.len());
-        if common_prefix > 8 {
-            let reuse_until = common_prefix.saturating_sub(8);
-            if reuse_until >= 2 && cache.saved_outgoing.len() >= reuse_until {
+        let mut reuse_until = common_prefix.saturating_sub(8);
+        // Clamp `reuse_until` strictly before the earliest differing dynamic entity span so newly
+        // matched entities late in the sentence never invalidate the earlier prefix cache!
+        for span in &current_dyn_spans {
+            if span.0 < reuse_until && !cache.dyn_spans.contains(span) {
+                reuse_until = reuse_until.min(span.0);
+            }
+        }
+        for span in &cache.dyn_spans {
+            if span.0 < reuse_until && !current_dyn_spans.contains(span) {
+                reuse_until = reuse_until.min(span.0);
+            }
+        }
+        if common_prefix > 8 && reuse_until >= 2 && cache.saved_outgoing.len() >= reuse_until {
+            let has_reusable = cache
+                .saved_outgoing
+                .iter()
+                .take(reuse_until)
+                .any(|entries| !entries.is_empty());
+            if has_reusable {
                 for src in 0..reuse_until {
                     for &(dst, ref hyp) in &cache.saved_outgoing[src] {
                         if dst >= reuse_until && dst <= n {
@@ -1875,14 +1924,10 @@ fn decode_constrained_beam_single(
                 cache.beam_width = beam_width;
                 cache.raw_input.clear();
                 cache.raw_input.push_str(raw_input);
-                cache.dyn_keys.clear();
-                cache.dyn_keys.extend(
-                    dynamic_entities
-                        .iter()
-                        .map(|e| (e.pinyin.clone(), e.surface.clone())),
-                );
+                cache.dyn_spans = current_dyn_spans;
                 cache.saved_outgoing = snap.clone();
                 cache.saved_root_kv = Some(root_kv.clone());
+                cache.enforce_byte_budget();
             }
             let top_spike1 = active
                 .first()

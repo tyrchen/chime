@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -139,11 +139,13 @@ enum ActorCmd {
         app_bundle_id: String,
         candidate_texts: Vec<String>,
         scoring_mode: ScoringMode,
+        deadline: Option<Instant>,
         reply_tx: Sender<Vec<f32>>,
     },
     MeanCharLogProb {
         left_context: String,
         candidate_texts: Vec<String>,
+        deadline: Option<Instant>,
         reply_tx: Sender<Vec<Option<f32>>>,
     },
     RouteADecode {
@@ -176,8 +178,12 @@ enum ActorCmd {
     },
 }
 
+/// Push-notification wake callback invoked by the GPU worker thread immediately upon emitting
+/// an asynchronous result so the host UI wakes without fixed polling latency (`clade:RFC-64` M4.2).
+pub type AsyncWakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Thread-safe (`Send + Sync`) handle to the dedicated MLX Metal GPU actor thread.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AsyncRerankHandle {
     cmd_tx: Sender<ActorCmd>,
     result_rx: Receiver<RerankResult>,
@@ -191,6 +197,17 @@ pub struct AsyncRerankHandle {
     worker_busy: Arc<AtomicBool>,
     route_a_seq: Arc<AtomicU64>,
     tier2_changed_top1: Arc<AtomicU64>,
+    wake_cb: Arc<Mutex<Option<AsyncWakeCallback>>>,
+}
+
+impl std::fmt::Debug for AsyncRerankHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsyncRerankHandle")
+            .field("lora_count", &self.lora_count)
+            .field("has_constrained_decoder", &self.has_constrained_decoder)
+            .field("has_neural_ghost", &self.has_neural_ghost)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AsyncRerankHandle {
@@ -230,6 +247,8 @@ impl AsyncRerankHandle {
         let worker_route_a_seq = Arc::clone(&route_a_seq);
         let tier2_changed_top1 = Arc::new(AtomicU64::new(0));
         let worker_tier2_changed = Arc::clone(&tier2_changed_top1);
+        let wake_cb: Arc<Mutex<Option<AsyncWakeCallback>>> = Arc::new(Mutex::new(None));
+        let worker_wake_cb = Arc::clone(&wake_cb);
 
         std::thread::spawn(move || {
             let mut reranker = match SafetensorsReranker::load_dir_with_loras(&dir_owned, &loras) {
@@ -299,6 +318,7 @@ impl AsyncRerankHandle {
                         tier2_last_used: &mut tier2_last_used,
                         route_a_seq: &worker_route_a_seq,
                         tier2_changed_top1: &worker_tier2_changed,
+                        wake_cb: &worker_wake_cb,
                     };
                     execute_actor_cmd(cmd, &mut ctx)
                 }));
@@ -329,7 +349,16 @@ impl AsyncRerankHandle {
             worker_busy,
             route_a_seq,
             tier2_changed_top1,
+            wake_cb,
         })
+    }
+
+    /// Registers (or clears) a thread-safe push wakeup callback triggered whenever the GPU worker
+    /// publishes an asynchronous rerank, Route A, Tier-2, or ghost result (`clade:RFC-64` M4.2).
+    pub fn set_wake_callback(&self, cb: Option<AsyncWakeCallback>) {
+        if let Ok(mut guard) = self.wake_cb.lock() {
+            *guard = cb;
+        }
     }
 
     /// Returns the total number of times Phase-2 Tier-2 reranking changed the Top-1 candidate.
@@ -657,11 +686,13 @@ impl AsyncRerankHandle {
         timeout: Option<Duration>,
     ) -> Vec<f32> {
         let (reply_tx, reply_rx) = flume::bounded(1);
+        let deadline = timeout.map(|d| Instant::now() + d);
         let cmd = ActorCmd::Sync {
             left_context: left_context.to_string(),
             app_bundle_id: app_bundle_id.to_string(),
             candidate_texts: candidate_texts.to_vec(),
             scoring_mode,
+            deadline,
             reply_tx,
         };
         if let Some(dur) = timeout {
@@ -694,9 +725,11 @@ impl AsyncRerankHandle {
             return Vec::new();
         }
         let (reply_tx, reply_rx) = flume::bounded(1);
+        let deadline = timeout.map(|d| Instant::now() + d);
         let cmd = ActorCmd::MeanCharLogProb {
             left_context: left_context.to_string(),
             candidate_texts: candidate_texts.to_vec(),
+            deadline,
             reply_tx,
         };
         if let Some(dur) = timeout {
@@ -826,6 +859,16 @@ struct ActorStepCtx<'a> {
     tier2_last_used: &'a mut Instant,
     route_a_seq: &'a AtomicU64,
     tier2_changed_top1: &'a AtomicU64,
+    wake_cb: &'a Mutex<Option<AsyncWakeCallback>>,
+}
+
+impl ActorStepCtx<'_> {
+    fn notify_wake(&self) {
+        let cb = self.wake_cb.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f();
+        }
+    }
 }
 
 /// Coalesces burst keystroke commands in `queue` without ever dropping unrelated command classes:
@@ -952,7 +995,7 @@ fn recv_next_cmd(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn execute_route_a_timed(
     session_id: u64,
     generation_id: u64,
@@ -1004,13 +1047,19 @@ fn execute_route_a_timed(
     }
     if sync_reply_tx.send(out.clone()).is_err() {
         let elapsed_ms = u64::try_from(exec_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let _ = ctx.route_a_result_tx.try_send(RouteAResult {
-            session_id,
-            generation_id,
-            candidates: out.clone(),
-            elapsed_ms,
-            is_tier2: false,
-        });
+        if ctx
+            .route_a_result_tx
+            .try_send(RouteAResult {
+                session_id,
+                generation_id,
+                candidates: out.clone(),
+                elapsed_ms,
+                is_tier2: false,
+            })
+            .is_ok()
+        {
+            ctx.notify_wake();
+        }
     }
     // Phase 2 (Two-Tier typing-pause debounce + lazy wake after idle unload): skip Tier-2
     // immediately if another command is already queued or arrives within 80 ms!
@@ -1054,13 +1103,19 @@ fn execute_route_a_timed(
                 let _ = dispatched_at;
                 let elapsed_ms =
                     u64::try_from(tier2_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let _ = ctx.route_a_result_tx.try_send(RouteAResult {
-                    session_id,
-                    generation_id,
-                    candidates: out,
-                    elapsed_ms,
-                    is_tier2: true,
-                });
+                if ctx
+                    .route_a_result_tx
+                    .try_send(RouteAResult {
+                        session_id,
+                        generation_id,
+                        candidates: out,
+                        elapsed_ms,
+                        is_tier2: true,
+                    })
+                    .is_ok()
+                {
+                    ctx.notify_wake();
+                }
             }
             false
         }
@@ -1085,12 +1140,18 @@ fn execute_rerank_job(
         return;
     }
     let elapsed_ms = u64::try_from(job.dispatched_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let _ = ctx.result_tx.try_send(RerankResult {
-        session_id: job.session_id,
-        generation_id: job.generation_id,
-        bonus_scores: bonuses,
-        elapsed_ms,
-    });
+    if ctx
+        .result_tx
+        .try_send(RerankResult {
+            session_id: job.session_id,
+            generation_id: job.generation_id,
+            bonus_scores: bonuses,
+            elapsed_ms,
+        })
+        .is_ok()
+    {
+        ctx.notify_wake();
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1105,8 +1166,13 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
             app_bundle_id,
             candidate_texts,
             scoring_mode,
+            deadline,
             reply_tx,
         } => {
+            // Skip expired/disconnected caller requests immediately (`clade:RFC-64` M4.2).
+            if reply_tx.is_disconnected() || deadline.is_some_and(|d| Instant::now() >= d) {
+                return false;
+            }
             let bonuses = ctx.reranker.score_candidates_with_scoring_mode(
                 &left_context,
                 &app_bundle_id,
@@ -1118,8 +1184,12 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
         ActorCmd::MeanCharLogProb {
             left_context,
             candidate_texts,
+            deadline,
             reply_tx,
         } => {
+            if reply_tx.is_disconnected() || deadline.is_some_and(|d| Instant::now() >= d) {
+                return false;
+            }
             let scores = ctx
                 .reranker
                 .score_mean_char_logprob(&left_context, &candidate_texts);
@@ -1179,12 +1249,16 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
                 &job.left_context,
                 job.enable_eagle,
                 job.enable_smart_punct,
-            ) {
-                let _ = ctx.ghost_result_tx.try_send(GhostResult {
+            ) && ctx
+                .ghost_result_tx
+                .try_send(GhostResult {
                     session_id: job.session_id,
                     generation_id: job.generation_id,
                     ghost_text,
-                });
+                })
+                .is_ok()
+            {
+                ctx.notify_wake();
             }
         }
         ActorCmd::ConfigureTier2 {
