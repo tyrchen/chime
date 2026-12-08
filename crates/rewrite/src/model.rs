@@ -1365,7 +1365,10 @@ impl Qwen3RewriteModel {
         max_tokens: usize,
         caches: &mut RewriteKvState,
     ) -> Result<Vec<u32>, RewriteError> {
-        const SPEC_K: usize = 8;
+        // Align batch length (`1 + SPEC_K <= 8`) with Metal 3.1's single-tile `m <= 8` `qmm`
+        // kernels so 28L `fused_gate_up` and the 151k `lm_head` read weights once per verify step
+        // instead of spilling into `m_tiles = 2` (2x memory bandwidth at `m = 9`).
+        const SPEC_K: usize = 7;
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens.min(128));
         if let Ok(tok_u32) = u32::try_from(first_tok) {
             generated.push(tok_u32);

@@ -646,7 +646,12 @@ impl Qwen3AsrEngine {
             return Ok(None);
         }
         if cache.last_system_prompt != system_prompt {
-            cache.reset();
+            // Audio encoder features (`metal_audio_cache`) depend strictly on PCM audio, never on
+            // `system_prompt`; and `prev_out_ids` is losslessly verified token-by-token under the
+            // new prompt by `PreviewVerifyDrafter`. Only forced-prefill `stable_prefix_ids` must
+            // be invalidated when `system_prompt` changes.
+            cache.stable_prefix_ids.clear();
+            cache.last_confidence = None;
             system_prompt.clone_into(&mut cache.last_system_prompt);
         }
 
