@@ -1249,3 +1249,88 @@ fn candidate_tones_demote_and_edit_preedit_raw_work_cleanly() {
     assert!(!demoted.toast_override.is_empty());
     assert!(!demoted.candidates.is_empty());
 }
+
+#[test]
+fn last_committed_name_stays_first_after_neural_rescore() -> Result<(), Box<dyn std::error::Error>>
+{
+    #[derive(Debug)]
+    struct PreferZhangWei;
+    impl NeuralReranker for PreferZhangWei {
+        fn score_batch(&self, _: &str, _: &str, candidates: &[Candidate]) -> Vec<f32> {
+            candidates
+                .iter()
+                .map(|c| if c.text == "张伟" { 100.0 } else { 0.0 })
+                .collect()
+        }
+    }
+
+    let mut engine = ChimeEngine::default();
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("test.db");
+    engine.user_store = UserStore::open_sqlite(&db)?;
+    for (name, score) in [("张伟", -1.0), ("张玮", -3.0)] {
+        engine
+            .lexicon
+            .insert_pinyin_word(name, "zhang wei", score, false);
+    }
+    let sid = engine.create_session("test");
+    let mut frame = EngineResponse::default();
+    let reranker: Arc<dyn NeuralReranker> = Arc::new(PreferZhangWei);
+    for (round, wanted) in ["张玮", "张伟", "张玮"].into_iter().enumerate() {
+        for &b in b"zhangwei" {
+            frame = engine.process_key(sid, key(b, 0), 100);
+        }
+        let idx = frame
+            .candidates
+            .iter()
+            .position(|c| c.text == wanted)
+            .ok_or("name missing")?;
+        assert_eq!(
+            engine.select_candidate(sid, idx, 100).committed_text,
+            wanted
+        );
+        engine.user_store = UserStore::open_sqlite(&db)?;
+        for &b in b"zhangwei" {
+            frame = engine.process_key(sid, key(b, 0), 101);
+        }
+        assert_eq!(
+            frame.candidates[0].text, wanted,
+            "initial frame, round {round}"
+        );
+        let rescored = engine
+            .rescore_session_with_external_reranker(sid, frame.generation_id, &reranker, 101)
+            .ok_or("rescore missing")?;
+        assert_eq!(rescored.candidates[0].text, wanted, "neural refresh");
+        engine.reset_session(sid);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "neural-mlx")]
+#[test]
+fn route_a_keeps_learned_name_outside_the_beam() {
+    let mut engine = ChimeEngine::default();
+    let keys = "zhangwei";
+    let stage1 = [Candidate {
+        text: "张玮".into(),
+        kind: MatchKind::Exact,
+        consumed_bytes: keys.len(),
+        score: -2.0,
+    }];
+    let beam = || {
+        vec![chime_neural::NeuralBeamCandidate {
+            text: "张伟".into(),
+            score: -1.0,
+            lm_log_prob: -1.0,
+            channel_cost: 0.0,
+            is_exact: true,
+            consumed_bytes: keys.len(),
+        }]
+    };
+    let merged = engine.merge_route_a_candidates("test", "", keys, 100, &stage1, beam());
+    assert_eq!(merged[0].text, "张伟");
+    engine.user_store.record_commit(keys, "张玮", "test", 100);
+    let merged = engine.merge_route_a_candidates("test", "", keys, 100, &stage1, beam());
+    assert_eq!(merged[0].text, "张玮");
+    assert_eq!(merged[1].text, "张伟");
+}

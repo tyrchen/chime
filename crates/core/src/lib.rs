@@ -1519,6 +1519,12 @@ impl ChimeEngine {
             full_part.sort_by(|a, b| b.score.total_cmp(&a.score));
             full_part.extend(rest_part);
 
+            preserve_learned_first(
+                &self.user_store,
+                &sess.raw_buffer,
+                displayed.first(),
+                &mut full_part,
+            );
             sess.all_candidates =
                 apply_anti_jitter_freeze_window(&displayed, full_part, res.elapsed_ms, freeze_ms);
             let is_dev = UserStore::is_developer_app(&sess.app_bundle_id);
@@ -1752,8 +1758,15 @@ impl ChimeEngine {
             &mut cands,
         );
 
+        let prior_first = self.sessions[idx].all_candidates.first().cloned();
         self.sessions[idx].all_candidates = cands;
         self.inject_live_entity_stage1_matches(idx, &raw_clone);
+        preserve_learned_first(
+            &self.user_store,
+            &raw_clone,
+            prior_first.as_ref(),
+            &mut self.sessions[idx].all_candidates,
+        );
         self.sessions[idx].tab_completion =
             extract_tab_only_completion(&mut self.sessions[idx].all_candidates);
         self.apply_emoji_suggestions(idx);
@@ -2680,7 +2693,6 @@ impl ChimeEngine {
             now_epoch_secs,
             touch_hints: &touch_hints_clone,
         };
-        #[cfg(feature = "neural-mlx")]
         let mut cands = self.decoder.decode_incremental(
             &raw_clone,
             &self.lexicon,
@@ -2688,15 +2700,23 @@ impl ChimeEngine {
             &ctx,
             &mut self.sessions[idx].decode_cache,
         );
-        #[cfg(not(feature = "neural-mlx"))]
-        let cands = self.decoder.decode_incremental(
-            &raw_clone,
-            &self.lexicon,
-            &self.user_store,
-            &ctx,
-            &mut self.sessions[idx].decode_cache,
-        );
 
+        let stage1_first = self
+            .user_store
+            .latest_explicit_choice(&raw_clone, &app_clone, now_epoch_secs)
+            .and_then(|choice| {
+                cands.iter().find(|c| {
+                    c.text == choice
+                        && c.kind == MatchKind::Exact
+                        && c.consumed_bytes == raw_clone.len()
+                })
+            })
+            .or_else(|| cands.first())
+            .filter(|first| is_learned_chinese_phrase(&self.user_store, &raw_clone, first))
+            .cloned();
+        if let Some(first) = &stage1_first {
+            put_learned_first(first, &mut cands);
+        }
         #[cfg(feature = "neural-mlx")]
         if !self.sessions[idx].user_touched_candidates
             && self.sessions[idx].partial_prefix.is_empty()
@@ -2752,6 +2772,9 @@ impl ChimeEngine {
         }
         self.sessions[idx].all_candidates = cands;
         self.inject_live_entity_stage1_matches(idx, &raw_clone);
+        if let Some(first) = stage1_first {
+            put_learned_first(&first, &mut self.sessions[idx].all_candidates);
+        }
         // Sacred Bar Exactness Invariant: extract ALL `MatchKind::Completion` candidates out of
         // `all_candidates` into `tab_completion` so Space / `1..9` / mouse selection NEVER commit
         // untyped characters; continuations/completions trigger EXCLUSIVELY via `Tab`.
@@ -3739,6 +3762,56 @@ impl ChimeEngine {
         }
         Some(pos)
     }
+}
+
+/// Preserve an exact learned phrase that already won the lexical ranking for these keys.
+/// In particular, a name can be absent from the neural beam entirely.
+fn preserve_learned_first(
+    store: &UserStore,
+    raw: &str,
+    prior: Option<&Candidate>,
+    ranked: &mut Vec<Candidate>,
+) {
+    if let Some(first) = prior.filter(|first| is_learned_chinese_phrase(store, raw, first)) {
+        put_learned_first(first, ranked);
+    }
+}
+
+fn is_learned_chinese_phrase(store: &UserStore, raw: &str, first: &Candidate) -> bool {
+    first.consumed_bytes == raw.len()
+        && first.kind == MatchKind::Exact
+        && store
+            .lookup_custom_phrases(raw)
+            .iter()
+            .any(|(text, _)| *text == first.text)
+        && first.text.chars().count() >= 2
+        && first.text.chars().all(is_han_ideograph)
+}
+
+fn is_han_ideograph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{2ee5f}'
+            | '\u{2f800}'..='\u{2fa1f}'
+            | '\u{30000}'..='\u{3347f}'
+    )
+}
+
+fn put_learned_first(first: &Candidate, ranked: &mut Vec<Candidate>) {
+    let leading_score = ranked.first().map_or(first.score, |c| c.score);
+    if let Some(pos) = ranked
+        .iter()
+        .position(|c| c.text == first.text && c.consumed_bytes == first.consumed_bytes)
+    {
+        ranked[pos].kind = MatchKind::Exact;
+        ranked[..=pos].rotate_right(1);
+    } else {
+        ranked.insert(0, first.clone());
+    }
+    ranked[0].score = ranked[0].score.max(leading_score);
 }
 
 fn is_cjk_hanzi(c: char) -> bool {

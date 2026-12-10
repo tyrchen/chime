@@ -420,6 +420,12 @@ impl ChimeEngine {
             let min_keep = if tight_runner_up { 2 } else { 1 };
             lead_full_count.max(min_keep).min(merged_full.len())
         };
+        crate::preserve_learned_first(
+            &self.user_store,
+            &lower_raw,
+            stage1_cands.first(),
+            &mut merged_full,
+        );
         let mut overflow = if merged_full.len() > keep_full {
             merged_full.split_off(keep_full)
         } else {

@@ -328,7 +328,8 @@ impl UserStore {
         }
         {
             let mut stmt = conn.prepare(
-                "SELECT reading, rejected_surface, preferred_surface, count FROM negative_feedback",
+                "SELECT reading, rejected_surface, preferred_surface, count FROM \
+                 negative_feedback ORDER BY rowid",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -385,16 +386,19 @@ impl UserStore {
             .negative_overrides
             .entry(reading.to_string())
             .or_default();
-        if let Some(existing) = bucket
-            .iter_mut()
-            .find(|(rej, pref, _)| rej == rejected && pref == preferred)
+        if let Some(pos) = bucket
+            .iter()
+            .position(|(rej, pref, _)| rej == rejected && pref == preferred)
         {
             if increment {
-                existing.2 = existing.2.saturating_add(value);
+                bucket[pos].2 = bucket[pos].2.saturating_add(value);
+                let count = bucket[pos].2;
+                bucket[pos..].rotate_left(1);
+                count
             } else {
-                existing.2 = existing.2.max(value);
+                bucket[pos].2 = bucket[pos].2.max(value);
+                bucket[pos].2
             }
-            existing.2
         } else {
             bucket.push((rejected.to_string(), preferred.to_string(), value));
             value
@@ -584,11 +588,8 @@ impl UserStore {
 
         if let Some(conn) = &self.conn
             && let Ok(mut stmt) = conn.prepare_cached(
-                "INSERT INTO negative_feedback (reading, rejected_surface, preferred_surface, \
-                 count)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(reading, rejected_surface, preferred_surface)
-                 DO UPDATE SET count = excluded.count",
+                "INSERT OR REPLACE INTO negative_feedback (reading, rejected_surface, \
+                 preferred_surface, count) VALUES (?1, ?2, ?3, ?4)",
             )
         {
             let _ = stmt.execute(params![reading, rejected, preferred, updated]);
@@ -703,6 +704,49 @@ impl UserStore {
             return list.as_slice();
         }
         &[]
+    }
+
+    /// Active, most recently committed explicit correction for the entire reading.
+    /// Feedback order breaks ties between two choices made in the same clock second.
+    #[must_use]
+    pub fn latest_explicit_choice(
+        &self,
+        reading: &str,
+        app_bundle_id: &str,
+        now_secs: u64,
+    ) -> Option<&str> {
+        let entries = self.negative_overrides.get(reading)?;
+        let (last_rejected, _, _) = entries.last()?;
+        let (preferred, habit) = entries
+            .iter()
+            .filter_map(|(_, preferred, _)| {
+                let habit = self
+                    .habits
+                    .get(&(reading, preferred.as_str()) as &dyn PairKeyRef)?;
+                Some((preferred.as_str(), habit))
+            })
+            .max_by_key(|(_, habit)| habit.last_used_epoch_secs)?;
+        let last_used = habit.last_used_epoch_secs;
+        if preferred == last_rejected
+            || Self::decay_weight(habit.weight, last_used, now_secs) <= 0.05
+        {
+            return None;
+        }
+        let preferred_app = self.app_affinity_count(app_bundle_id, preferred);
+        let superseded = self
+            .lookup_custom_phrases(reading)
+            .iter()
+            .any(|(other, _)| {
+                if other == preferred {
+                    return false;
+                }
+                let other_app = self.app_affinity_count(app_bundle_id, other);
+                self.habits
+                    .get(&(reading, other.as_str()) as &dyn PairKeyRef)
+                    .is_some_and(|h| h.last_used_epoch_secs > last_used)
+                    || (other_app >= 3 && preferred_app == 0)
+            });
+        (!superseded).then_some(preferred)
     }
 
     /// Records an online user transition `(prev_surface -> next_surface)` into RAM and `SQLite`
@@ -1272,12 +1316,8 @@ impl UserStore {
                     })
             })
             .collect();
-        negative_feedback.sort_by(|a, b| {
-            a.reading
-                .cmp(&b.reading)
-                .then_with(|| a.rejected_surface.cmp(&b.rejected_surface))
-                .then_with(|| a.preferred_surface.cmp(&b.preferred_surface))
-        });
+        // Keep same-reading corrections in selection order when restoring a snapshot.
+        negative_feedback.sort_by(|a, b| a.reading.cmp(&b.reading));
 
         let exported_at_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
