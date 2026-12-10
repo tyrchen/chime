@@ -1612,6 +1612,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_choice_survives_same_second_alternation_and_snapshot_restore()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let source_path = dir.path().join("source.db");
+        let mut store = UserStore::open_sqlite(&source_path)?;
+        for (rejected, preferred) in [("张伟", "张玮"), ("张玮", "张伟"), ("张伟", "张玮")]
+        {
+            store.record_negative_feedback("zhangwei", rejected, preferred);
+            store.record_commit("zhangwei", preferred, "notes", 100);
+            assert_eq!(
+                store.latest_explicit_choice("zhangwei", "notes", 101),
+                Some(preferred)
+            );
+            store = UserStore::open_sqlite(&source_path)?;
+            assert_eq!(
+                store.latest_explicit_choice("zhangwei", "notes", 101),
+                Some(preferred)
+            );
+        }
+        let snapshot = store.export_sync_snapshot();
+        let restored_path = dir.path().join("restored.db");
+        let mut restored = UserStore::open_sqlite(&restored_path)?;
+        restored.import_sync_snapshot(snapshot.clone())?;
+        restored.import_sync_snapshot(snapshot)?;
+        let restored = UserStore::open_sqlite(&restored_path)?;
+        assert_eq!(
+            restored.latest_explicit_choice("zhangwei", "notes", 101),
+            Some("张玮")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reverted_single_commit_releases_explicit_preference()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("undo.db");
+        let mut store = UserStore::open_sqlite(&path)?;
+        store.record_negative_feedback("zhangwei", "张伟", "张玮");
+        store.record_commit("zhangwei", "张玮", "notes", 100);
+        assert_eq!(
+            store.latest_explicit_choice("zhangwei", "notes", 101),
+            Some("张玮")
+        );
+        store.revert_commit("zhangwei", "张玮");
+        assert_eq!(store.latest_explicit_choice("zhangwei", "notes", 101), None);
+        let reloaded = UserStore::open_sqlite(&path)?;
+        assert_eq!(
+            reloaded.latest_explicit_choice("zhangwei", "notes", 101),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn demoted_frequent_name_releases_explicit_preference() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("demote.db");
+        let mut store = UserStore::open_sqlite(&path)?;
+        store.record_negative_feedback("zhangwei", "张伟", "张玮");
+        for now in 100..110 {
+            store.record_commit("zhangwei", "张玮", "notes", now);
+        }
+        assert_eq!(
+            store.latest_explicit_choice("zhangwei", "notes", 111),
+            Some("张玮")
+        );
+        store.demote_or_purge_misrecognition("zhangwei", "张玮");
+        store.record_negative_feedback("zhangwei", "张玮", "张伟");
+        assert_eq!(store.latest_explicit_choice("zhangwei", "notes", 111), None);
+        let reloaded = UserStore::open_sqlite(&path)?;
+        assert_eq!(
+            reloaded.latest_explicit_choice("zhangwei", "notes", 111),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expired_or_superseded_choice_returns_to_normal_ranking() {
+        let mut store = UserStore::default();
+        store.record_negative_feedback("zhangwei", "张伟", "张玮");
+        store.record_commit("zhangwei", "张玮", "notes", 100);
+        assert_eq!(
+            store.latest_explicit_choice("zhangwei", "notes", 101),
+            Some("张玮")
+        );
+        assert_eq!(
+            store.latest_explicit_choice("zhangwei", "notes", 100 + 365 * 86_400),
+            None
+        );
+        assert_eq!(store.latest_explicit_choice("zhang", "notes", 101), None);
+        store.record_commit("zhangwei", "张伟", "notes", 102);
+        assert_eq!(store.latest_explicit_choice("zhangwei", "notes", 103), None);
+    }
+
+    #[test]
+    fn explicit_choice_respects_established_app_vocabulary() {
+        let mut store = UserStore::default();
+        for now in 90..95 {
+            store.record_commit("wenti", "问题", "terminal", now);
+        }
+        store.record_negative_feedback("wenti", "问题", "文体");
+        store.record_commit("wenti", "文体", "notes", 100);
+        assert_eq!(
+            store.latest_explicit_choice("wenti", "notes", 101),
+            Some("文体")
+        );
+        assert_eq!(store.latest_explicit_choice("wenti", "terminal", 101), None);
+        assert_eq!(
+            store.latest_explicit_choice("wenti", "browser", 101),
+            Some("文体")
+        );
+    }
+
+    #[test]
     fn test_should_persist_habits_and_negative_feedback_in_sqlite_wal() {
         let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
         let db_path = dir.path().join("user_store.db");

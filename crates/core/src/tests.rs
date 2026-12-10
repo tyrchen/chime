@@ -1334,3 +1334,87 @@ fn route_a_keeps_learned_name_outside_the_beam() {
     assert_eq!(merged[0].text, "张玮");
     assert_eq!(merged[1].text, "张伟");
 }
+
+#[test]
+fn xiaohe_imported_name_survives_rescore_and_space_commit() -> Result<(), Box<dyn std::error::Error>>
+{
+    #[derive(Debug)]
+    struct PreferHomophone;
+    impl NeuralReranker for PreferHomophone {
+        fn score_batch(&self, _: &str, _: &str, candidates: &[Candidate]) -> Vec<f32> {
+            candidates
+                .iter()
+                .map(|c| if c.text == "长句复" { 100.0 } else { 0.0 })
+                .collect()
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("contacts.imedict");
+    let mut contacts = Lexicon::default();
+    contacts.insert_pinyin_word("张聚夫", "zhang ju fu", -2.5, false);
+    contacts.insert_pinyin_word("长句复", "zhang ju fu", -2.5, false);
+    chime_lexicon::CompiledDictBuilder::from_lexicon(&contacts).write_to_file(&path)?;
+    let mut engine = ChimeEngine::default();
+    engine.config.scheme = ShuangpinScheme::Xiaohe;
+    engine.lexicon.mount_compiled_mmap(&path)?;
+    let sid = engine.create_session("test.contacts");
+    let mut frame = EngineResponse::default();
+    for &b in b"vhjufu" {
+        frame = engine.process_key(sid, key(b, 0), 100);
+    }
+    let index = frame
+        .candidates
+        .iter()
+        .position(|c| c.text == "张聚夫")
+        .ok_or("imported name missing")?;
+    assert_eq!(
+        engine.select_candidate(sid, index, 100).committed_text,
+        "张聚夫"
+    );
+    engine.reset_session(sid);
+    for &b in b"vhjufu" {
+        frame = engine.process_key(sid, key(b, 0), 101);
+    }
+    assert_eq!(frame.candidates[0].text, "张聚夫");
+    let reranker: Arc<dyn NeuralReranker> = Arc::new(PreferHomophone);
+    let refreshed = engine
+        .rescore_session_with_external_reranker(sid, frame.generation_id, &reranker, 101)
+        .ok_or("missing refresh")?;
+    assert_eq!(refreshed.candidates[0].text, "张聚夫");
+    assert_eq!(
+        engine.process_key(sid, key(b' ', 0x31), 101).committed_text,
+        "张聚夫"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "neural-mlx")]
+#[test]
+fn route_a_can_replace_unlearned_partial_and_completion_candidates() {
+    let mut engine = ChimeEngine::default();
+    engine
+        .user_store
+        .record_commit("zhangwei", "张玮", "test", 100);
+    for (text, kind, consumed) in [
+        ("张伟", MatchKind::Exact, 8),
+        ("张玮", MatchKind::Exact, 5),
+        ("张玮", MatchKind::Completion, 8),
+    ] {
+        let stage1 = [Candidate {
+            text: text.into(),
+            kind,
+            consumed_bytes: consumed,
+            score: -1.0,
+        }];
+        let beam = vec![chime_neural::NeuralBeamCandidate {
+            text: "张卫".into(),
+            score: -2.0,
+            lm_log_prob: -2.0,
+            channel_cost: 0.0,
+            is_exact: true,
+            consumed_bytes: 8,
+        }];
+        let merged = engine.merge_route_a_candidates("test", "", "zhangwei", 101, &stage1, beam);
+        assert_eq!(merged[0].text, "张卫", "{text} {kind:?}");
+    }
+}
