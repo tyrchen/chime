@@ -151,7 +151,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.37.1 · 全栈零 MLX 原生 Metal 3.1 + 极速双档离线语音）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.38.0 · 全栈零 MLX 原生 Metal 3.1 + 零内存 BI-12L 语音同音救援）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -243,7 +243,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.36.0–v0.37.1</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 语音常驻/低增益自恢复 + 改写 + Tier-2 · 0 C++ 依赖）</strong></td>
+                <td><code>v0.36.0–v0.38.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 零内存 <code>BI-12L</code> 语音同音救援 + Pro <code>a8e4d4</code> + 改写 + Tier-2 · 0 C++ 依赖）</strong></td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
                 <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
@@ -258,9 +258,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.37.1 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
+                <th>v0.38.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.37.1 全栈零 MLX Metal 3.1</th>
+                <th class="num">v0.38.0 全栈零 MLX Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -375,6 +375,14 @@
                 <td class="num"><strong>5.79%</strong> (-3.0×)</td>
                 <td class="num">W12-Grad <strong>24/24</strong></td>
                 <td class="num"><strong>5.04%</strong> (<strong>75/75</strong> · <strong>0/18</strong> · <strong>0/10</strong>)</td>
+              </tr>
+              <tr class="highlight">
+                <td><code>v0.38.0</code> · <strong>Pro 1.7B <code>a8e4d4</code>（8-bit 音频编码器 + 声学 LoRA）+ 零内存 <code>BI-12L</code> 同音救援</strong></td>
+                <td class="num"><strong>1.12 GB (.zip)</strong></td>
+                <td class="num"><strong><code>a8</code> 声调高保真</strong></td>
+                <td class="num"><strong>开放域修复 92.5% (37/40)</strong></td>
+                <td class="num"><strong>负样本误改 0.00% (0/20)</strong></td>
+                <td class="num"><strong>删字 0% · 干净句 +2–4 ms</strong></td>
               </tr>
             </tbody>
           </table>
@@ -494,23 +502,23 @@
           <article class="pack-card">
             <div class="pack-top">
               <div>
-                <span class="routing-tag routing-dev">Offline Voice · Mac Pro Flagship (1.7B)</span>
-                <h3>pro-1.7b-a4e8d4-g64</h3>
-                <p class="pack-subtitle" data-i18n="p5.sub">Mac 旗舰可选 · 极致口音与中英混说精度</p>
+                <span class="routing-tag routing-dev">Offline Voice · Mac Pro Flagship (1.7B · v0.38.0)</span>
+                <h3>pro-1.7b-a8e4d4-g64</h3>
+                <p class="pack-subtitle" data-i18n="p5.sub">Mac 旗舰可选 · 8-bit 音频编码器与极致声调/中英混说精度</p>
               </div>
-              <span class="pack-version" id="ver-voice-pro">853 MB</span>
+              <span class="pack-version" id="ver-voice-pro">1.12 GB</span>
             </div>
             <p class="pack-body" data-i18n="p5.body">
-              基于 <code>Qwen3-ASR-1.7B</code> 联合编解码 QAT（S2），专为大内存 Apple Silicon Mac 打造：<code>FLEURS</code> CER 压至 <strong>4.71%</strong>、真实人声中英混说 <code>ASCEND</code> 低至 <strong>5.79%</strong>、<code>Deliver-75</code> <strong>75/75 (100%)</strong>（<code>5.04%</code> CER）且 <code>W12-Grad24</code> 达 <strong>24/24 满分</strong>。在「偏好设置 → 语音输入」中可随时一键切换。
+              基于 <code>Qwen3-ASR-1.7B</code> 8-bit 音频编码器（<code>a8e4d4-g64</code>），自动同步位精确匹配的 <code>acoustic_enc_a8e4d4_r24</code> 声学 LoRA，并联动 <code>v0.38.0</code> 零额外内存 <code>BI-12L</code> 拼音贝叶斯同音救援（开放域修复 <strong>92.5%</strong>、负样本误改 <strong>0.00%</strong>）。在「偏好设置 → 语音输入」中可随时一键切换。
             </p>
             <ul class="pack-specs">
-              <li><strong>model.safetensors</strong>: 1.7B Audio 4-bit · Embed 8-bit · Decoder 4-bit (G64)</li>
-              <li><strong>核心指标</strong>: <code>FLEURS 4.71%</code> · <code>ASCEND 5.79%</code> · <code>W12-Grad 24/24</code></li>
+              <li><strong>model.safetensors</strong>: 1.7B Audio 8-bit · Embed 4-bit · Decoder 4-bit (G64)</li>
+              <li><strong>核心特性</strong>: <code>a8</code> 高保真声调 · <code>acoustic_enc_a8e4d4_r24</code> 自动挂载 · <code>BI-12L</code> 同音救援</li>
               <li><strong>SHA-256</strong>: <code id="sha-voice-pro">见发布页 SHA256SUMS.txt</code></li>
             </ul>
             <div class="pack-footer">
-              <a class="btn btn-primary btn-sm" id="dl-voice-pro" href="https://github.com/tyrchen/chime/releases/latest/download/chime-voice-pro-1.7b-a4e8d4-g64.zip" data-i18n="packs.dlVoicePro">
-                下载 Mac Pro 1.7B 语音包 (853 MB)
+              <a class="btn btn-primary btn-sm" id="dl-voice-pro" href="https://github.com/tyrchen/chime/releases/download/v0.38.0/chime-voice-pro-1.7b-a8e4d4-g64.zip" data-i18n="packs.dlVoicePro">
+                下载 Mac Pro 1.7B 语音包 (1.12 GB)
               </a>
             </div>
           </article>
@@ -565,8 +573,24 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.37.1</span>
+                <span class="release-tag">v0.38.0</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-11</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.38.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>零额外内存 BI-12L 语音同音贝叶斯救援、Surprisal 双门控与 Pro 1.7B 8-bit 音频编码器升级</h3>
+            <ul class="release-list">
+              <li><strong>语音-键盘统一噪声信道：零额外内存 <code>BI-12L</code> 开放域同音救援（<code>clade:RFC-99</code>）</strong>：复用 IMK Host 单一常驻 <code>139.6 MB</code> <code>BI-12L</code> Metal Actor（<code>0 MB</code> 内存增量，零主线程阻塞，<code>55 ms</code> 预算上限），单次批量 Metal Prefill 扫描 Pass 1 逐字 Surprisal，对高惊奇度非词执行 Route A 拼音约束重解码与右上下文双向贝叶斯重打分，真机开放域同音修复率 <strong><code>92.5%</code>（37/40）</strong>、负样本误改率 <strong><code>0.00%</code>（0/20）</strong>、删字率 <strong><code>0%</code></strong>、干净句仅增加 <strong><code>2–4 ms</code></strong>。</li>
+              <li><strong>双重异常门控与句内实词回流</strong>：<code>BI-12L</code> 发现未解歧异常 span 时禁止 <code>HIGH_CONF_SKIP_PASS2</code> 漏放与后台 <code>prepolish</code> 提前冻结，并将整句高置信实词自动注入 Pass 2 <code>[CTX]</code>，实现前后文词形自洽。</li>
+              <li><strong>Mac Pro <code>1.7B</code> 官方包升级至 <code>a8e4d4</code>（8-bit 音频编码器）并修复 LoRA 量化校验</strong>：线上 Pro 档切换为 <code>chime-voice-pro-1.7b-a8e4d4-g64.zip</code>（<code>1.12 GB</code>），<code>VoiceModelManager</code> 按完整 <code>a{A}e{E}d{D}-g{G}</code> 签名校验同步 <code>acoustic_enc_a8e4d4_r24</code> 声学 LoRA，大幅提升中文声调与快语速口音识别稳健度。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.37.1</span>
                 <span class="release-date">2026-12-08</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.37.1" target="_blank" rel="noopener">GitHub ↗</a>
