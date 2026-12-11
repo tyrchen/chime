@@ -23,9 +23,15 @@ use crate::{
     VoiceError, VoiceOutputStyle,
     mel::{SAMPLE_RATE, compute_level},
     protocol::{
-        HostMsg, VoiceDebugTrace, WorkerMsg, read_worker_msg, write_json_frame, write_pcm_frame,
+        HostMsg, VoiceDebugTrace, VoiceLmRescueRpcRequest, VoiceLmRescueRpcResponse, WorkerMsg,
+        read_worker_msg, write_json_frame, write_pcm_frame,
     },
 };
+
+/// Thread-safe host callback executing `BI-12L` surprisal detection & phonetically-constrained
+/// homophone rescue on the single resident Metal actor (`clade:RFC-99` P0, `0 MB` extra memory).
+pub type VoiceLmRescuer =
+    Arc<dyn Fn(&VoiceLmRescueRpcRequest) -> Option<VoiceLmRescueRpcResponse> + Send + Sync>;
 
 /// Lifecycle state of a dictation session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -154,7 +160,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Thread-safe coordinator managing one warm `--voice-worker` subprocess and active dictation
 /// state.
-#[derive(Debug)]
 pub struct VoiceCoordinator {
     /// Unbounded control channel (`Start`, `Flush`, `Cancel`, `ShutdownWorker`) so control signals
     /// are never dropped under realtime PCM backpressure.
@@ -166,6 +171,17 @@ pub struct VoiceCoordinator {
     idle_timeout_secs: Arc<AtomicU64>,
     /// True when `--voice-worker` is currently alive with its model loaded in unified memory.
     worker_warm: Arc<AtomicBool>,
+    /// Optional host-resident `BI-12L` voice homophone rescuer (`clade:RFC-99` P0).
+    lm_rescuer: Arc<Mutex<Option<VoiceLmRescuer>>>,
+}
+
+impl std::fmt::Debug for VoiceCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceCoordinator")
+            .field("worker_warm", &self.worker_warm.load(Ordering::Acquire))
+            .field("has_lm_rescuer", &lock(&self.lm_rescuer).is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for VoiceCoordinator {
@@ -189,9 +205,11 @@ impl VoiceCoordinator {
         }));
         let idle_timeout_secs = Arc::new(AtomicU64::new(0));
         let worker_warm = Arc::new(AtomicBool::new(false));
+        let lm_rescuer: Arc<Mutex<Option<VoiceLmRescuer>>> = Arc::new(Mutex::new(None));
         let bg_shared = Arc::clone(&shared);
         let bg_idle_timeout = Arc::clone(&idle_timeout_secs);
         let bg_worker_warm = Arc::clone(&worker_warm);
+        let bg_lm_rescuer = Arc::clone(&lm_rescuer);
         let _ = thread::Builder::new()
             .name("chime-voice-host".into())
             .spawn(move || {
@@ -201,6 +219,7 @@ impl VoiceCoordinator {
                     &bg_shared,
                     &bg_idle_timeout,
                     &bg_worker_warm,
+                    &bg_lm_rescuer,
                 );
             });
         Self {
@@ -209,7 +228,13 @@ impl VoiceCoordinator {
             shared,
             idle_timeout_secs,
             worker_warm,
+            lm_rescuer,
         }
+    }
+
+    /// Attaches (or clears) the host-resident `BI-12L` voice homophone rescuer (`clade:RFC-99` P0).
+    pub fn set_lm_rescuer(&self, rescuer: Option<VoiceLmRescuer>) {
+        *lock(&self.lm_rescuer) = rescuer;
     }
 
     /// Starts a new hold-to-talk dictation session (cancelling any prior unfinished session).
@@ -388,7 +413,7 @@ impl Drop for VoiceCoordinator {
 
 struct LiveWorker {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Arc<Mutex<ChildStdin>>,
     dead: Arc<AtomicBool>,
 }
 
@@ -398,6 +423,7 @@ impl LiveWorker {
         idle_timeout_secs: u64,
         shared: Arc<Mutex<SharedState>>,
         worker_warm: Arc<AtomicBool>,
+        lm_rescuer: Arc<Mutex<Option<VoiceLmRescuer>>>,
     ) -> Result<Self, VoiceError> {
         let mut child = Command::new(executable)
             .args([
@@ -409,10 +435,11 @@ impl LiveWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| VoiceError::Protocol("missing worker stdin".into()))?;
+        let stdin =
+            Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| {
+                VoiceError::Protocol("missing worker stdin".into())
+            })?));
+        let stdin_for_reader = Arc::clone(&stdin);
         let mut stdout = child
             .stdout
             .take()
@@ -427,6 +454,45 @@ impl LiveWorker {
             .spawn(move || {
                 loop {
                     if let Ok(Some(msg)) = read_worker_msg(&mut stdout) {
+                        if let WorkerMsg::LmRescueRequest {
+                            session_id,
+                            request_id,
+                            left_context,
+                            draft,
+                            protect_terms,
+                            time_budget_ms,
+                        } = msg
+                        {
+                            let rescuer_opt = lock(&lm_rescuer).clone();
+                            let reply = rescuer_opt
+                                .and_then(|f| {
+                                    f(&VoiceLmRescueRpcRequest {
+                                        left_context,
+                                        draft: draft.clone(),
+                                        protect_terms,
+                                        time_budget_ms,
+                                    })
+                                })
+                                .unwrap_or(VoiceLmRescueRpcResponse {
+                                    rescued_draft: draft,
+                                    ..VoiceLmRescueRpcResponse::default()
+                                });
+                            let mut w = lock(&stdin_for_reader);
+                            let _ = write_json_frame(
+                                &mut *w,
+                                &HostMsg::LmRescueResponse {
+                                    session_id,
+                                    request_id,
+                                    rescued_draft: reply.rescued_draft,
+                                    max_span_nll: reply.max_span_nll,
+                                    anomalous_spans: reply.anomalous_spans,
+                                    intra_entities: reply.intra_entities,
+                                    edits: reply.edits,
+                                    elapsed_ms: reply.elapsed_ms,
+                                },
+                            );
+                            continue;
+                        }
                         apply_worker_msg(msg, &shared, &worker_warm);
                     } else {
                         dead_flag.store(true, Ordering::Release);
@@ -450,12 +516,22 @@ impl LiveWorker {
         Ok(Self { child, stdin, dead })
     }
 
+    fn write_json<T: Serialize>(&self, msg: &T) -> Result<(), VoiceError> {
+        let mut w = lock(&self.stdin);
+        write_json_frame(&mut *w, msg)
+    }
+
+    fn write_pcm(&self, samples: &[f32]) -> Result<(), VoiceError> {
+        let mut w = lock(&self.stdin);
+        write_pcm_frame(&mut *w, samples)
+    }
+
     fn is_alive(&mut self) -> bool {
         !self.dead.load(Ordering::Acquire) && matches!(self.child.try_wait(), Ok(None))
     }
 
     fn shutdown(mut self) {
-        let _ = write_json_frame(&mut self.stdin, &HostMsg::Shutdown);
+        let _ = self.write_json(&HostMsg::Shutdown);
         drop(self.stdin);
         for _ in 0..10 {
             if !matches!(self.child.try_wait(), Ok(None)) {
@@ -538,6 +614,7 @@ fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>, worker_warm: &A
                 g.snapshot.level = 0.0;
             }
         }
+        WorkerMsg::LmRescueRequest { .. } => {}
         WorkerMsg::Error { message, .. } => {
             if matches!(
                 g.snapshot.state,
@@ -602,6 +679,7 @@ fn handle_start_cmd(
     shared: &Arc<Mutex<SharedState>>,
     idle_timeout_secs: u64,
     worker_warm: &Arc<AtomicBool>,
+    lm_rescuer: &Arc<Mutex<Option<VoiceLmRescuer>>>,
     req: StartSessionRequest,
     session_id: u64,
 ) {
@@ -624,6 +702,7 @@ fn handle_start_cmd(
             idle_timeout_secs,
             Arc::clone(shared),
             Arc::clone(worker_warm),
+            Arc::clone(lm_rescuer),
         ) {
             Ok(w) => *worker = Some(w),
             Err(e) => {
@@ -642,19 +721,21 @@ fn handle_start_cmd(
             output_style: req.output_style,
             prev_commit: req.prev_commit,
         };
-        if let Err(e) = write_json_frame(&mut w.stdin, &init_msg) {
+        if let Err(e) = w.write_json(&init_msg) {
             mark_session_done(shared, session_id, Some(format!("发送语音初始化失败：{e}")));
             teardown_worker(worker, worker_warm);
         }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn supervisor_loop(
     ctrl_rx: &Receiver<ControlCmd>,
     pcm_rx: &Receiver<PcmCmd>,
     shared: &Arc<Mutex<SharedState>>,
     idle_timeout_secs: &Arc<AtomicU64>,
     worker_warm: &Arc<AtomicBool>,
+    lm_rescuer: &Arc<Mutex<Option<VoiceLmRescuer>>>,
 ) {
     let mut worker: Option<LiveWorker> = None;
     let mut active_sid: u64 = 0;
@@ -686,12 +767,9 @@ fn supervisor_loop(
             }) => {
                 if let Some(w) = worker.as_mut()
                     && w.is_alive()
-                    && write_json_frame(
-                        &mut w.stdin,
-                        &HostMsg::SetIdleTimeout {
-                            idle_timeout_secs: secs,
-                        },
-                    )
+                    && w.write_json(&HostMsg::SetIdleTimeout {
+                        idle_timeout_secs: secs,
+                    })
                     .is_err()
                 {
                     teardown_worker(&mut worker, worker_warm);
@@ -700,7 +778,15 @@ fn supervisor_loop(
             SupervisorEvent::Ctrl(ControlCmd::Start { req, session_id }) => {
                 active_sid = session_id;
                 let timeout = idle_timeout_secs.load(Ordering::Acquire);
-                handle_start_cmd(&mut worker, shared, timeout, worker_warm, req, session_id);
+                handle_start_cmd(
+                    &mut worker,
+                    shared,
+                    timeout,
+                    worker_warm,
+                    lm_rescuer,
+                    req,
+                    session_id,
+                );
             }
             SupervisorEvent::Pcm(PcmCmd {
                 session_id,
@@ -710,7 +796,7 @@ fn supervisor_loop(
                     continue;
                 }
                 if let Some(w) = worker.as_mut()
-                    && write_pcm_frame(&mut w.stdin, &samples).is_err()
+                    && w.write_pcm(&samples).is_err()
                 {
                     teardown_worker(&mut worker, worker_warm);
                     let mut g = lock(shared);
@@ -732,14 +818,14 @@ fn supervisor_loop(
                 while let Ok(pcm) = pcm_rx.try_recv() {
                     if pcm.session_id == session_id
                         && let Some(w) = worker.as_mut()
-                        && write_pcm_frame(&mut w.stdin, &pcm.samples).is_err()
+                        && w.write_pcm(&pcm.samples).is_err()
                     {
                         teardown_worker(&mut worker, worker_warm);
                         break;
                     }
                 }
                 if let Some(w) = worker.as_mut() {
-                    if write_json_frame(&mut w.stdin, &HostMsg::Flush).is_err() {
+                    if w.write_json(&HostMsg::Flush).is_err() {
                         teardown_worker(&mut worker, worker_warm);
                         mark_session_done(shared, session_id, None);
                     }
@@ -752,7 +838,7 @@ fn supervisor_loop(
                     continue;
                 }
                 if let Some(w) = worker.as_mut()
-                    && write_json_frame(&mut w.stdin, &HostMsg::Cancel).is_err()
+                    && w.write_json(&HostMsg::Cancel).is_err()
                 {
                     teardown_worker(&mut worker, worker_warm);
                 }

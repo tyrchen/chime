@@ -421,6 +421,17 @@ impl ChimeEngine {
         self.polish_voice_transcript_ex(session_id, transcript, false)
     }
 
+    /// Returns a thread-safe client handle (`0 MB` extra memory) for dispatching voice LM
+    /// surprisal & phonetically-constrained homophone rescue jobs directly to the single resident
+    /// `BI-12L` Metal actor (`clade:RFC-99` P0).
+    #[cfg(feature = "neural-mlx")]
+    #[must_use]
+    pub fn voice_lm_rescue_client(&self) -> Option<chime_neural::VoiceLmRescueClient> {
+        self.async_reranker
+            .as_ref()
+            .map(AsyncRerankHandle::voice_rescue_client)
+    }
+
     /// Post-processes a finalized voice dictation transcript. When `native_written == true`
     /// (Wave 3/4 models that natively perform spoken->written rewriting from acoustics), legacy
     /// hardcoded filler-pruning heuristics are bypassed; only explicit user `custom_fillers` and

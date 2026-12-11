@@ -1226,6 +1226,7 @@ public final class ChimeVoiceController {
 
         let idleSecs = config.effectiveIdleTimeoutSecs
         chime_voice_set_idle_timeout(handle, idleSecs)
+        ChimeEngineBridge.shared.attachVoiceLmRescuer(to: handle)
         RewriteManager.shared.syncIdleTimeout(idleSecs)
 
         let errPtr: UnsafeMutablePointer<CChar>? = exePath.withCString { exeC in

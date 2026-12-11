@@ -208,6 +208,7 @@ dependencies = [
  "chime-phonetics",
  "flume",
  "half",
+ "pinyin",
  "safetensors",
  "serde",
  "serde_json",

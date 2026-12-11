@@ -32,7 +32,8 @@ use crate::{
     phonetic_rag::{PackDictRag, PhoneticMemoryIndex},
     postprocess::clean_transcript_with_style,
     protocol::{
-        HostMsg, InboundHostFrame, VoiceDebugTrace, WorkerMsg, read_host_frame, write_json_frame,
+        HostMsg, InboundHostFrame, VoiceDebugTrace, VoiceLmRescueRpcResponse, WorkerMsg,
+        read_host_frame, write_json_frame,
     },
     vad::{CausalMelVad, discover_vad_model_path},
     worker_guards::{
@@ -1032,15 +1033,16 @@ fn char_edit_distance(a: &[char], b: &[char]) -> usize {
 }
 
 /// Conservative confidence gate deciding whether Pass-1 output can safely skip 1.7B Pass-2
-/// (`clade:RFC-64` M3.3).
+/// (`clade:RFC-64` M3.3 + `clade:RFC-99` P0).
 ///
-/// Always errs on the side of invoking 1.7B when ANY self-repair cue, filler, RAG mismatch, or
-/// short follow-up over `prev_commit` is present.
+/// Always errs on the side of invoking 1.7B when ANY self-repair cue, filler, RAG mismatch,
+/// `BI-12L` surprisal anomaly, or short follow-up over `prev_commit` is present.
 fn should_skip_pass2_high_confidence(
     draft: &str,
     conf: Option<&crate::model::TranscriptConfidence>,
     rag_hits: &[String],
     prev_commit: Option<&str>,
+    lm_anomalous: bool,
 ) -> bool {
     const SELF_REPAIR_OR_FILLER_CUES: &[&str] = &[
         "不对",
@@ -1071,6 +1073,9 @@ fn should_skip_pass2_high_confidence(
         " uh ",
     ];
 
+    if lm_anomalous {
+        return false;
+    }
     let Some(c) = conf else {
         return false;
     };
@@ -1369,17 +1374,26 @@ fn resolve_prepolished_prefix(
     }
 }
 
-fn collect_unified_ctx(rag_hits: &[String], system_prompt: &str) -> Vec<String> {
-    let mut ctx: Vec<String> = Vec::with_capacity(10);
-    for term in rag_hits.iter().map(String::as_str).chain(
-        system_prompt
-            .trim_start_matches("terms:")
-            .split([',', '，', ';', '\n']),
-    ) {
+fn collect_unified_ctx(
+    rag_hits: &[String],
+    system_prompt: &str,
+    intra_entities: &[String],
+) -> Vec<String> {
+    let mut ctx: Vec<String> = Vec::with_capacity(14);
+    for term in rag_hits
+        .iter()
+        .map(String::as_str)
+        .chain(intra_entities.iter().map(String::as_str))
+        .chain(
+            system_prompt
+                .trim_start_matches("terms:")
+                .split([',', '，', ';', '\n']),
+        )
+    {
         let clean = term.trim();
         if !clean.is_empty() && !ctx.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
             ctx.push(clean.to_string());
-            if ctx.len() >= 10 {
+            if ctx.len() >= 14 {
                 break;
             }
         }
@@ -1389,7 +1403,86 @@ fn collect_unified_ctx(rag_hits: &[String], system_prompt: &str) -> Vec<String> 
 
 const PASS2_PREFLIGHT_MAX_INPUT_TOKENS: usize = 220;
 
-#[allow(clippy::too_many_lines)]
+/// Channel handle inside `--voice-worker` for synchronous `< 60 ms` `BI-12L` host LM rescue RPCs
+/// (`clade:RFC-99` P0).
+struct LmRescueChannel<'a> {
+    rx: &'a mpsc::Receiver<(u64, u64, VoiceLmRescueRpcResponse)>,
+    next_req_id: &'a mut u64,
+}
+
+const LM_RESCUE_BUDGET_MS: u64 = 55;
+const LM_RESCUE_WAIT_TIMEOUT: Duration = Duration::from_millis(85);
+const LM_ANOMALY_SKIP_GATE_NLL: f32 = 5.5;
+
+fn request_host_lm_rescue<W: io::Write>(
+    stdout: &mut W,
+    lm_chan: &mut LmRescueChannel<'_>,
+    utt: &ActiveUtterance,
+    draft: &str,
+    protect_terms: &[String],
+) -> Option<VoiceLmRescueRpcResponse> {
+    if utt.output_style == VoiceOutputStyle::Raw {
+        return None;
+    }
+    if draft
+        .chars()
+        .filter(|&c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        .count()
+        < 2
+    {
+        return None;
+    }
+    // Drain any stale replies from previous requests/sessions.
+    while lm_chan.rx.try_recv().is_ok() {}
+
+    *lm_chan.next_req_id = lm_chan.next_req_id.wrapping_add(1).max(1);
+    let req_id = *lm_chan.next_req_id;
+    let left_context = if !utt.committed_prefix.trim().is_empty() {
+        utt.committed_prefix.clone()
+    } else if !utt.prev_commit.trim().is_empty() {
+        utt.prev_commit.clone()
+    } else {
+        utt.history_context.clone().unwrap_or_default()
+    };
+
+    if write_json_frame(
+        stdout,
+        &WorkerMsg::LmRescueRequest {
+            session_id: utt.session_id,
+            request_id: req_id,
+            left_context,
+            draft: draft.to_string(),
+            protect_terms: protect_terms.to_vec(),
+            time_budget_ms: LM_RESCUE_BUDGET_MS,
+        },
+    )
+    .is_err()
+    {
+        return None;
+    }
+
+    let deadline = Instant::now() + LM_RESCUE_WAIT_TIMEOUT;
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        match lm_chan.rx.recv_timeout(rem) {
+            Ok((sid, rid, mut resp)) => {
+                if sid == utt.session_id && rid == req_id {
+                    // Hard invariant: P0 must never delete or insert characters.
+                    if resp.rescued_draft.is_empty()
+                        || resp.rescued_draft.chars().count() != draft.chars().count()
+                    {
+                        resp.rescued_draft = draft.to_string();
+                        resp.edits.clear();
+                    }
+                    return Some(resp);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn try_unified_polish_pass2(
     eng: &Qwen3AsrEngine,
     utt: &ActiveUtterance,
@@ -1397,6 +1490,8 @@ fn try_unified_polish_pass2(
     rag_hits: &[String],
     allow_rewrite: bool,
     pass1_conf: Option<&crate::model::TranscriptConfidence>,
+    lm_rescue: Option<&VoiceLmRescueRpcResponse>,
+    lm_rescued_changed: bool,
 ) -> Option<DeliverPass2Outcome> {
     let t_tag = Instant::now();
     let prev_opt = (!utt.prev_commit.trim().is_empty()).then_some(utt.prev_commit.as_str());
@@ -1405,11 +1500,16 @@ fn try_unified_polish_pass2(
         .history_context
         .as_deref()
         .filter(|h| !h.trim().is_empty());
-    let unified_ctx = collect_unified_ctx(rag_hits, &utt.system_prompt);
+    let intra_entities: &[String] = lm_rescue.map_or(&[], |r| r.intra_entities.as_slice());
+    let unified_ctx = collect_unified_ctx(rag_hits, &utt.system_prompt, intra_entities);
+    let lm_anomalous = lm_rescue.is_some_and(|r| {
+        !r.anomalous_spans.is_empty() || r.max_span_nll >= LM_ANOMALY_SKIP_GATE_NLL
+    });
 
-    // Confidence-gated fast path (`clade:RFC-64` M3.3): skip 1.7B Pass-2 when Pass-1 acoustic
-    // log-probabilities are uniformly high and no repair/filler/RAG cue is present.
-    if should_skip_pass2_high_confidence(draft, pass1_conf, rag_hits, gate_prev) {
+    // Confidence-gated fast path (`clade:RFC-64` M3.3 + `clade:RFC-99` P0): skip 1.7B Pass-2
+    // ONLY when Pass-1 acoustic log-probabilities are uniformly high, `BI-12L` found no unresolved
+    // surprisal anomalies, and no repair/filler/RAG cue is present.
+    if should_skip_pass2_high_confidence(draft, pass1_conf, rag_hits, gate_prev, lm_anomalous) {
         let formatted = format_only_keep_text(draft);
         return Some(DeliverPass2Outcome {
             text: formatted.clone(),
@@ -1424,12 +1524,19 @@ fn try_unified_polish_pass2(
         });
     }
 
-    let (cached_prefix, active_draft) = resolve_prepolished_prefix(
-        &utt.prepolish,
-        draft,
-        gate_prev.is_some(),
-        PREPOLISH_INFLIGHT_WAIT,
-    );
+    // Never reuse stale unrescued per-sentence `prepolish` cache when `BI-12L` modified the draft
+    // or flagged unresolved surprisal anomalies that need full-utterance intra-sentence context
+    // (`clade:RFC-99` P0).
+    let (cached_prefix, active_draft) = if lm_rescued_changed || lm_anomalous {
+        (None, draft.to_string())
+    } else {
+        resolve_prepolished_prefix(
+            &utt.prepolish,
+            draft,
+            gate_prev.is_some(),
+            PREPOLISH_INFLIGHT_WAIT,
+        )
+    };
     let effective_prev = if cached_prefix.is_some() {
         None
     } else {
@@ -1810,6 +1917,8 @@ fn execute_deliver_pass2(
     allow_semantic_gate: bool,
     max_tokens: usize,
     pass1_conf: Option<&crate::model::TranscriptConfidence>,
+    lm_rescue: Option<&VoiceLmRescueRpcResponse>,
+    lm_rescued_changed: bool,
 ) -> DeliverPass2Outcome {
     let rag_hits = retrieve_pass2_rag_hits(utt, draft);
 
@@ -1818,8 +1927,16 @@ fn execute_deliver_pass2(
     // `BidirEditTagger` is installed.
     let tried_unified_rpc = allow_semantic_gate && has_unified_polish_backend();
     if allow_semantic_gate
-        && let Some(outcome) =
-            try_unified_polish_pass2(eng, utt, draft, &rag_hits, allow_rewrite, pass1_conf)
+        && let Some(outcome) = try_unified_polish_pass2(
+            eng,
+            utt,
+            draft,
+            &rag_hits,
+            allow_rewrite,
+            pass1_conf,
+            lm_rescue,
+            lm_rescued_changed,
+        )
     {
         return outcome;
     }
@@ -2056,7 +2173,7 @@ impl ActiveUtterance {
                 continue;
             }
             let rag_hits = retrieve_pass2_rag_hits(self, sent);
-            let ctx = collect_unified_ctx(&rag_hits, &self.system_prompt);
+            let ctx = collect_unified_ctx(&rag_hits, &self.system_prompt, &[]);
             let sent_owned = sent.clone();
             let hist_owned = self.history_context.clone();
             let prepolish_ref = Arc::clone(&self.prepolish);
@@ -2211,6 +2328,7 @@ pub fn deliver_single_utterance(
 #[allow(clippy::too_many_lines)]
 pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError> {
     let (tx, rx) = mpsc::channel::<Result<InboundHostFrame, VoiceError>>();
+    let (lm_tx, lm_rx) = mpsc::channel::<(u64, u64, VoiceLmRescueRpcResponse)>();
     let control_gen = Arc::new(AtomicU64::new(0));
     let control_gen_reader = Arc::clone(&control_gen);
     let _reader = thread::Builder::new()
@@ -2219,6 +2337,31 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
             let mut stdin = io::stdin().lock();
             loop {
                 let frame = read_host_frame(&mut stdin);
+                if let Ok(InboundHostFrame::Control(HostMsg::LmRescueResponse {
+                    session_id,
+                    request_id,
+                    rescued_draft,
+                    max_span_nll,
+                    anomalous_spans,
+                    intra_entities,
+                    edits,
+                    elapsed_ms,
+                })) = frame
+                {
+                    let _ = lm_tx.send((
+                        session_id,
+                        request_id,
+                        VoiceLmRescueRpcResponse {
+                            rescued_draft,
+                            max_span_nll,
+                            anomalous_spans,
+                            intra_entities,
+                            edits,
+                            elapsed_ms,
+                        },
+                    ));
+                    continue;
+                }
                 let stop = matches!(&frame, Ok(InboundHostFrame::Eof) | Err(_));
                 let aborts_preview = matches!(
                     &frame,
@@ -2241,6 +2384,7 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
     // buffer-cache cap here that would cause mid-utterance Metal reallocation spikes.
 
     let mut stdout = io::stdout().lock();
+    let mut lm_req_seq = 0u64;
     let mut loaded_dir: Option<PathBuf> = None;
     let mut engine: Option<Qwen3AsrEngine> = None;
     let mut edit_tagger: Option<BidirEditTagger> = None;
@@ -2292,6 +2436,7 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
 
         match frame {
             InboundHostFrame::Eof | InboundHostFrame::Control(HostMsg::Shutdown) => break,
+            InboundHostFrame::Control(HostMsg::LmRescueResponse { .. }) => {}
             InboundHostFrame::Control(HostMsg::Cancel) => {
                 current = None;
             }
@@ -2477,15 +2622,37 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
                                     if draft.is_empty() {
                                         String::new()
                                     } else {
+                                        let protect_terms = collect_unified_ctx(
+                                            &retrieve_pass2_rag_hits(utt, draft),
+                                            &utt.system_prompt,
+                                            &[],
+                                        );
+                                        let mut lm_chan = LmRescueChannel {
+                                            rx: &lm_rx,
+                                            next_req_id: &mut lm_req_seq,
+                                        };
+                                        let lm_rescue = request_host_lm_rescue(
+                                            &mut stdout,
+                                            &mut lm_chan,
+                                            utt,
+                                            draft,
+                                            &protect_terms,
+                                        );
+                                        let effective_draft = lm_rescue
+                                            .as_ref()
+                                            .map_or(draft, |r| r.rescued_draft.as_str());
+                                        let lm_changed = effective_draft != draft;
                                         execute_deliver_pass2(
                                             eng,
                                             edit_tagger.as_ref(),
                                             utt,
-                                            draft,
+                                            effective_draft,
                                             false,
                                             true,
                                             256,
                                             utt.stream_cache.last_confidence(),
+                                            lm_rescue.as_ref(),
+                                            lm_changed,
                                         )
                                         .text
                                     }
@@ -2644,12 +2811,17 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
                 }
             }
             InboundHostFrame::Control(HostMsg::Flush) => {
+                let mut lm_chan = LmRescueChannel {
+                    rx: &lm_rx,
+                    next_req_id: &mut lm_req_seq,
+                };
                 finish_utterance(
                     engine.as_ref(),
                     edit_tagger.as_ref(),
                     neural_vad.as_ref(),
                     current.take(),
                     &mut stdout,
+                    &mut lm_chan,
                 )?;
             }
         }
@@ -2664,6 +2836,7 @@ fn finish_utterance<W: io::Write>(
     neural_vad: Option<&CausalMelVad>,
     utt: Option<ActiveUtterance>,
     stdout: &mut W,
+    lm_chan: &mut LmRescueChannel<'_>,
 ) -> Result<(), VoiceError> {
     let Some(mut utt) = utt else {
         write_json_frame(
@@ -2695,7 +2868,15 @@ fn finish_utterance<W: io::Write>(
         .and_then(|dir| plan_debug_wav_path(&dir, utt.active_pcm.len()).map(|(p, s)| (dir, p, s)));
     let wav_path = planned_wav.as_ref().map(|(_, _, s)| s.clone());
 
-    let res = finish_utterance_inner(eng, edit_tagger, neural_vad, &mut utt, wav_path, stdout);
+    let res = finish_utterance_inner(
+        eng,
+        edit_tagger,
+        neural_vad,
+        &mut utt,
+        wav_path,
+        stdout,
+        lm_chan,
+    );
 
     if let Some((dir, path, _)) = planned_wav {
         spawn_save_debug_wav(dir, path, utt.active_pcm);
@@ -2710,6 +2891,7 @@ fn finish_utterance_inner<W: io::Write>(
     utt: &mut ActiveUtterance,
     wav_path: Option<String>,
     stdout: &mut W,
+    lm_chan: &mut LmRescueChannel<'_>,
 ) -> Result<(), VoiceError> {
     let audio_ms = (utt.total_samples as u64).saturating_mul(1000) / (SAMPLE_RATE as u64);
 
@@ -2795,6 +2977,7 @@ fn finish_utterance_inner<W: io::Write>(
             audio_ms,
             wav_path,
             stdout,
+            lm_chan,
         ),
         DeliveryPipeline::NativeWritten | DeliveryPipeline::LegacyRule(_) => finish_single_pass(
             eng,
@@ -2805,6 +2988,7 @@ fn finish_utterance_inner<W: io::Write>(
             audio_ms,
             wav_path,
             stdout,
+            lm_chan,
         ),
     }
 }
@@ -2820,6 +3004,7 @@ fn finish_two_pass_deliver<W: io::Write>(
     audio_ms: u64,
     wav_path: Option<String>,
     stdout: &mut W,
+    lm_chan: &mut LmRescueChannel<'_>,
 ) -> Result<(), VoiceError> {
     let eff_prompt = DeliveryPipeline::TwoPassDeliver.pass1_prompt(utt);
     // Collect all personal memory terms (~450) + live screen terms for decoding-time bounded
@@ -2883,15 +3068,30 @@ fn finish_two_pass_deliver<W: io::Write>(
                 )?;
                 return Ok(());
             }
+            // Host-resident `BI-12L` surprisal gate & phonetically-constrained homophone rescue
+            // (`clade:RFC-99` P0, `0 MB` extra memory).
+            let protect_terms = collect_unified_ctx(
+                &retrieve_pass2_rag_hits(utt, &draft),
+                &utt.system_prompt,
+                &[],
+            );
+            let lm_rescue = request_host_lm_rescue(stdout, lm_chan, utt, &draft, &protect_terms);
+            let rescued_draft = lm_rescue
+                .as_ref()
+                .map_or(draft.as_str(), |r| r.rescued_draft.as_str());
+            let lm_rescued_changed = rescued_draft != draft;
+
             let p2 = execute_deliver_pass2(
                 eng,
                 edit_tagger,
                 utt,
-                &draft,
+                rescued_draft,
                 allow_replace,
                 true,
                 384,
                 pass1_conf.as_ref(),
+                lm_rescue.as_ref(),
+                lm_rescued_changed,
             );
             let scaffold_changed = !p2.post_guard_text.is_empty() && p2.post_guard_text != p2.text;
             let pass2_decision = record_pass2_decision(p2.guard_reason, p2.replace_prev, p2.noop);
@@ -2904,6 +3104,13 @@ fn finish_two_pass_deliver<W: io::Write>(
                     "mean_lp": c.mean_logprob,
                     "min_lp": c.min_logprob,
                     "tokens": c.token_count,
+                })),
+                "bi12l_rescue": lm_rescue.as_ref().map(|r| serde_json::json!({
+                    "elapsed_ms": r.elapsed_ms,
+                    "max_nll": r.max_span_nll,
+                    "anomalous_spans": r.anomalous_spans,
+                    "edits": r.edits,
+                    "intra_ctx_terms": r.intra_entities,
                 })),
                 "hotword_trie_terms": hotword_terms.len(),
                 "post_guard": p2.post_guard_text,
@@ -2963,6 +3170,7 @@ fn finish_single_pass<W: io::Write>(
     audio_ms: u64,
     wav_path: Option<String>,
     stdout: &mut W,
+    lm_chan: &mut LmRescueChannel<'_>,
 ) -> Result<(), VoiceError> {
     let eff_prompt = pipeline.pass1_prompt(utt);
     let t_p1 = Instant::now();
@@ -2975,10 +3183,33 @@ fn finish_single_pass<W: io::Write>(
     match decode_res {
         Ok(tail) => {
             let (replace_prev, body) = parse_replace_output(&tail, allow_replace);
-            let combined = clean_transcript_with_style(
+            let combined_raw = clean_transcript_with_style(
                 &utt.join_with_prefix(body),
                 pipeline.pass1_postprocess_style(),
             );
+            let protect_terms = collect_unified_ctx(
+                &retrieve_pass2_rag_hits(utt, &combined_raw),
+                &utt.system_prompt,
+                &[],
+            );
+            let lm_rescue =
+                request_host_lm_rescue(stdout, lm_chan, utt, &combined_raw, &protect_terms);
+            let combined = lm_rescue
+                .as_ref()
+                .map_or_else(|| combined_raw.clone(), |r| r.rescued_draft.clone());
+            let stage_trace = lm_rescue.as_ref().map_or_default(|r| {
+                serde_json::json!({
+                    "guard_reason": "single_pass",
+                    "bi12l_rescue": {
+                        "elapsed_ms": r.elapsed_ms,
+                        "max_nll": r.max_span_nll,
+                        "anomalous_spans": r.anomalous_spans,
+                        "edits": r.edits,
+                        "intra_ctx_terms": r.intra_entities,
+                    },
+                })
+                .to_string()
+            });
             write_json_frame(
                 stdout,
                 &WorkerMsg::Final {
@@ -2992,6 +3223,7 @@ fn finish_single_pass<W: io::Write>(
                         audio_ms,
                         wav_path,
                         model_version: eng.model_version().to_string(),
+                        stage_trace,
                         ..VoiceDebugTrace::default()
                     }),
                 },
@@ -3676,6 +3908,15 @@ mod tests {
             Some(&high),
             &[],
             None,
+            false,
+        ));
+        // `BI-12L` surprisal anomaly NEVER skips Pass-2 even at high Pass-1 acoustic confidence
+        assert!(!should_skip_pass2_high_confidence(
+            "现在到Canva上肢后再导到这个像素格里。",
+            Some(&high),
+            &[],
+            None,
+            true,
         ));
         // Low min-logprob token does NOT skip Pass-2
         assert!(!should_skip_pass2_high_confidence(
@@ -3683,6 +3924,7 @@ mod tests {
             Some(&low),
             &[],
             None,
+            false,
         ));
         // Any self-repair or filler cue NEVER skips Pass-2 even at high acoustic confidence
         assert!(!should_skip_pass2_high_confidence(
@@ -3690,6 +3932,7 @@ mod tests {
             Some(&high),
             &[],
             None,
+            false,
         ));
         // Active RAG hit NEVER skips Pass-2
         assert!(!should_skip_pass2_high_confidence(
@@ -3697,6 +3940,7 @@ mod tests {
             Some(&high),
             &["cargo test".to_string()],
             None,
+            false,
         ));
         // Short utterance with prev_commit NEVER skips Pass-2
         assert!(!should_skip_pass2_high_confidence(
@@ -3704,6 +3948,7 @@ mod tests {
             Some(&high),
             &[],
             Some("明天下午三点开会。"),
+            false,
         ));
         // Format-only keep preserves content verbatim (never overturns an explicit `Keep`)
         assert_eq!(

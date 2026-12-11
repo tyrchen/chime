@@ -1039,6 +1039,15 @@ public final class ChimeEngineBridge {
         }
     }
 
+    /// Binds the resident `BI-12L` Metal actor to `voiceHandle` so `--voice-worker` can run
+    /// `< 60 ms` surprisal gating & phonetically-constrained homophone rescue with `0 MB` extra
+    /// unified memory (`clade:RFC-99` P0).
+    @discardableResult
+    public func attachVoiceLmRescuer(to voiceHandle: OpaquePointer?) -> Bool {
+        guard let handle, let voiceHandle else { return false }
+        return chime_voice_attach_engine(voiceHandle, handle)
+    }
+
     /// Read-only personal entity + focused document surrounding context + recent rolling context
     /// bias prompt for offline `Qwen3-ASR-0.6B`.
     public func voiceBiasPrompt(controllerKey: ObjectIdentifier?, surroundingText: String = "") -> String {

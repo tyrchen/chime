@@ -16,7 +16,7 @@ use flume::{Receiver, Sender, TrySendError};
 
 use crate::{
     BeamCancelToken, LoraMountSpec, ModelConfig, NeuralBeamCandidate, NeuralError,
-    SafetensorsReranker, ScoringMode, Tier2Config,
+    SafetensorsReranker, ScoringMode, Tier2Config, VoiceLmRescueRequest, VoiceLmRescueResult,
 };
 
 /// Request for Route A (Pinyin-constrained autoregressive neural beam search + exact-lexicon
@@ -148,6 +148,11 @@ enum ActorCmd {
         deadline: Option<Instant>,
         reply_tx: Sender<Vec<Option<f32>>>,
     },
+    VoiceLmRescue {
+        req: VoiceLmRescueRequest,
+        deadline: Option<Instant>,
+        reply_tx: Sender<VoiceLmRescueResult>,
+    },
     RouteADecode {
         req: RouteADecodeRequest,
         reply_tx: Sender<Vec<NeuralBeamCandidate>>,
@@ -207,6 +212,37 @@ impl std::fmt::Debug for AsyncRerankHandle {
             .field("has_constrained_decoder", &self.has_constrained_decoder)
             .field("has_neural_ghost", &self.has_neural_ghost)
             .finish_non_exhaustive()
+    }
+}
+
+/// Lightweight thread-safe (`Clone + Send + Sync`) client dispatching voice LM surprisal &
+/// phonetically-constrained homophone rescue requests to the single resident `BI-12L` Metal
+/// actor (`clade:RFC-99` P0, `0 MB` extra memory).
+#[derive(Clone, Debug)]
+pub struct VoiceLmRescueClient {
+    cmd_tx: Sender<ActorCmd>,
+}
+
+impl VoiceLmRescueClient {
+    /// Synchronously executes a `BI-12L` voice rescue request with a strict timeout; returns
+    /// `None` on timeout or actor shutdown so dictation degrades smoothly.
+    #[must_use]
+    pub fn rescue_voice_draft_sync(
+        &self,
+        req: VoiceLmRescueRequest,
+        timeout: Duration,
+    ) -> Option<VoiceLmRescueResult> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        let deadline = Some(Instant::now() + timeout);
+        let cmd = ActorCmd::VoiceLmRescue {
+            req,
+            deadline,
+            reply_tx,
+        };
+        if self.cmd_tx.try_send(cmd).is_err() {
+            return None;
+        }
+        reply_rx.recv_timeout(timeout).ok()
     }
 }
 
@@ -755,6 +791,27 @@ impl AsyncRerankHandle {
         let _ = self.cmd_tx.try_send(ActorCmd::TrimMemory);
     }
 
+    /// Synchronously runs `BI-12L` surprisal detection and phonetically-constrained Bayesian voice
+    /// homophone rescue (`clade:RFC-99` P0) with a hard timeout so dictation never blocks.
+    #[must_use]
+    pub fn rescue_voice_draft_sync(
+        &self,
+        req: VoiceLmRescueRequest,
+        timeout: Duration,
+    ) -> Option<VoiceLmRescueResult> {
+        self.voice_rescue_client()
+            .rescue_voice_draft_sync(req, timeout)
+    }
+
+    /// Returns a lightweight thread-safe handle (`Clone + Send + Sync`) that dispatches voice LM
+    /// rescue jobs directly to this resident `BI-12L` Metal actor (`0 MB` extra memory).
+    #[must_use]
+    pub fn voice_rescue_client(&self) -> VoiceLmRescueClient {
+        VoiceLmRescueClient {
+            cmd_tx: self.cmd_tx.clone(),
+        }
+    }
+
     /// Polls any completed Stage-2 rerank results without blocking.
     #[must_use]
     pub fn drain_results(&self) -> Vec<RerankResult> {
@@ -910,6 +967,7 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
             }
             ActorCmd::Sync { .. }
             | ActorCmd::MeanCharLogProb { .. }
+            | ActorCmd::VoiceLmRescue { .. }
             | ActorCmd::ConfigureTier2 { .. }
             | ActorCmd::SetSearchConfig { .. }
             | ActorCmd::TrimMemory => {}
@@ -938,6 +996,7 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
             ActorCmd::Ghost(_) => !has_typing_cmd && last_ghost == Some(idx),
             ActorCmd::Sync { .. }
             | ActorCmd::MeanCharLogProb { .. }
+            | ActorCmd::VoiceLmRescue { .. }
             | ActorCmd::ConfigureTier2 { .. }
             | ActorCmd::SetSearchConfig { .. }
             | ActorCmd::TrimMemory => true,
@@ -1194,6 +1253,17 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
                 .reranker
                 .score_mean_char_logprob(&left_context, &candidate_texts);
             let _ = reply_tx.send(scores);
+        }
+        ActorCmd::VoiceLmRescue {
+            req,
+            deadline,
+            reply_tx,
+        } => {
+            if reply_tx.is_disconnected() || deadline.is_some_and(|d| Instant::now() >= d) {
+                return false;
+            }
+            let res = ctx.reranker.analyze_and_rescue_voice_draft(&req);
+            let _ = reply_tx.send(res);
         }
         ActorCmd::RouteADecode { req, reply_tx } => {
             let out = run_route_a_request(ctx.reranker, &req);
