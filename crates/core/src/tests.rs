@@ -74,13 +74,14 @@ fn test_corner_quotes_do_not_page_and_commit_the_highlighted_candidate() {
             let _ = engine.process_key(sid, key(b, 0), 100);
         }
         let next = engine.process_key(sid, key(b']', 0x1E), 100);
-        assert_eq!(next.page_index, 1);
+        assert!(next.grid_expanded);
+        assert_eq!(next.highlighted_index, 5);
         assert_eq!(next.committed_text, "");
         let prev = engine.process_key(sid, key(b'[', 0x21), 100);
-        assert_eq!(prev.page_index, 0);
+        assert!(prev.grid_expanded);
+        assert_eq!(prev.highlighted_index, 0);
         assert_eq!(prev.committed_text, "");
         let paged = engine.process_key(sid, key(b']', 0x1E), 100);
-        assert_eq!(paged.page_index, 1);
         let selected = paged.candidates[paged.highlighted_index].text.clone();
         let resp = engine.process_key(
             sid,
@@ -95,6 +96,42 @@ fn test_corner_quotes_do_not_page_and_commit_the_highlighted_candidate() {
         assert_eq!(resp.preedit_text, "");
         assert_eq!(resp.candidates, [] as [chime_decoder::Candidate; 0]);
     }
+}
+
+#[test]
+fn test_paging_keys_auto_expand_grid_without_down_arrow() {
+    let mut engine = ChimeEngine::default();
+    let sid = engine.create_session("md.obsidian");
+    for b in *b"shi" {
+        let _ = engine.process_key(sid, key(b, 0), 100);
+    }
+
+    // `=` (next page) auto-expands the 5x5 grid and advances one compact page.
+    let expanded = engine.process_key(sid, key(b'=', 0x18), 100);
+    assert!(expanded.grid_expanded);
+    assert_eq!(expanded.highlighted_index, 5);
+    assert!(expanded.candidates.len() > 5);
+    assert!(expanded.total_candidates > 25);
+
+    // Once expanded, paging moves by full grid pages (25).
+    let grid_page = engine.process_key(sid, key(b'=', 0x18), 100);
+    assert!(grid_page.grid_expanded);
+    assert_eq!(grid_page.page_index, 1);
+    assert_eq!(grid_page.highlighted_index, 0);
+
+    // Escape collapses back to the compact bar without cancelling the composition.
+    let collapsed = engine.process_key(sid, key(0, 0x35), 100);
+    assert!(!collapsed.grid_expanded);
+    assert_ne!(collapsed.preedit_text, "");
+
+    // PageDown auto-expands from the compact bar too.
+    let page_down = engine.process_key(sid, key(0, 0x79), 100);
+    assert!(page_down.grid_expanded);
+    let _ = engine.process_key(sid, key(0, 0x35), 100);
+
+    // PageUp auto-expands as well.
+    let page_up = engine.process_key(sid, key(0, 0x74), 100);
+    assert!(page_up.grid_expanded);
 }
 
 #[test]
@@ -404,13 +441,18 @@ fn test_should_support_sogou_doubao_usability_settings_pangu_numbers_shift_and_p
     let colon_resp = engine.process_key(sid, key(b':', 0x29), 300);
     assert_eq!(colon_resp.committed_text, ":");
 
-    // 6. Bracket paging (`]`) and `;` 2nd-candidate quick selection + `clear_user_habits`
+    // 6. Bracket paging (`]`) auto-expands the 5x5 grid; Escape collapses back to the compact bar,
+    //    then `;` 2nd-candidate quick selection + `clear_user_habits`
     for b in *b"shi" {
         let _ = engine.process_key(sid, key(b, 0), 300);
     }
     let paged = engine.process_key(sid, key(b']', 0x1E), 300);
-    assert_eq!(paged.page_index, 1);
-    let second_on_p2 = paged.candidates[1].text.clone();
+    assert!(paged.grid_expanded);
+    assert_eq!(paged.highlighted_index, 5);
+    let collapsed = engine.process_key(sid, key(0, 0x35), 300);
+    assert!(!collapsed.grid_expanded);
+    assert_eq!(collapsed.page_index, 1);
+    let second_on_p2 = collapsed.candidates[1].text.clone();
     let quick_sel = engine.process_key(sid, key(b';', 0x29), 300);
     assert!(quick_sel.committed_text.ends_with(&second_on_p2));
 
