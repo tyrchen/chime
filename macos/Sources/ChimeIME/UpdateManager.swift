@@ -31,6 +31,9 @@ public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
     public let voice_pack_sha256: String?
     /// Optional byte size for the official voice pack archive.
     public let voice_pack_bytes: UInt64?
+    /// Independent semantic version for the flagship Pro 1.7B voice pack (defaults to
+    /// `voice_model_version` on legacy manifests).
+    public let voice_pro_model_version: String?
     /// Optional direct HTTPS URL for the flagship Pro 1.7B MLX offline voice model pack (macOS).
     public let voice_pro_pack_url: String?
     /// Optional SHA-256 checksum for the flagship Pro 1.7B voice pack archive.
@@ -75,6 +78,11 @@ public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
     public var effectiveVoiceModelVersion: String {
         if let v = voice_model_version, !v.isEmpty { return v }
         return "0.19.0"
+    }
+
+    public var effectiveVoiceProModelVersion: String {
+        if let v = voice_pro_model_version, !v.isEmpty { return v }
+        return effectiveVoiceModelVersion
     }
 }
 

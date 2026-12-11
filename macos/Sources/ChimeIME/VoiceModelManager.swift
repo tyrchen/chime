@@ -161,7 +161,7 @@ public enum VoiceModelTier: String, CaseIterable, Identifiable, Codable, Sendabl
     public var defaultArchiveName: String {
         switch self {
         case .standard: return "chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip"
-        case .pro: return "chime-voice-pro-1.7b-a4e8d4-g64.zip"
+        case .pro: return "chime-voice-pro-1.7b-a8e4d4-g64.zip"
         }
     }
 }
@@ -752,7 +752,11 @@ public final class VoiceModelManager: ObservableObject {
     }
 
     public func availableUpdateVersion(manifest: ChimeReleaseManifest?) -> String? {
-        guard installed, let remoteVer = manifest?.voice_model_version, !remoteVer.isEmpty else {
+        guard installed else { return nil }
+        let remoteVer = installedTier == .pro
+            ? (manifest?.voice_pro_model_version ?? manifest?.voice_model_version)
+            : manifest?.voice_model_version
+        guard let remoteVer, !remoteVer.isEmpty else {
             return nil
         }
         let localVer = installedVersion ?? "0.19.0"
@@ -928,7 +932,9 @@ public final class VoiceModelManager: ObservableObject {
                 expectedSha = manifest?.voice_pro_pack_sha256
                 expectedBytes = manifest?.voice_pro_pack_bytes
             }
-            let targetVersion = manifest?.effectiveVoiceModelVersion ?? "0.22.0"
+            let targetVersion = tier == .pro
+                ? (manifest?.effectiveVoiceProModelVersion ?? "0.38.0")
+                : (manifest?.effectiveVoiceModelVersion ?? "0.23.0")
 
             guard let url = URL(string: urlString) else {
                 self.progressMessage = nil
