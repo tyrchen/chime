@@ -48,8 +48,79 @@ pub enum HostMsg {
         /// Idle timeout in seconds (`0` disables idle auto-exit).
         idle_timeout_secs: u64,
     },
+    /// Host reply to [`WorkerMsg::LmRescueRequest`] carrying `BI-12L` surprisal gate telemetry,
+    /// intra-utterance entities, and phonetically-constrained homophone rescue edits
+    /// (`clade:RFC-99` P0).
+    LmRescueResponse {
+        /// Host session identifier echoed from [`WorkerMsg::LmRescueRequest`].
+        #[serde(default)]
+        session_id: u64,
+        /// Monotonic per-worker request identifier.
+        #[serde(default)]
+        request_id: u64,
+        /// Draft after applying high-confidence phonetically-constrained edits.
+        #[serde(default)]
+        rescued_draft: String,
+        /// Highest unresolved anomalous CJK span mean NLL (in nats).
+        #[serde(default)]
+        max_span_nll: f32,
+        /// Unresolved anomalous spans that forbid `HIGH_CONF_SKIP_PASS2` and `prepolish` freeze.
+        #[serde(default)]
+        anomalous_spans: Vec<String>,
+        /// High-confidence 2–4 char CJK content words for Pass-2 `[CTX]` intra-utterance
+        /// grounding.
+        #[serde(default)]
+        intra_entities: Vec<String>,
+        /// Human-readable `orig->rep` rescue edits for flight-recorder `stage_trace`.
+        #[serde(default)]
+        edits: Vec<String>,
+        /// Total Metal GPU + beam search wall-clock latency in milliseconds.
+        #[serde(default)]
+        elapsed_ms: u64,
+    },
     /// Asks the worker process to exit cleanly so the OS reclaims 100% of unified memory.
     Shutdown,
+}
+
+/// Host-side RPC request payload passed to the registered `BI-12L` voice rescuer callback
+/// (`clade:RFC-99` P0).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceLmRescueRpcRequest {
+    /// Preceding committed context before the current utterance.
+    #[serde(default)]
+    pub left_context: String,
+    /// Pass-1 acoustic transcript draft to analyze and rescue.
+    pub draft: String,
+    /// Known entities / RAG terms / hotwords protected from replacement.
+    #[serde(default)]
+    pub protect_terms: Vec<String>,
+    /// Wall-clock budget in milliseconds (`0` = unbounded).
+    #[serde(default)]
+    pub time_budget_ms: u64,
+}
+
+/// Host-side RPC response payload returned by the registered `BI-12L` voice rescuer callback
+/// (`clade:RFC-99` P0).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VoiceLmRescueRpcResponse {
+    /// Draft after applying high-confidence phonetically-constrained edits.
+    #[serde(default)]
+    pub rescued_draft: String,
+    /// Highest unresolved anomalous CJK span mean NLL (in nats).
+    #[serde(default)]
+    pub max_span_nll: f32,
+    /// Unresolved anomalous CJK spans forbidding `HIGH_CONF_SKIP_PASS2`.
+    #[serde(default)]
+    pub anomalous_spans: Vec<String>,
+    /// High-confidence 2–4 char CJK content words for Pass-2 `[CTX]`.
+    #[serde(default)]
+    pub intra_entities: Vec<String>,
+    /// Compact `orig->rep` summaries of accepted edits.
+    #[serde(default)]
+    pub edits: Vec<String>,
+    /// Total Metal execution latency in milliseconds.
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 /// Structured per-utterance flight-recorder telemetry emitted by `--voice-worker` on `Final`.
@@ -154,6 +225,28 @@ pub enum WorkerMsg {
         #[serde(default)]
         debug: Option<VoiceDebugTrace>,
     },
+    /// Synchronous request from `--voice-worker` asking the host IME to run `BI-12L` surprisal
+    /// analysis and phonetically-constrained homophone rescue on its single resident Metal actor
+    /// (`clade:RFC-99` P0, `0 MB` extra memory).
+    LmRescueRequest {
+        /// Host session identifier echoed from [`HostMsg::Init`].
+        #[serde(default)]
+        session_id: u64,
+        /// Monotonic per-worker request identifier echoed in [`HostMsg::LmRescueResponse`].
+        #[serde(default)]
+        request_id: u64,
+        /// Preceding committed context before the current utterance.
+        #[serde(default)]
+        left_context: String,
+        /// Pass-1 acoustic transcript draft to analyze and rescue.
+        draft: String,
+        /// Known entities / RAG terms / hotwords protected from replacement.
+        #[serde(default)]
+        protect_terms: Vec<String>,
+        /// Wall-clock budget in milliseconds (`0` = unbounded).
+        #[serde(default)]
+        time_budget_ms: u64,
+    },
     /// Non-fatal or fatal recognition error.
     Error {
         /// Host session identifier echoed from [`HostMsg::Init`] (`0` for transport-level errors).
@@ -174,6 +267,7 @@ impl WorkerMsg {
             | Self::Partial { session_id, .. }
             | Self::CommitSegment { session_id, .. }
             | Self::Final { session_id, .. }
+            | Self::LmRescueRequest { session_id, .. }
             | Self::Error { session_id, .. } => *session_id,
         }
     }

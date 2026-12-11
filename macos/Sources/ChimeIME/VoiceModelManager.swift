@@ -205,7 +205,10 @@ public struct VoiceModelPack: Sendable {
             let vocab_size: Int?
         }
         struct QuantConfig: Decodable {
+            let audio_bits: Int?
+            let embed_bits: Int?
             let decoder_bits: Int?
+            let group_size: Int?
         }
         let text: TextConfig?
         let quantization: QuantConfig?
@@ -256,6 +259,22 @@ public struct VoiceModelPack: Sendable {
               let cfg = try? JSONDecoder().decode(PartialVoiceConfig.self, from: data)
         else { return nil }
         return cfg.quantization?.decoder_bits
+    }
+
+    /// Full quantization parity tag matching `crates/metal/src/asr.rs` (`"a{A}e{E}d{D}-g{G}"`),
+    /// preventing incompatible acoustic LoRA downloads (`clade:RFC-99` M2).
+    public var installedQuantParity: String? {
+        guard isInstalled else { return nil }
+        let cfgURL = packDirectory.appendingPathComponent("voice_config.json")
+        guard let data = try? Data(contentsOf: cfgURL),
+              let cfg = try? JSONDecoder().decode(PartialVoiceConfig.self, from: data),
+              let q = cfg.quantization,
+              let a = q.audio_bits,
+              let e = q.embed_bits,
+              let d = q.decoder_bits
+        else { return nil }
+        let g = q.group_size ?? 64
+        return "a\(a)e\(e)d\(d)-g\(g)"
     }
 
     public func writeInstalledVersion(_ version: String, tier: VoiceModelTier = .standard) {
@@ -969,30 +988,37 @@ public final class VoiceModelManager: ObservableObject {
     /// - legacy 3-bit 51K `Pro S2.2`: `adapters/acoustic_enc_r24.{safetensors,json}` (~2.8 MB)
     public func syncProAcousticLoraIfNeeded(force: Bool = false) async {
         guard pack.isInstalled, pack.installedTier == .pro else { return }
+        let parity = pack.installedQuantParity?.lowercased()
         let decBits = pack.installedDecoderBits ?? 3
-        guard decBits == 3 || decBits == 4 else { return }
 
         if ChimeUpdateManager.shared.latestManifest == nil {
             await ChimeUpdateManager.shared.refreshManifest(userInitiated: false)
         }
         guard let manifest = ChimeUpdateManager.shared.latestManifest else { return }
 
-        let (versionOpt, urlStrOpt, shaOpt, bytesOpt, baseName): (String?, String?, String?, UInt64?, String) =
-            decBits == 4
-            ? (
+        // Match exact quantization parity so legacy `a4e8d4-g64` packs never download an
+        // `a8e4d4-g64` adapter that `crates/metal/src/asr.rs` would skip at load time
+        // (`clade:RFC-99` M2).
+        let (versionOpt, urlStrOpt, shaOpt, bytesOpt, baseName): (String?, String?, String?, UInt64?, String)
+        if parity == "a8e4d4-g64" {
+            (versionOpt, urlStrOpt, shaOpt, bytesOpt, baseName) = (
                 manifest.voice_pro_a8e4d4_lora_version,
                 manifest.voice_pro_a8e4d4_lora_url,
                 manifest.voice_pro_a8e4d4_lora_sha256,
                 manifest.voice_pro_a8e4d4_lora_bytes,
                 "acoustic_enc_a8e4d4_r24"
             )
-            : (
+        } else if parity == "a4e6d3-g64" || (parity == nil && decBits == 3) {
+            (versionOpt, urlStrOpt, shaOpt, bytesOpt, baseName) = (
                 manifest.voice_pro_lora_version,
                 manifest.voice_pro_lora_url,
                 manifest.voice_pro_lora_sha256,
                 manifest.voice_pro_lora_bytes,
                 "acoustic_enc_r24"
             )
+        } else {
+            return
+        }
 
         guard let version = versionOpt, !version.isEmpty,
               let urlStr = urlStrOpt, let url = URL(string: urlStr),

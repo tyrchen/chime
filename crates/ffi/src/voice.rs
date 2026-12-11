@@ -6,17 +6,17 @@
 use std::{
     ffi::{CStr, c_char},
     path::PathBuf,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use chime_voice::{
-    Qwen3AsrEngine, SAMPLE_RATE, StartSessionRequest, VoiceCoordinator, VoiceOutputStyle,
-    has_speech_energy, run_stdio_worker,
+    Qwen3AsrEngine, SAMPLE_RATE, StartSessionRequest, VoiceCoordinator, VoiceLmRescueRpcResponse,
+    VoiceOutputStyle, has_speech_energy, run_stdio_worker,
 };
 use serde::Serialize;
 
-use crate::{encode_json, ffi_guard, to_c_string};
+use crate::{ChimeEngineHandle, encode_json, ffi_guard, to_c_string};
 
 /// Opaque thread-safe handle owned by Swift's `ChimeVoiceController`.
 #[derive(Debug, Default)]
@@ -86,6 +86,74 @@ pub unsafe extern "C" fn chime_voice_free(voice: *mut ChimeVoiceHandle) {
             // SAFETY: Allocated via `Box::into_raw`.
             unsafe { drop(Box::from_raw(voice)) };
         });
+    }
+}
+
+/// Binds the host [`ChimeEngineHandle`]'s single resident `BI-12L` Metal actor to `voice` so
+/// `--voice-worker` can run `< 60 ms` surprisal gating and phonetically-constrained homophone
+/// rescue with `0 MB` extra unified memory (`clade:RFC-99` P0).
+///
+/// Returns `true` if a live `BI-12L` neural actor was attached.
+///
+/// # Safety
+///
+/// `voice` and `engine` must be null or valid pointers owned by the host IME.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_attach_engine(
+    voice: *mut ChimeVoiceHandle,
+    engine: *const ChimeEngineHandle,
+) -> bool {
+    if voice.is_null() || engine.is_null() {
+        return false;
+    }
+    // SAFETY: Caller contract.
+    unsafe {
+        with_voice_ref(voice, false, |coord| {
+            #[cfg(feature = "neural-mlx")]
+            {
+                // SAFETY: Caller guarantees `engine` is valid while attaching.
+                let eng = &(*engine).inner;
+                let Some(client) = eng.voice_lm_rescue_client() else {
+                    coord.set_lm_rescuer(None);
+                    return false;
+                };
+                coord.set_lm_rescuer(Some(Arc::new(move |req| {
+                    let budget_ms = if req.time_budget_ms > 0 {
+                        req.time_budget_ms
+                    } else {
+                        55
+                    };
+                    let timeout = Duration::from_millis(budget_ms.saturating_add(25));
+                    let res = client.rescue_voice_draft_sync(
+                        chime_core::VoiceLmRescueRequest {
+                            left_context: req.left_context.clone(),
+                            draft: req.draft.clone(),
+                            protect_terms: req.protect_terms.clone(),
+                            time_budget_ms: budget_ms,
+                        },
+                        timeout,
+                    )?;
+                    Some(VoiceLmRescueRpcResponse {
+                        rescued_draft: res.rescued_draft,
+                        max_span_nll: res.max_span_nll,
+                        anomalous_spans: res.anomalous_spans,
+                        intra_entities: res.intra_entities,
+                        edits: res
+                            .edits
+                            .into_iter()
+                            .map(|e| format!("{}->{}", e.original, e.replacement))
+                            .collect(),
+                        elapsed_ms: res.elapsed_ms,
+                    })
+                })));
+                true
+            }
+            #[cfg(not(feature = "neural-mlx"))]
+            {
+                let _ = (coord, engine);
+                false
+            }
+        })
     }
 }
 

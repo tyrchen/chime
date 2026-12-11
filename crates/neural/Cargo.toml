@@ -14,6 +14,7 @@ chime-metal = { workspace = true }
 chime-phonetics = { workspace = true }
 half = { workspace = true }
 flume = { workspace = true }
+pinyin = { workspace = true }
 safetensors = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

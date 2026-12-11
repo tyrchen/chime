@@ -35,9 +35,11 @@ use chime_lexicon::{
 };
 pub use chime_lexicon::{UserSyncImportReport, UserSyncSnapshot};
 #[cfg(feature = "neural-mlx")]
-pub use chime_neural::AsyncWakeCallback;
-#[cfg(feature = "neural-mlx")]
 use chime_neural::{AsyncRerankHandle, LoraMountSpec, Tier2Config};
+#[cfg(feature = "neural-mlx")]
+pub use chime_neural::{
+    AsyncWakeCallback, VoiceLmRescueClient, VoiceLmRescueRequest, VoiceLmRescueResult,
+};
 use chime_phonetics::{ShuangpinScheme, char_tone_mask_for_syllable, format_segmented_preedit};
 pub use chime_phonetics::{TouchKeyAlt, TouchKeyHint};
 use serde::{Deserialize, Serialize};

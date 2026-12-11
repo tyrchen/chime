@@ -133,6 +133,7 @@ void chime_voice_record_debug_event(
 int32_t chime_voice_worker_main(uint64_t idle_timeout_secs);
 ChimeVoiceHandle *chime_voice_new(void);
 void chime_voice_free(ChimeVoiceHandle *voice);
+bool chime_voice_attach_engine(ChimeVoiceHandle *voice, const ChimeEngineHandle *engine);
 char *chime_voice_start(
     ChimeVoiceHandle *voice,
     const char *executable_path,

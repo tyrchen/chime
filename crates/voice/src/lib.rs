@@ -40,8 +40,10 @@ pub use crate::{
     },
     phonetic_rag::{PackDictRag, PhoneticMemoryIndex, normalize_fuzzy_syllable},
     postprocess::{VoiceOutputStyle, clean_transcript, clean_transcript_with_style},
-    protocol::{HostMsg, VoiceDebugTrace, WorkerMsg},
-    session::{StartSessionRequest, VoiceCoordinator, VoiceSnapshot, VoiceState},
+    protocol::{
+        HostMsg, VoiceDebugTrace, VoiceLmRescueRpcRequest, VoiceLmRescueRpcResponse, WorkerMsg,
+    },
+    session::{StartSessionRequest, VoiceCoordinator, VoiceLmRescuer, VoiceSnapshot, VoiceState},
     tokenizer::{Qwen3Tokenizer, parse_asr_output},
     vad::{CausalMelVad, VadFrame, VadStreamState, VadTrimStats, discover_vad_model_path},
     worker::{DEFAULT_IDLE_EXIT_SECS, deliver_single_utterance, run_stdio_worker},

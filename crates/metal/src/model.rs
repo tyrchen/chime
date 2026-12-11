@@ -863,6 +863,91 @@ impl MetalBi12lModel {
         Ok(results)
     }
 
+    /// Computes exact per-token log-probabilities
+    /// `log P(token_ids[i] | cached_prefix, token_ids[..i])` in ONE single batched Metal GPU
+    /// `CommandBatch` without mutating cached prefix KV slots (`clade:RFC-99` P0).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError`] if `token_ids` exceeds `MAX_BATCH_ROWS` or scratch KV capacity, or if
+    /// GPU execution fails.
+    pub fn score_sequence_token_logprobs_and_scales(
+        &mut self,
+        token_ids: &[u32],
+        lora_scales: &[f32],
+    ) -> Result<Vec<f32>> {
+        if token_ids.is_empty() || self.next_token_log_probs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = vec![0.0_f32; token_ids.len()];
+        let first_idx = (token_ids[0] as usize).min(self.next_token_log_probs.len() - 1);
+        results[0] = self.next_token_log_probs[first_idx];
+
+        let active_steps = token_ids.len().saturating_sub(1);
+        if active_steps == 0 {
+            return Ok(results);
+        }
+        let plen = self.cached_prefix.len();
+        if active_steps > MAX_BATCH_ROWS || plen + active_steps > MAX_SEQ_LEN {
+            return Err(MetalError::InvalidArgs {
+                kernel: "score_sequence_token_logprobs",
+                reason: format!(
+                    "sequence exceeds Metal limits (plen={plen}, steps={active_steps}, \
+                     max_seq={MAX_SEQ_LEN})"
+                ),
+            });
+        }
+        let scratch_base = MAX_KV_SLOTS.saturating_sub(active_steps);
+        if scratch_base < plen {
+            return Err(MetalError::InvalidArgs {
+                kernel: "score_sequence_token_logprobs",
+                reason: "insufficient scratch KV slots for token surprisal batch".to_owned(),
+            });
+        }
+
+        let max_seq_stride = plen + active_steps;
+        let mut flat_tokens = Vec::with_capacity(active_steps);
+        let mut rope_offsets = Vec::with_capacity(active_steps);
+        let mut write_slots = Vec::with_capacity(active_steps);
+        let mut seq_lens = Vec::with_capacity(active_steps);
+        let mut per_row_gather = Vec::with_capacity(active_steps);
+        let mut slot_tables = vec![0u32; active_steps * max_seq_stride];
+
+        for s in 0..active_steps {
+            flat_tokens.push(token_ids[s]);
+            rope_offsets.push(u32::try_from(plen + s).unwrap_or(0));
+            write_slots.push(u32::try_from(scratch_base + s).unwrap_or(0));
+            seq_lens.push(u32::try_from(plen + s + 1).unwrap_or(1));
+            per_row_gather.push(token_ids[s + 1]);
+            let base = s * max_seq_stride;
+            for t in 0..plen {
+                slot_tables[base + t] = u32::try_from(t).unwrap_or(0);
+            }
+            for prev_s in 0..=s {
+                slot_tables[base + plen + prev_s] =
+                    u32::try_from(scratch_base + prev_s).unwrap_or(0);
+            }
+        }
+
+        self.token_ids_buf.write_slice(&flat_tokens)?;
+        self.rope_offsets_buf.write_slice(&rope_offsets)?;
+        self.write_slots_buf.write_slice(&write_slots)?;
+        self.seq_lens_buf.write_slice(&seq_lens)?;
+        self.slot_tables_buf.write_slice(&slot_tables)?;
+        self.gather_ids_buf.write_slice(&per_row_gather)?;
+
+        self.encode_transformer_and_snlm_gather(
+            active_steps,
+            max_seq_stride,
+            1,
+            true,
+            lora_scales,
+        )?;
+        let out_lps: Vec<f32> = self.gather_out_buf.read_vec(active_steps)?;
+        results[1..=active_steps].copy_from_slice(&out_lps[..active_steps]);
+        Ok(results)
+    }
+
     /// Looks up 8-bit group-quantized token embeddings `[token_ids.len(), hidden_size]` as FP16
     /// (used by [`crate::MetalLoraRouterHead`]).
     ///
