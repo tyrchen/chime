@@ -263,11 +263,36 @@ def has_terminal_punct(s: str) -> bool:
     return bool(st) and st[-1] in "。？！.?!…」』\"”"
 
 
+def normalize_leakage_text(s: str) -> str:
+    return re.sub(r"\s+", "", s).lower()
+
+
+def _load_gate5_probe_texts() -> List[str]:
+    """Collects draft texts from v13/v14/v15 Gate-5 eval probes when present in sibling tools/."""
+    texts: List[str] = []
+    for mod_name, attr_name in (
+        ("eval_rewrite_v13_gate5", "GATE5_PROBES"),
+        ("eval_rewrite_v14_gate5", "V14_CONTRASTIVE_PROBES"),
+        ("eval_rewrite_v15_gate5", "V15_EXTRA_PROBES"),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[attr_name])
+            probes = getattr(mod, attr_name, [])
+            for probe in probes:
+                if isinstance(probe, dict):
+                    draft = str(probe.get("draft", "")).strip()
+                    if draft:
+                        texts.append(draft)
+        except Exception:
+            continue
+    return texts
+
+
 def load_heldout_ngrams(bench_path: Optional[pathlib.Path]) -> Tuple[Set[str], Set[str]]:
-    """Collects banned exact corrupted spans and 12-char CJK n-grams from held-out eval benchmarks."""
+    """Collects banned exact corrupted spans, 12-char CJK n-grams, and Gate-5 probe signatures."""
     banned_spans = set(HELD_OUT_BANNED_SPANS)
     banned_ngrams: Set[str] = set()
-    texts: List[str] = []
+    texts: List[str] = _load_gate5_probe_texts()
     if bench_path and bench_path.is_file():
         data = json.loads(bench_path.read_text("utf-8"))
         for case in data.get("positive_cases", []):
@@ -282,8 +307,14 @@ def load_heldout_ngrams(bench_path: Optional[pathlib.Path]) -> Tuple[Set[str], S
             texts.append(case.get("draft", ""))
     for t in texts:
         ck = cjk_only(t)
-        for i in range(0, max(0, len(ck) - 11)):
-            banned_ngrams.add(ck[i : i + 12])
+        if len(ck) >= 12:
+            for i in range(0, len(ck) - 11):
+                banned_ngrams.add(ck[i : i + 12])
+        elif len(ck) >= 4:
+            banned_ngrams.add(f"__exact_cjk__:{ck}")
+        norm = normalize_leakage_text(t)
+        if len(norm) >= 12 and len(ck) < 4:
+            banned_ngrams.add(f"__exact_norm__:{norm}")
     return banned_spans, banned_ngrams
 
 
@@ -292,9 +323,14 @@ def violates_heldout_leakage(text: str, banned_spans: Set[str], banned_ngrams: S
         if sp in text:
             return True
     ck = cjk_only(text)
+    if ck and f"__exact_cjk__:{ck}" in banned_ngrams:
+        return True
     for i in range(0, max(0, len(ck) - 11)):
         if ck[i : i + 12] in banned_ngrams:
             return True
+    norm = normalize_leakage_text(text)
+    if norm and f"__exact_norm__:{norm}" in banned_ngrams:
+        return True
     return False
 
 
@@ -343,7 +379,7 @@ def phonetic_diff_is_plausible(
     pinyin_fn: Callable[[str], List[str]],
     allow_swallow: bool = False,
 ) -> bool:
-    """Checks that CJK differences between raw and clean are phonetically close (real ASR errors)."""
+    """Checks that each changed CJK span between raw and clean is phonetically close (real ASR errors)."""
     r_cjk = cjk_only(raw)
     c_cjk = cjk_only(clean)
     if not r_cjk or not c_cjk or r_cjk == c_cjk:
@@ -352,11 +388,47 @@ def phonetic_diff_is_plausible(
     max_len_diff = 3 if allow_swallow else 1
     if len_diff > max_len_diff:
         return False
-    r_py = "".join(pinyin_fn(r_cjk))
-    c_py = "".join(pinyin_fn(c_cjk))
-    sim = difflib.SequenceMatcher(None, r_py, c_py).ratio()
-    min_sim = 0.72 if allow_swallow else 0.84
-    return sim >= min_sim
+
+    # Align changed CJK spans and merge adjacent edits separated by <= 1 unchanged char
+    # so boundary-glue errors stay grouped while long unchanged context cannot mask synonyms.
+    opcodes = difflib.SequenceMatcher(None, r_cjk, c_cjk).get_opcodes()
+    spans: List[List[int]] = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            continue
+        if spans and (i1 - spans[-1][1]) <= 1 and (j1 - spans[-1][3]) <= 1:
+            spans[-1][1] = i2
+            spans[-1][3] = j2
+        else:
+            spans.append([i1, i2, j1, j2])
+
+    if not spans:
+        return False
+
+    min_span_sim = 0.45 if allow_swallow else 0.55
+    for i1, i2, j1, j2 in spans:
+        r_span = r_cjk[i1:i2]
+        c_span = c_cjk[j1:j2]
+        if not r_span or not c_span:
+            # Pure insertion is only plausible when restoring a swallowed syllable next to merged chars.
+            if allow_swallow and not r_span and 1 <= len(c_span) <= 2:
+                ctx_i1 = max(0, i1 - 1)
+                ctx_i2 = min(len(r_cjk), i2 + 1)
+                ctx_j1 = max(0, j1 - 1)
+                ctx_j2 = min(len(c_cjk), j2 + 1)
+                r_span = r_cjk[ctx_i1:ctx_i2]
+                c_span = c_cjk[ctx_j1:ctx_j2]
+            else:
+                return False
+        r_py = "".join(pinyin_fn(r_span))
+        c_py = "".join(pinyin_fn(c_span))
+        if not r_py or not c_py:
+            return False
+        span_sim = difflib.SequenceMatcher(None, r_py, c_py).ratio()
+        if span_sim < min_span_sim:
+            return False
+
+    return True
 
 
 def build_v15_specs(total: int, seed: int = 20261215) -> List[Dict[str, Any]]:
@@ -686,10 +758,22 @@ def run_smoke_test() -> None:
         "城": "cheng", "程": "cheng", "发": "fa", "给": "gei", "我": "wo", "看": "kan",
         "一": "yi", "下": "xia", "这": "zhe", "个": "ge", "东": "dong", "西": "xi",
         "实": "shi", "在": "zai", "卖": "mai", "买": "mai", "会": "hui", "回": "hui",
-        "来": "lai", "了": "le",
+        "来": "lai", "了": "le", "超": "chao", "市": "shi", "商": "shang", "场": "chang",
+        "已": "yi", "经": "jing", "开": "kai", "要": "yao", "用": "yong", "所": "suo",
+        "有": "you", "材": "cai", "料": "liao", "都": "dou", "准": "zhun", "备": "bei",
+        "好": "hao", "接": "jie", "打": "da", "算": "suan", "先": "xian", "去": "qu",
+        "点": "dian", "水": "shui", "果": "guo",
     }
     fake_py = lambda s: [py_map.get(c, c) for c in s]
     rng = random.Random(42)
+
+    # 0. Non-phonetic synonym substitution inside a long unchanged sentence MUST be rejected
+    assert not phonetic_diff_is_plausible(
+        "我已经把明天开会要用的所有材料都准备好了，接下来打算先去超市买点水果。",
+        "我已经把明天开会要用的所有材料都准备好了，接下来打算先去商场买点水果。",
+        fake_py,
+        allow_swallow=False,
+    ), "Span phonetic check failed to reject non-phonetic synonym swap in long sentence!"
 
     # 1. Valid positive open-domain homophone + automatic anti-deletion DPO
     pos_spec = {"id": "s1", "category": "missed_open_homophone", "allow_swallow": False, "expect_keep": False}
@@ -715,7 +799,7 @@ def run_smoke_test() -> None:
     assert "deletion_instead_of_phonetic_fix" in kinds
     assert "non_phonetic_substitution" in kinds
 
-    # 2. Leakage rejection MUST reject held-out benchmark span
+    # 2. Leakage rejection MUST reject held-out benchmark spans AND Gate-5 probes
     leak = validate_v15_record(
         pos_spec,
         {
@@ -731,6 +815,12 @@ def run_smoke_test() -> None:
         rng,
     )
     assert leak is None, "Gate 0 leak filter failed to reject held-out span!"
+    assert violates_heldout_leakage(
+        "今天下午三点在二号会议室同步一下上线进度。", banned_spans, banned_ngrams
+    ), "Gate 0 leak filter failed to reject legacy Gate-5 probe keep_clean_zh_1!"
+    assert violates_heldout_leakage(
+        "医生说他右上肢恢复得很好，下个月就能去岛国旅游了。", banned_spans, banned_ngrams
+    ), "Gate 0 leak filter failed to reject v15_neg_literal_medical_geo!"
 
     # 3. Unpunctuated rejection MUST fail Gate 0
     unpunct = validate_v15_record(

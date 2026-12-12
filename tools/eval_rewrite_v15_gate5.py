@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -107,6 +108,11 @@ V15_EXTRA_PROBES: List[Dict[str, Any]] = [
 
 def cjk_chars(s: str) -> str:
     return "".join(ch for ch in s if "\u4e00" <= ch <= "\u9fff")
+
+
+def normalize_negative_content(s: str) -> str:
+    """Normalizes only whitespace for negative-case comparison so Latin/numeric/symbol edits are caught."""
+    return re.sub(r"\s+", "", s).strip()
 
 
 def evaluate_full_candidate(
@@ -286,8 +292,11 @@ def evaluate_full_candidate(
                 draft = case["draft"]
                 ctx = list(case.get("protect_terms", []))
                 got_kind, got_text, resp = run_one(draft, ctx, None, None)
-                # False edit if CJK content changed at all
-                changed = cjk_chars(got_text) != cjk_chars(draft) or got_kind in ("cancel", "replace")
+                # False edit if any non-whitespace content (CJK, Latin terms, numbers, or punctuation) changed
+                changed = (
+                    normalize_negative_content(got_text) != normalize_negative_content(draft)
+                    or got_kind in ("cancel", "replace")
+                )
                 if changed:
                     neg_false_edits += 1
                 neg_details.append({
