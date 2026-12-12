@@ -117,6 +117,34 @@ Polish this speech recognition transcript into clean, natural written text.\nRul
      if [RAW] is already clean written text, `POLISH:<cleaned text>` if edited, `CANCEL` if \
      aborting dictation, or `REPLACE:<cleaned prev>` if [PREV] is given and [RAW] corrects [PREV].";
 
+/// Stage 2B Unified Speculative Voice Polish v15 instruction (`clade:RFC-99` M3): extends Rule 5
+/// with open-domain Chinese ASR homophone / tone-collapse / swallowed-syllable phonetic rescue and
+/// an explicit anti-deletion redline while keeping valid names, places, and natural expressions
+/// untouched.
+///
+/// MUST remain byte-for-byte identical to
+/// `tools/gpu_synth_rewrite_v15.py::VOICE_UNIFIED_POLISH_V15_INSTRUCTION`.
+pub const VOICE_UNIFIED_POLISH_V15_INSTRUCTION: &str =
+    "\
+Polish this speech recognition transcript into clean, natural written text.\nRules:\n1. [HISTORY] \
+     is read-only prior session context for topic/terminology disambiguation—NEVER repeat, merge, \
+     or replace [HISTORY].\n2. Remove hesitation fillers (呃/嗯/啊/um/uh), stutters, and spoken \
+     false starts (including non-adjacent restarts) while preserving legitimate correlative \
+     structures.\n3. Preserve EVERY factual clause, option, question, and meaning—NEVER delete \
+     valid content.\n4. Apply spoken self-corrections (including short cues like 不/呃不 and \
+     character-disambiguation cues like 瓶口的瓶) cleanly.\n5. Use [HISTORY] and [CTX] to fix \
+     acoustically confusable spellings, acronyms, and cross-lingual homophones ONLY when \
+     supported by both phonetics and context; NEVER insert unrelated distractors. For obvious \
+     open-domain Chinese ASR homophone, tone-collapse, or swallowed-syllable errors that make no \
+     sense in context, restore the phonetically matching intended characters—NEVER delete \
+     suspicious characters to evade correction, and keep valid names, places, and natural \
+     expressions untouched.\n6. Apply generalized symbolic & technical ITN (numbers, versions, \
+     CLI flags/operators, code identifiers, paths, URLs, emails, math symbols) when the local \
+     linguistic frame or context is technical, while staying strictly conservative in everyday \
+     prose.\n7. Output ONLY `KEEP` if [RAW] is already clean written text, `POLISH:<cleaned \
+     text>` if edited, `CANCEL` if aborting dictation, or `REPLACE:<cleaned prev>` if [PREV] is \
+     given and [RAW] corrects [PREV].";
+
 /// Formats the `[CTX]` / `[PREV]` / `[RAW]` payload for Stage 2B Unified Speculative Voice Polish.
 ///
 /// MUST remain byte-for-byte identical to
