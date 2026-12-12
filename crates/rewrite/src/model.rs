@@ -468,6 +468,7 @@ impl LoraCapabilities {
     const UNIFIED_POLISH: u8 = 1 << 1;
     const HISTORY_CONTEXT: u8 = 1 << 2;
     const KEEP_EARLY_EXIT: u8 = 1 << 3;
+    const OPEN_HOMOPHONE_RESCUE: u8 = 1 << 4;
 
     const fn from_config(cfg: &RewriteLoraConfig) -> Self {
         let mut bits = 0u8;
@@ -482,6 +483,9 @@ impl LoraCapabilities {
         }
         if cfg.supports_keep_early_exit {
             bits |= Self::KEEP_EARLY_EXIT;
+        }
+        if cfg.supports_open_homophone_rescue {
+            bits |= Self::OPEN_HOMOPHONE_RESCUE;
         }
         Self(bits)
     }
@@ -508,6 +512,8 @@ struct RewriteLoraConfig {
     supports_history_context: bool,
     #[serde(default)]
     supports_keep_early_exit: bool,
+    #[serde(default)]
+    supports_open_homophone_rescue: bool,
     #[serde(default)]
     keep_early_exit_margin: Option<f32>,
 }
@@ -751,8 +757,18 @@ impl Qwen3RewriteModel {
         self.capabilities.has(LoraCapabilities::KEEP_EARLY_EXIT)
     }
 
+    /// Returns `true` when the loaded `rewrite_lora` (`v15+`) supports open-domain Chinese
+    /// homophone / tone-collapse / swallowed-syllable rescue (`clade:RFC-99` M3).
+    #[must_use]
+    pub const fn supports_open_homophone_rescue(&self) -> bool {
+        self.capabilities
+            .has(LoraCapabilities::OPEN_HOMOPHONE_RESCUE)
+    }
+
     fn effective_voice_polish_instruction(&self) -> &'static str {
-        if self.supports_history_context() || self.supports_keep_early_exit() {
+        if self.supports_open_homophone_rescue() {
+            crate::prompt::VOICE_UNIFIED_POLISH_V15_INSTRUCTION
+        } else if self.supports_history_context() || self.supports_keep_early_exit() {
             crate::prompt::VOICE_UNIFIED_POLISH_V13_INSTRUCTION
         } else {
             crate::prompt::VOICE_UNIFIED_POLISH_INSTRUCTION
