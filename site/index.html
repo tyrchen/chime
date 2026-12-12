@@ -151,7 +151,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.38.0 · 全栈零 MLX 原生 Metal 3.1 + 零内存 BI-12L 语音同音救援）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.39.0 · 全栈零 MLX 原生 Metal 3.1 + 零内存 BI-12L 救援 + Rewrite-LoRA v15）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -243,7 +243,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.36.0–v0.38.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 零内存 <code>BI-12L</code> 语音同音救援 + Pro <code>a8e4d4</code> + 改写 + Tier-2 · 0 C++ 依赖）</strong></td>
+                <td><code>v0.36.0–v0.39.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 零内存 <code>BI-12L</code> 语音同音救援 + Pro <code>a8e4d4</code> + <code>Rewrite-LoRA v15</code> + Tier-2 · 0 C++ 依赖）</strong></td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
                 <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
@@ -258,9 +258,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.38.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
+                <th>v0.39.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.38.0 全栈零 MLX Metal 3.1</th>
+                <th class="num">v0.39.0 全栈零 MLX Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -383,6 +383,14 @@
                 <td class="num"><strong>开放域修复 92.5% (37/40)</strong></td>
                 <td class="num"><strong>负样本误改 0.00% (0/20)</strong></td>
                 <td class="num"><strong>删字 0% · 干净句 +2–4 ms</strong></td>
+              </tr>
+              <tr class="highlight">
+                <td><code>v0.39.0</code> · <strong><code>Rewrite-LoRA v15</code>（开放域同音/吞音协议 M3）+ 零内存 <code>BI-12L</code> 联合救援</strong></td>
+                <td class="num"><strong>+15.3 MB LoRA</strong></td>
+                <td class="num"><strong>独立 P2 57.5% (+27.5 pp)</strong></td>
+                <td class="num"><strong>联合修复 95.0% (38/40)</strong></td>
+                <td class="num"><strong>负样本误改 0.00% (0/20)</strong></td>
+                <td class="num"><strong>删字 0 · KEEP p50 22 ms</strong></td>
               </tr>
             </tbody>
           </table>
@@ -573,8 +581,24 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.38.0</span>
+                <span class="release-tag">v0.39.0</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-12</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.39.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>Rewrite-LoRA v15 开放域同音/吞音纠错协议与自动同步权重（联合修复率 95.0%）</h3>
+            <ul class="release-list">
+              <li><strong><code>chime-rewrite</code> V15 开放域同音/吞音纠错协议（<code>clade:RFC-99</code> M3）</strong>：新增 <code>VOICE_UNIFIED_POLISH_V15_INSTRUCTION</code> 与 <code>supports_open_homophone_rescue</code> 能力位，针对中文 ASR 开放域无声调同音错词、声调崩塌与快语速吞音连读增设按音还原规则与防删字红线；旧版 <code>v13</code>/<code>v14</code> 权重配置 100% 保持原协议向下兼容。</li>
+              <li><strong>正式发布 <code>Rewrite-LoRA v15</code> 权重（自动后台静默同步）</strong>：发布 <code>chime-rewrite-lora-qwen3-1.7b-r16-v15.zip</code>（<code>15.3 MB</code>），Apple Silicon 原生 Metal 净室 Gate-5 评测独立 Pass 2 开放域同音修复率由 <code>30.0%</code>（12/40）跃升至 <strong><code>57.5%</code>（23/40，+27.5 pp）</strong>，联合 <code>P0 BI-12L + P1</code> 开放域修复率达 <strong><code>95.0%</code>（38/40）</strong>、删字 <strong><code>0</code></strong>、负样本误改 <strong><code>0.00%</code>（0/20）</strong>、旧版 <code>v13+v14</code> 零回归（<code>29/31</code>），<code>KEEP p50 22 ms</code> / <code>POLISH p50 107 ms</code>。</li>
+              <li><strong>零泄露合成、训练与净室评测管线</strong>：随仓合入可复现的 v15 合成、DPO 训练与 Gate-5 评测工具链，并完成基于变更 span 的语音相似度校验、全量 37 条 Gate-5 探针防泄漏保护及含英文/数字的负样本严格回归检测。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.38.0</span>
                 <span class="release-date">2026-12-11</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.38.0" target="_blank" rel="noopener">GitHub ↗</a>
@@ -855,21 +879,6 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
             <ul class="release-list">
               <li><strong>守护进程稳定性</strong>：忽略 <code>SIGPIPE</code> 彻底根治语音子进程管道关闭导致的静默退出。</li>
               <li><strong>禁用 App Nap 延迟抖动</strong>：声明 <code>NSAppSleepDisabled</code>，消除 macOS 后台降频引起的 200–562 ms 偶发按键卡顿。</li>
-            </ul>
-          </article>
-
-          <article class="release-card">
-            <div class="release-head">
-              <div class="release-meta">
-                <span class="release-tag">v0.19.0</span>
-                <span class="release-date">2026-11-29</span>
-              </div>
-              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.19.0" target="_blank" rel="noopener">GitHub ↗</a>
-            </div>
-            <h3>100% 本地离线 MLX <code>Qwen3-ASR</code> 双语语音输入正式亮相</h3>
-            <ul class="release-list">
-              <li><strong>原生端侧语音引擎</strong>：复用 <code>mlx-rs</code> Metal 运行时实现按住说话实时流式预览，零第三方动态库、音频绝不上传云端。</li>
-              <li><strong>独立隔离进程 + 内存自动归还</strong>：通过 <code>--voice-worker</code> 子进程运行推理，空闲 2 分钟自动退出并 100% 归还系统统一内存。</li>
             </ul>
           </article>
         </div>
