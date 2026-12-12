@@ -358,7 +358,7 @@ struct ChimeSettingsView: View {
                 }
 
                 Picker("候选栏排列方向", selection: $config.candidate_layout) {
-                    Text("横排单行（按下键 ↓ 可展开 5×5 面板）").tag("horizontal")
+                    Text("横排单行（按 ↓ 或翻页键可展开 5×5 面板）").tag("horizontal")
                     Text("竖排列表").tag("vertical")
                 }
                 Stepper("每页候选词数量：\(config.page_size) 个", value: $config.page_size, in: 3...9)

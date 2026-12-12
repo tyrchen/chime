@@ -2412,6 +2412,9 @@ impl ChimeEngine {
             }
             VirtualKey::PageDown if total > page_size => {
                 self.sessions[idx].user_touched_candidates = true;
+                if !grid {
+                    self.sessions[idx].grid_expanded = true;
+                }
                 let next_page =
                     ((self.sessions[idx].selected_global_idx / page_size) + 1) * page_size;
                 self.sessions[idx].selected_global_idx =
@@ -2420,6 +2423,9 @@ impl ChimeEngine {
             }
             VirtualKey::PageUp if total > page_size => {
                 self.sessions[idx].user_touched_candidates = true;
+                if !grid {
+                    self.sessions[idx].grid_expanded = true;
+                }
                 let cur_page = self.sessions[idx].selected_global_idx / page_size;
                 self.sessions[idx].selected_global_idx = cur_page.saturating_sub(1) * page_size;
                 return Some(self.build_snapshot(idx, true, String::new()));
@@ -2436,12 +2442,18 @@ impl ChimeEngine {
             || (self.config.comma_period_paging && ch == b',');
         if is_next_page_key && total > page_size {
             self.sessions[idx].user_touched_candidates = true;
+            if !grid {
+                self.sessions[idx].grid_expanded = true;
+            }
             let next_page = ((self.sessions[idx].selected_global_idx / page_size) + 1) * page_size;
             self.sessions[idx].selected_global_idx = if next_page < total { next_page } else { 0 };
             return Some(self.build_snapshot(idx, true, String::new()));
         }
         if is_prev_page_key && total > page_size {
             self.sessions[idx].user_touched_candidates = true;
+            if !grid {
+                self.sessions[idx].grid_expanded = true;
+            }
             let cur_page = self.sessions[idx].selected_global_idx / page_size;
             self.sessions[idx].selected_global_idx = cur_page.saturating_sub(1) * page_size;
             return Some(self.build_snapshot(idx, true, String::new()));
