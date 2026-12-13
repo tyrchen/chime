@@ -1155,9 +1155,10 @@ fn is_safe_semantic_repair_edit(draft: &str, repaired: &str) -> bool {
     let clean_draft = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
     let draft_sub = count_dedup_substantive_chars(&clean_draft);
     let rep_sub = count_dedup_substantive_chars(repaired);
-    // Allow legitimate character-count compression when long Chinese numerals (e.g.
-    // `三千五百六十八` -> `3568`) convert to compact Arabic digits (`clade:RFC-112`).
-    let numeric_slack = chime_rewrite::count_zh_numeral_chars(&clean_draft) / 2;
+    // Allow legitimate character-count compression strictly for verified Chinese-to-Arabic numeric
+    // conversions (`三千五百六十八` -> `3568`), never granting extra slack for unrelated deletions
+    // (`clade:RFC-112`).
+    let numeric_slack = chime_rewrite::verified_numeric_compression_slack(&clean_draft, repaired);
     // Without a repair cue, allow small cleanups/ITN/polish, but NEVER silently drop a whole
     // clause!
     rep_sub + 5 + numeric_slack >= draft_sub && rep_sub <= draft_sub + 4

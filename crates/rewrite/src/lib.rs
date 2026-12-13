@@ -28,8 +28,8 @@ pub use model::{
     RewriteTokenizer, SamplingConfig, VoiceRepairDecision,
 };
 pub use numeric_guard::{
-    contains_candidate_spoken_chinese_number, count_zh_numeral_chars, is_zh_numeral_char,
-    verify_and_repair_numeric_fidelity,
+    contains_candidate_spoken_chinese_number, is_zh_numeral_char,
+    verified_numeric_compression_slack, verify_and_repair_numeric_fidelity,
 };
 pub use prompt::{
     FollowUpTurn, REWRITE_SYSTEM_PROMPT, SELECTION_INTENT_INSTRUCTION,

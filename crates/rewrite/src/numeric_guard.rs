@@ -68,11 +68,54 @@ const fn zh_digit_value(ch: char) -> Option<u8> {
     }
 }
 
-/// Counts Chinese numeral characters in `text` (used to size length-compression slack when
-/// long Chinese numerals such as `三千五百六十八` legitimately compress to `3568`).
+/// Computes the exact character-count compression slack attributable strictly to verified
+/// Chinese-to-Arabic numeric conversions between `draft` and `repaired` (`clade:RFC-112`).
+///
+/// Unrelated clause deletions never gain extra slack when Chinese numerals were left unconverted.
 #[must_use]
-pub fn count_zh_numeral_chars(text: &str) -> usize {
-    text.chars().filter(|&c| is_zh_numeral_char(c)).count()
+pub fn verified_numeric_compression_slack(draft: &str, repaired: &str) -> usize {
+    if draft == repaired || !repaired.bytes().any(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    let src: Vec<char> = draft.chars().collect();
+    let dst: Vec<char> = repaired.chars().collect();
+    let ops = diff_char_blocks(&src, &dst);
+    let mut slack = 0usize;
+    for op in ops {
+        if let DiffOp::Replace(i1, i2, j1, j2) = op {
+            if touches_external_numeric_boundary(&src, i1, i2, &dst, j1, j2) {
+                continue;
+            }
+            let before: String = src[i1..i2].iter().collect();
+            let after: String = dst[j1..j2].iter().collect();
+            if parse_zh_number(before.trim()).is_some()
+                && parse_arabic_number(after.trim()).is_some()
+            {
+                let before_len = i2.saturating_sub(i1);
+                let after_len = j2.saturating_sub(j1);
+                slack = slack.saturating_add(before_len.saturating_sub(after_len));
+            }
+        }
+    }
+    slack
+}
+
+const fn is_boundary_numeric_char(ch: char) -> bool {
+    (is_zh_numeral_char(ch) && !matches!(ch, '万' | '亿')) || ch.is_ascii_digit()
+}
+
+fn touches_external_numeric_boundary(
+    src: &[char],
+    i1: usize,
+    i2: usize,
+    dst: &[char],
+    j1: usize,
+    j2: usize,
+) -> bool {
+    (i1 > 0 && is_boundary_numeric_char(src[i1 - 1]))
+        || (i2 < src.len() && is_boundary_numeric_char(src[i2]))
+        || (j1 > 0 && is_boundary_numeric_char(dst[j1 - 1]))
+        || (j2 < dst.len() && is_boundary_numeric_char(dst[j2]))
 }
 
 /// Fast `< 0.01 ms` read-only gate for `should_skip_pass2_high_confidence` (`clade:RFC-112`):
@@ -289,52 +332,74 @@ fn parse_zh_cardinal_int(chars: &[char]) -> Option<(u128, Option<char>)> {
     if chars.is_empty() {
         return None;
     }
+    // Split hierarchically on `亿` first so ascending compound quantities like `一万二千亿`
+    // (`(一万二千) * 10^8 = 1_200_000_000_000`) evaluate accurately rather than summing `万` and
+    // `亿` independently.
+    if let Some(yi_pos) = chars.iter().position(|&c| c == '亿') {
+        if chars[yi_pos + 1..].contains(&'亿') || yi_pos == 0 {
+            return None;
+        }
+        let (high_val, _) = parse_zh_under_yi(&chars[..yi_pos])?;
+        let mut total = high_val.checked_mul(100_000_000u128)?;
+        let tail = &chars[yi_pos + 1..];
+        if tail.is_empty() {
+            return Some((total, Some('亿')));
+        }
+        // Colloquial shorthand after `亿` without `零`: `两亿三` -> 230_000_000.
+        if tail.len() == 1
+            && let Some(d) = zh_digit_value(tail[0])
+            && d > 0
+        {
+            total = total.checked_add(u128::from(d).checked_mul(10_000_000u128)?)?;
+            return Some((total, Some('亿')));
+        }
+        let clean_tail = if matches!(tail.first(), Some('零' | '〇')) {
+            &tail[1..]
+        } else {
+            tail
+        };
+        if !clean_tail.is_empty() {
+            let (low_val, _) = parse_zh_under_yi(clean_tail)?;
+            total = total.checked_add(low_val)?;
+        }
+        return Some((total, None));
+    }
+    parse_zh_under_yi(chars)
+}
+
+fn parse_zh_under_yi(chars: &[char]) -> Option<(u128, Option<char>)> {
+    if chars.is_empty() || chars.contains(&'亿') {
+        return None;
+    }
     let mut total: u128 = 0;
     let mut seg_start = 0usize;
-    let mut last_big_unit: Option<char> = None;
+    let mut saw_wan = false;
     let mut preferred_unit: Option<char> = None;
 
     for (i, &ch) in chars.iter().enumerate() {
-        if ch == '亿' || ch == '万' {
-            let mult = if ch == '亿' {
-                100_000_000u128
-            } else {
-                10_000u128
-            };
-            if ch == '亿' && last_big_unit == Some('亿') {
+        if ch == '万' {
+            if saw_wan || i == seg_start {
                 return None;
             }
-            let seg = &chars[seg_start..i];
-            let (sec_val, _) = if seg.is_empty() {
-                return None;
-            } else {
-                parse_zh_section_under_10000(seg)?
-            };
-            total = total.checked_add(sec_val.checked_mul(mult)?)?;
+            let (sec_val, _) = parse_zh_section_under_10000(&chars[seg_start..i])?;
+            total = total.checked_add(sec_val.checked_mul(10_000u128)?)?;
             seg_start = i + 1;
-            last_big_unit = Some(ch);
-            preferred_unit = Some(ch);
+            saw_wan = true;
+            preferred_unit = Some('万');
         }
     }
 
     let tail = &chars[seg_start..];
     if !tail.is_empty() {
-        // Colloquial shorthand after `万`/`亿` without `零`: `三万五` -> 35_000, `两亿三` ->
-        // 230_000_000.
-        if tail.len() == 1
+        // Colloquial shorthand after `万` without `零`: `三万五` -> 35_000.
+        if saw_wan
+            && tail.len() == 1
             && let Some(d) = zh_digit_value(tail[0])
             && d > 0
-            && let Some(big) = last_big_unit
         {
-            let implied = if big == '亿' {
-                10_000_000u128
-            } else {
-                1_000u128
-            };
-            total = total.checked_add(u128::from(d).checked_mul(implied)?)?;
+            total = total.checked_add(u128::from(d).checked_mul(1_000u128)?)?;
             return Some((total, preferred_unit));
         }
-        // Strip single leading `零` before tail section (`一万零三十五`).
         let clean_tail = if matches!(tail.first(), Some('零' | '〇')) {
             &tail[1..]
         } else {
@@ -343,8 +408,6 @@ fn parse_zh_cardinal_int(chars: &[char]) -> Option<(u128, Option<char>)> {
         if !clean_tail.is_empty() {
             let (tail_val, _) = parse_zh_section_under_10000(clean_tail)?;
             total = total.checked_add(tail_val)?;
-            // Mixed high + low sections (`一万零三十五`) should format as plain integer unless
-            // the trailing digits are exact multiples of 1000 (e.g. `三万五`).
             preferred_unit = None;
         }
     }
@@ -717,7 +780,12 @@ pub fn verify_and_repair_numeric_fidelity(draft: &str, polished: &str) -> String
             DiffOp::Replace(i1, i2, j1, j2) => {
                 let before: String = a[i1..i2].iter().collect();
                 let after: String = b[j1..j2].iter().collect();
-                if let Some(repaired) = repair_numeric_span(&before, &after) {
+                // Skip partial/mixed numeric boundaries (e.g. `一百零5元 -> 105元` where the shared
+                // trailing `5` lies outside the diff block) so we never corrupt mixed-script
+                // digits.
+                if !touches_external_numeric_boundary(&a, i1, i2, &b, j1, j2)
+                    && let Some(repaired) = repair_numeric_span(&before, &after)
+                {
                     if repaired != after {
                         changed = true;
                     }
@@ -882,6 +950,33 @@ mod tests {
         assert_eq!(
             verify_and_repair_numeric_fidelity("现在遇到了一格温题。", "现在遇到了一个问题。"),
             "现在遇到了一个问题。"
+        );
+    }
+
+    #[test]
+    fn preserves_mixed_script_digits_and_ascending_wan_yi_units() {
+        // Mixed Chinese/Arabic input (`一百零5元 -> 105元`) must NEVER corrupt to `1005元`.
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("金额是一百零5元。", "金额是105元。"),
+            "金额是105元。"
+        );
+        // Ascending `万` before `亿` (`一万二千亿 = 1_200_000_000_000`) must parse hierarchically.
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("预算为一万二千亿元。", "预算为1200000000000元。"),
+            "预算为1200000000000元。"
+        );
+        // Verified compression slack is 0 when numerals were left untouched and exact when
+        // converted.
+        assert_eq!(
+            verified_numeric_compression_slack(
+                "验证码是七三九四八二，请保留完整日志。",
+                "验证码是七三九四八二。"
+            ),
+            0
+        );
+        assert_eq!(
+            verified_numeric_compression_slack("一共三千五百六十八条记录。", "一共3568条记录。"),
+            3
         );
     }
 }
