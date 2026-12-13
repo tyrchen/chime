@@ -78,15 +78,19 @@ impl PhoneticMemoryIndex {
         I: IntoIterator<Item = &'a str>,
     {
         let mut idx = Self::default();
-        let mut seen = HashSet::new();
+        let mut seen_cjk = HashSet::new();
+        let mut seen_bilingual: HashMap<String, usize> = HashMap::new();
         for (rank, raw) in terms.into_iter().enumerate() {
             let surf = raw.trim();
-            if surf.is_empty() || !seen.insert(surf.to_string()) {
+            if surf.is_empty() {
                 continue;
             }
             let chars: Vec<char> = surf.chars().collect();
             let len = chars.len();
             if (2..=6).contains(&len) && chars.iter().all(|&c| is_cjk_han(c)) {
+                if !seen_cjk.insert(surf.to_string()) {
+                    continue;
+                }
                 let per_char_opts: Vec<Vec<String>> =
                     chars.iter().map(|&c| char_fuzzy_syllables(c)).collect();
                 if per_char_opts.iter().any(Vec::is_empty) {
@@ -117,7 +121,20 @@ impl PhoneticMemoryIndex {
             } else if surf.chars().any(|c| c.is_ascii_alphanumeric())
                 && let Some(be) = build_bilingual_entry(surf, rank)
             {
-                idx.bilingual_entries.push(be);
+                if let Some(&existing_idx) = seen_bilingual.get(&be.compact_lower) {
+                    // Canonical casing preservation (`clade:RFC-119`): if a lowercase terminal/path
+                    // token (`mailflow`, `chime`) entered before its canonical capitalized form
+                    // (`Mailflow`, `Chime`, `PyTorch`), upgrade the indexed surface in place.
+                    if ascii_casing_score(&be.surface)
+                        > ascii_casing_score(&idx.bilingual_entries[existing_idx].surface)
+                    {
+                        idx.bilingual_entries[existing_idx].surface = be.surface;
+                    }
+                } else {
+                    let bidx = idx.bilingual_entries.len();
+                    seen_bilingual.insert(be.compact_lower.clone(), bidx);
+                    idx.bilingual_entries.push(be);
+                }
             }
         }
         idx
@@ -368,10 +385,35 @@ impl PhoneticMemoryIndex {
         text: &str,
         en_dict: Option<&CompiledDict>,
     ) -> String {
+        self.apply_english_oov_entity_repairs_inner(text, en_dict, true)
+    }
+
+    /// Strict OOV-only variant used by large domain `.imepack` dictionaries (`tech-developer`) so
+    /// 3,000+ technical terms rescue clear ASR OOV slips (`PITOTCH -> PyTorch`, `gitup -> GitHub`)
+    /// without ever touching any real English word present in `en_dict` (`clade:RFC-119`).
+    #[must_use]
+    pub fn apply_strict_english_oov_repairs(
+        &self,
+        text: &str,
+        en_dict: Option<&CompiledDict>,
+    ) -> String {
+        self.apply_english_oov_entity_repairs_inner(text, en_dict, false)
+    }
+
+    fn apply_english_oov_entity_repairs_inner(
+        &self,
+        text: &str,
+        en_dict: Option<&CompiledDict>,
+        allow_cjk_embedded_rare: bool,
+    ) -> String {
         if self.bilingual_entries.is_empty() {
             return text.to_string();
         }
-        let cjk_translit_fixed = self.apply_cjk_translit_entity_repairs(text);
+        let cjk_translit_fixed = if allow_cjk_embedded_rare {
+            self.apply_cjk_translit_entity_repairs(text)
+        } else {
+            text.to_string()
+        };
         if !cjk_translit_fixed.bytes().any(|b| b.is_ascii_alphabetic()) {
             return cjk_translit_fixed;
         }
@@ -415,10 +457,16 @@ impl PhoneticMemoryIndex {
                 // directly inside Chinese speech and matching an exact consonant skeleton
                 // (`skel_dist == 0`, `char_dist <= 2`) of a personal entity (`Fluor`, `Cilia`).
                 let is_oov = en_lp.is_none_or(|lp| lp < -11.5);
-                let is_cjk_embedded_rare = cjk_embedded && en_lp.is_some_and(|lp| lp < -8.5);
+                let is_cjk_embedded_rare =
+                    allow_cjk_embedded_rare && cjk_embedded && en_lp.is_some_and(|lp| lp < -8.5);
                 if (is_oov || is_cjk_embedded_rare)
                     && let Some(replacement) = self.find_best_english_oov_entity(&lower, !is_oov)
                     && replacement != tok
+                    // Never downgrade an already capitalized entity (`Mailflow`, `Chime`,
+                    // `PyTorch`) to a plain lowercase terminal/path variant (`mailflow`, `chime`)
+                    // (`clade:RFC-119`, flight-recorder #2750 / #2532).
+                    && !(replacement.eq_ignore_ascii_case(tok)
+                        && ascii_casing_score(tok) > ascii_casing_score(replacement))
                 {
                     out.push_str(replacement);
                     changed = true;
@@ -802,6 +850,29 @@ fn is_one_dropped_syllable_match(short_syls: &[&str], long_syls: &[String]) -> b
         }
     }
     si == k
+}
+
+fn ascii_casing_score(surface: &str) -> u8 {
+    let mut upper = 0usize;
+    let mut lower = 0usize;
+    let mut internal_upper = false;
+    for (idx, b) in surface.bytes().enumerate() {
+        if b.is_ascii_uppercase() {
+            upper += 1;
+            if idx > 0 {
+                internal_upper = true;
+            }
+        } else if b.is_ascii_lowercase() {
+            lower += 1;
+        }
+    }
+    if upper == 0 {
+        1
+    } else if internal_upper || (upper >= 2 && lower == 0) {
+        3
+    } else {
+        2
+    }
 }
 
 fn build_bilingual_entry(surface: &str, rank: usize) -> Option<BilingualEntry> {
@@ -1284,12 +1355,28 @@ impl DraftBilingualContext {
         if !entry.alpha_raw.is_empty() && entry.alpha_raw.len() <= 2 {
             let lead = entry.alpha_raw.as_bytes()[0] as char;
             let has_digits = !entry.digit_syls.is_empty();
+            let entry_digits: String = entry
+                .compact_lower
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect();
             for (w, _) in &self.ascii_words {
                 let w_has_digit = w.bytes().any(|b| b.is_ascii_digit());
                 if has_digits {
-                    if w_has_digit
-                        && w.starts_with(&entry.alpha_raw)
-                        && w.len() <= entry.compact_lower.len() + 1
+                    if !w_has_digit {
+                        continue;
+                    }
+                    // Strict alpha-prefix & digit-structure parity (`clade:RFC-119`, #2536/#2746):
+                    // `H100` (`alpha="h"`, `digits="100"`) matches `h100`/`h800`, NEVER unrelated
+                    // words whose spoken trailing version number turns into `hiq5` (`alpha="hiq"`,
+                    // `digits="5"`).
+                    let w_alpha: String = w.chars().filter(char::is_ascii_alphabetic).collect();
+                    let w_digits: String = w.chars().filter(char::is_ascii_digit).collect();
+                    if w_alpha == entry.alpha_raw
+                        && (w_digits == entry_digits
+                            || (!w_digits.is_empty()
+                                && w_digits.len() == entry_digits.len()
+                                && ascii_edit_distance(&w_digits, &entry_digits) <= 1))
                     {
                         return Some(1);
                     }
@@ -1593,13 +1680,20 @@ fn expand_keys(
 #[derive(Default)]
 pub struct PackDictRag {
     dicts: Vec<CompiledDict>,
+    /// Bilingual phonetic memory extracted zero-copy from mounted technical/domain `.imepack`
+    /// cartridges (e.g. 3,500+ English & CJK terms from `tech-developer.imepack`)
+    /// (`clade:RFC-119`).
+    domain_memory: PhoneticMemoryIndex,
+    /// Top high-priority technical hotwords seeded into Pass-1 `HotwordBiasTrie`.
+    hotword_seed_terms: Vec<String>,
 }
 
 impl std::fmt::Debug for PackDictRag {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PackDictRag")
             .field("dicts_len", &self.dicts.len())
-            .finish()
+            .field("domain_hotwords_len", &self.hotword_seed_terms.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -1618,22 +1712,71 @@ struct PackSpanMatch {
 }
 
 impl PackDictRag {
-    /// Opens all readable `.imedict` pack files via zero-copy `mmap`.
+    /// Opens all readable `.imedict` pack files via zero-copy `mmap` and builds a lightweight
+    /// bilingual phonetic index over mounted domain/technical `.imepack` cartridges
+    /// (`clade:RFC-119`).
     #[must_use]
     pub fn from_paths<P: AsRef<Path>>(paths: &[P]) -> Self {
         let mut dicts = Vec::with_capacity(paths.len());
+        let mut domain_terms: Vec<String> = Vec::new();
+        let mut hotword_seed_terms: Vec<String> = Vec::new();
         for p in paths {
             if let Ok(d) = CompiledDict::open_mmap(p.as_ref()) {
+                // Index English and short technical CJK terms from domain packs (like
+                // `tech-developer.imepack`) without scanning massive classical poetry corpora.
+                if d.english_count() > 0 && d.english_count() <= 20_000 {
+                    for en in d.english_entries() {
+                        if hotword_seed_terms.len() < 256
+                            && en.surface.len() >= 3
+                            && !hotword_seed_terms
+                                .iter()
+                                .any(|t| t.eq_ignore_ascii_case(&en.surface))
+                        {
+                            hotword_seed_terms.push(en.surface.clone());
+                        }
+                        domain_terms.push(en.surface);
+                    }
+                    if d.word_record_count() <= 20_000 {
+                        for cjk in d.tech_cjk_entries(2, 5, 4_000) {
+                            domain_terms.push(cjk.surface);
+                        }
+                    }
+                }
                 dicts.push(d);
             }
         }
-        Self { dicts }
+        let domain_memory =
+            PhoneticMemoryIndex::from_terms(domain_terms.iter().map(String::as_str));
+        Self {
+            dicts,
+            domain_memory,
+            hotword_seed_terms,
+        }
     }
 
     /// Returns `true` when no `.imepack` dictionaries are mounted.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.dicts.is_empty()
+    }
+
+    /// Top high-priority technical hotwords extracted from mounted `.imepack` cartridges for
+    /// Pass-1 `HotwordBiasTrie` decoding-time biasing (`clade:RFC-119`).
+    #[must_use]
+    pub fn hotword_seed_terms(&self) -> &[String] {
+        &self.hotword_seed_terms
+    }
+
+    /// Repairs clear English OOV ASR slips (`PITOTCH -> PyTorch`, `gitup -> GitHub`,
+    /// `Hiku -> Haiku`) against mounted domain `.imepack` dictionaries without ever altering
+    /// ordinary English words present in `en_dict` (`clade:RFC-119`).
+    #[must_use]
+    pub fn apply_domain_oov_repairs(&self, text: &str, en_dict: Option<&CompiledDict>) -> String {
+        if self.domain_memory.is_empty() {
+            return text.to_string();
+        }
+        self.domain_memory
+            .apply_strict_english_oov_repairs(text, en_dict)
     }
 
     fn find_pack_span_matches(
@@ -1787,6 +1930,19 @@ impl PackDictRag {
                 if results.len() >= max_hits {
                     results.truncate(max_hits);
                     return results;
+                }
+            }
+        }
+        // Bilingual domain/technical `.imepack` retrieval (`tech-developer.imepack`,
+        // `clade:RFC-119`): surface phonetically matching CS/AI English & short CJK entities.
+        if results.len() < max_hits && !self.domain_memory.is_empty() {
+            let remaining = max_hits - results.len();
+            for hit in self.domain_memory.retrieve_for_draft(draft, remaining) {
+                if seen.insert(hit.clone()) {
+                    results.push(hit);
+                    if results.len() >= max_hits {
+                        break;
+                    }
                 }
             }
         }
@@ -2324,5 +2480,90 @@ mod tests {
                 .apply_english_oov_entity_repairs("另外，Phlour应用还没有注册到Cilera里面。", None),
             "另外，Fluor应用还没有注册到Cilia里面。"
         );
+    }
+
+    #[test]
+    fn rfc119_preserves_canonical_casing_and_blocks_h100_hijack() {
+        // Flight-recorder #2750 / #2532: lowercase terminal/path terms (`mailflow`, `chime`)
+        // MUST NEVER downgrade already capitalized entities (`Mailflow`, `Chime`).
+        let lower_only = PhoneticMemoryIndex::from_terms(["mailflow", "chime"]);
+        assert_eq!(
+            lower_only.apply_english_oov_entity_repairs("我们看一下Mailflow和Chime的状态。", None),
+            "我们看一下Mailflow和Chime的状态。"
+        );
+
+        // When both lowercase and canonical capitalized forms appear, canonical casing wins
+        // regardless of insertion order.
+        let merged =
+            PhoneticMemoryIndex::from_terms(["mailflow", "Mailflow", "pytorch", "PyTorch"]);
+        assert_eq!(
+            merged.apply_english_oov_entity_repairs("帮我看看mailflow和pytorch。", None),
+            "帮我看看Mailflow和PyTorch。"
+        );
+
+        // Flight-recorder #2536 / #2746: `H100` in memory must NOT match `HiQ五.5` or `Hiku五点五`,
+        // while still matching genuine `H100` / `H800` / `H一百`.
+        let gpu_idx = PhoneticMemoryIndex::from_terms(["H100", "A100", "Haiku"]);
+        let hiq_hits = gpu_idx.retrieve_for_draft("使用LLM的地方，它可以使用HiQ五.5。", 6);
+        assert!(
+            !hiq_hits.iter().any(|t| t == "H100"),
+            "H100 must not hijack HiQ五.5: {hiq_hits:?}"
+        );
+        let h100_hits = gpu_idx.retrieve_for_draft("这台机器是H一百的显卡", 6);
+        assert!(
+            h100_hits.iter().any(|t| t == "H100"),
+            "H一百 should still recall H100: {h100_hits:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn rfc119_pack_dict_rag_indexes_bilingual_tech_pack_entries() {
+        let mut lex = chime_lexicon::Lexicon::new();
+        lex.insert_english_term("PyTorch", -2.90, true);
+        lex.insert_english_term("Haiku", -2.95, true);
+        lex.insert_english_term("GitHub", -2.85, true);
+        lex.insert_english_term("vLLM", -3.00, true);
+        lex.insert_english_term("favicon", -3.10, true);
+        assert!(lex.insert_pinyin_word("零拷贝", "ling kao bei", -3.10, true));
+
+        let mut en_base = chime_lexicon::Lexicon::new();
+        en_base.insert_english_term("social", -5.5, false);
+        en_base.insert_english_term("github", -6.0, true);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pack_path = dir.path().join("tech.imedict");
+        let en_path = dir.path().join("core.imedict");
+        chime_lexicon::CompiledDictBuilder::from_lexicon(&lex)
+            .write_to_file(&pack_path)
+            .expect("write tech pack");
+        chime_lexicon::CompiledDictBuilder::from_lexicon(&en_base)
+            .write_to_file(&en_path)
+            .expect("write en base");
+
+        let rag = PackDictRag::from_paths(&[&pack_path]);
+        let en_dict = CompiledDict::open_mmap(&en_path).expect("open en base");
+
+        // Top hotword seeds expose tech terms for Pass-1 HotwordBiasTrie.
+        assert!(rag.hotword_seed_terms().iter().any(|t| t == "PyTorch"));
+        assert!(rag.hotword_seed_terms().iter().any(|t| t == "Haiku"));
+
+        // Bilingual RAG retrieves English & short CJK tech slips.
+        let hits = rag.retrieve_for_draft("我用PITOTCH和Hiku测试了零靠背和gitup。", 8);
+        assert!(hits.iter().any(|t| t == "PyTorch"), "hits={hits:?}");
+        assert!(hits.iter().any(|t| t == "Haiku"), "hits={hits:?}");
+        assert!(hits.iter().any(|t| t == "零拷贝"), "hits={hits:?}");
+        assert!(hits.iter().any(|t| t == "GitHub"), "hits={hits:?}");
+
+        // Strict OOV repair fixes `PITOTCH -> PyTorch`, `gitup -> GitHub`, `Hiku -> Haiku`
+        // without touching common English word `social`.
+        let fixed = rag.apply_domain_oov_repairs(
+            "PITOTCH和Hiku在gitup上做一个很轻的social应用。",
+            Some(&en_dict),
+        );
+        assert!(fixed.contains("PyTorch"), "fixed={fixed}");
+        assert!(fixed.contains("Haiku"), "fixed={fixed}");
+        assert!(fixed.contains("GitHub"), "fixed={fixed}");
+        assert!(fixed.contains("social"), "fixed={fixed}");
     }
 }

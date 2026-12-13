@@ -842,9 +842,12 @@ fn finalize_pass2_text(utt: &ActiveUtterance, rag_hits: &[String], raw: &str) ->
     let en_oov_fixed = utt
         .phonetic_memory
         .apply_english_oov_entity_repairs(&dropped_syl_fixed, utt.en_dict.as_deref());
+    let domain_oov_fixed = utt
+        .pack_rag
+        .apply_domain_oov_repairs(&en_oov_fixed, utt.en_dict.as_deref());
     let spell_fixed = match utt.en_dict.as_deref() {
-        Some(dict) => repair_doubled_letter_english_typos(&en_oov_fixed, dict, rag_hits),
-        None => en_oov_fixed,
+        Some(dict) => repair_doubled_letter_english_typos(&domain_oov_fixed, dict, rag_hits),
+        None => domain_oov_fixed,
     };
     let itn_fixed = crate::postprocess::normalize_bilingual_technical_itn(&spell_fixed);
     normalize_script_punctuation_and_spacing(&itn_fixed)
@@ -1383,21 +1386,39 @@ fn resolve_prepolished_prefix(
     }
 }
 
-fn collect_unified_ctx(
-    rag_hits: &[String],
-    system_prompt: &str,
-    intra_entities: &[String],
-) -> Vec<String> {
+/// Collects verified Pass-2 `[CTX]` terms strictly from phonetically retrieved RAG hits and
+/// intra-utterance entities (`clade:RFC-119`). Unfiltered `system_prompt` screen terms are already
+/// indexed at top priority inside `PhoneticMemoryIndex` and must NOT be dumped unconditionally into
+/// `[CTX]`, preventing unrelated terminal terms (`H100`, `ttys017`) from hijacking Pass-2 polish.
+fn collect_pass2_ctx(rag_hits: &[String], intra_entities: &[String]) -> Vec<String> {
     let mut ctx: Vec<String> = Vec::with_capacity(14);
     for term in rag_hits
         .iter()
         .map(String::as_str)
         .chain(intra_entities.iter().map(String::as_str))
-        .chain(
-            system_prompt
-                .trim_start_matches("terms:")
-                .split([',', '，', ';', '\n']),
-        )
+    {
+        let clean = term.trim();
+        if !clean.is_empty() && !ctx.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
+            ctx.push(clean.to_string());
+            if ctx.len() >= 14 {
+                break;
+            }
+        }
+    }
+    ctx
+}
+
+/// Collects read-only protection terms for `BI-12L` host LM rescue (never triggers replacement,
+/// only prevents `BI-12L` from rewriting already-valid personal/screen entities).
+fn collect_protect_terms(
+    rag_hits: &[String],
+    system_prompt: &str,
+    intra_entities: &[String],
+) -> Vec<String> {
+    let mut ctx = collect_pass2_ctx(rag_hits, intra_entities);
+    for term in system_prompt
+        .trim_start_matches("terms:")
+        .split([',', '，', ';', '\n'])
     {
         let clean = term.trim();
         if !clean.is_empty() && !ctx.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
@@ -1510,7 +1531,7 @@ fn try_unified_polish_pass2(
         .as_deref()
         .filter(|h| !h.trim().is_empty());
     let intra_entities: &[String] = lm_rescue.map_or(&[], |r| r.intra_entities.as_slice());
-    let unified_ctx = collect_unified_ctx(rag_hits, &utt.system_prompt, intra_entities);
+    let unified_ctx = collect_pass2_ctx(rag_hits, intra_entities);
     let lm_anomalous = lm_rescue.is_some_and(|r| {
         !r.anomalous_spans.is_empty() || r.max_span_nll >= LM_ANOMALY_SKIP_GATE_NLL
     });
@@ -1907,9 +1928,11 @@ fn try_edit_tagger_pass2(
 }
 
 fn retrieve_pass2_rag_hits(utt: &ActiveUtterance, draft: &str) -> Vec<String> {
-    let mut rag_hits = utt.pack_rag.retrieve_for_draft(draft, 4);
-    for hit in utt.phonetic_memory.retrieve_for_draft(draft, 6) {
-        if !rag_hits.contains(&hit) && rag_hits.len() < 8 {
+    // Prioritize verified personal memory first, then supplement with mounted `.imepack`
+    // domain/technical & poetry phonetic hits (`clade:RFC-119`).
+    let mut rag_hits = utt.phonetic_memory.retrieve_for_draft(draft, 6);
+    for hit in utt.pack_rag.retrieve_for_draft(draft, 6) {
+        if !rag_hits.iter().any(|t| t.eq_ignore_ascii_case(&hit)) && rag_hits.len() < 10 {
             rag_hits.push(hit);
         }
     }
@@ -2182,7 +2205,7 @@ impl ActiveUtterance {
                 continue;
             }
             let rag_hits = retrieve_pass2_rag_hits(self, sent);
-            let ctx = collect_unified_ctx(&rag_hits, &self.system_prompt, &[]);
+            let ctx = collect_pass2_ctx(&rag_hits, &[]);
             let sent_owned = sent.clone();
             let hist_owned = self.history_context.clone();
             let prepolish_ref = Arc::clone(&self.prepolish);
@@ -2631,7 +2654,7 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
                                     if draft.is_empty() {
                                         String::new()
                                     } else {
-                                        let protect_terms = collect_unified_ctx(
+                                        let protect_terms = collect_protect_terms(
                                             &retrieve_pass2_rag_hits(utt, draft),
                                             &utt.system_prompt,
                                             &[],
@@ -3032,6 +3055,13 @@ fn finish_two_pass_deliver<W: io::Write>(
                 terms.push(clean.to_string());
             }
         }
+        // Seed top mounted domain `.imepack` technical hotwords (`PyTorch`, `vLLM`, `Haiku`,
+        // `GitHub`, `Kubernetes`, …) behind personal entities (`clade:RFC-119`).
+        for t in utt.pack_rag.hotword_seed_terms() {
+            if !terms.iter().any(|e| e.eq_ignore_ascii_case(t)) {
+                terms.push(t.clone());
+            }
+        }
         terms
     } else {
         Vec::new()
@@ -3079,7 +3109,7 @@ fn finish_two_pass_deliver<W: io::Write>(
             }
             // Host-resident `BI-12L` surprisal gate & phonetically-constrained homophone rescue
             // (`clade:RFC-99` P0, `0 MB` extra memory).
-            let protect_terms = collect_unified_ctx(
+            let protect_terms = collect_protect_terms(
                 &retrieve_pass2_rag_hits(utt, &draft),
                 &utt.system_prompt,
                 &[],
@@ -3196,7 +3226,7 @@ fn finish_single_pass<W: io::Write>(
                 &utt.join_with_prefix(body),
                 pipeline.pass1_postprocess_style(),
             );
-            let protect_terms = collect_unified_ctx(
+            let protect_terms = collect_protect_terms(
                 &retrieve_pass2_rag_hits(utt, &combined_raw),
                 &utt.system_prompt,
                 &[],

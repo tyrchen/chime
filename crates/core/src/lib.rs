@@ -653,6 +653,10 @@ impl ChimeEngine {
             counters: RuntimeCounters::default(),
         };
         engine.reload_assets();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ = engine.consolidate_personal_entities(now_secs, false);
         Ok(engine)
     }
 
@@ -1059,6 +1063,18 @@ impl ChimeEngine {
     /// Returns an error message string if reloading from `SQLite` fails.
     pub fn reload_user_habits(&mut self) -> Result<(), String> {
         self.user_store.reload_from_db().map_err(|e| e.to_string())
+    }
+
+    /// Runs local daily proper-noun consolidation across verified personal habits, manual repairs,
+    /// negative feedback, and cross-app affinity (`clade:RFC-119`), persisting into
+    /// `consolidated_entities` and refreshing RAM caches (`< 30 ms`).
+    pub fn consolidate_personal_entities(
+        &mut self,
+        now_secs: u64,
+        force: bool,
+    ) -> chime_lexicon::EntityConsolidationReport {
+        self.user_store
+            .consolidate_entities_with_lexicon(Some(&self.lexicon), now_secs, force)
     }
 
     /// Allocates a lightweight `session_id`, evicting the oldest session if over

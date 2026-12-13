@@ -214,19 +214,18 @@ def clean_markdown_to_paragraphs(md_text: str) -> list[str]:
 
 
 def prepare_tech_pack(dist_dir: Path) -> None:
-    dist_dir.mkdir(parents=True, exist_ok=True)
-    lex_lines = []
-    for surf, py, lp, is_tech in PUBLIC_TECH_TERMS:
-        lex_lines.append(f"{surf}\t{py}\t{lp:.3f}\t{'1' if is_tech else '0'}")
-    for eng, lp in PUBLIC_TECH_ENGLISH:
-        lex_lines.append(f"EN\t{eng}\t{lp:.3f}\t1")
+    from tech_lexicon_builder import write_tech_lexicon_tsv
 
-    (dist_dir / "tech_pack_lexicon.tsv").write_text("\n".join(lex_lines) + "\n", encoding="utf-8")
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    zh_n, en_n = write_tech_lexicon_tsv(dist_dir / "tech_pack_lexicon.tsv")
     (dist_dir / "tech_lora_corpus.txt").write_text(
         "\n".join(PUBLIC_TECH_CORPUS_SEED * 25) + "\n",
         encoding="utf-8",
     )
-    print(f"[tech-developer] Wrote {len(lex_lines)} lexical entries to {dist_dir / 'tech_pack_lexicon.tsv'}")
+    print(
+        f"[tech-developer] Wrote {zh_n} CJK + {en_n} EN = {zh_n + en_n} curated lexical entries "
+        f"to {dist_dir / 'tech_pack_lexicon.tsv'}"
+    )
 
 
 def prepare_private_personal(posts_root: Path, private_out_dir: Path) -> None:

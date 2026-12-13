@@ -337,6 +337,20 @@ enum Commands {
         #[arg(long)]
         dump_train_features: Option<PathBuf>,
     },
+    /// Runs local daily proper-noun consolidation on a `user_store.db` database and prints the top
+    /// distilled personal entities (`clade:RFC-119`).
+    ConsolidateEntities {
+        /// Path to `user_store.db` (defaults to `~/Library/Application
+        /// Support/Chime/user_store.db`).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Number of top distilled entities to print.
+        #[arg(long, default_value_t = 40)]
+        top: usize,
+        /// Force re-consolidation even if already run within the past 24 hours.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -731,6 +745,59 @@ fn main() -> Result<()> {
         }
         Commands::Eval { dict, pack, neural } => {
             run_golden_eval(&mut stdout, dict.as_deref(), &pack, neural.as_deref())?;
+        }
+        Commands::ConsolidateEntities { db, top, force } => {
+            let db_path = db.unwrap_or_else(|| {
+                let home = std::env::var("HOME").unwrap_or_default();
+                PathBuf::from(home).join("Library/Application Support/Chime/user_store.db")
+            });
+            let t0 = Instant::now();
+            let mut store = chime_lexicon::UserStore::open_sqlite(&db_path)
+                .with_context(|| format!("failed to open {}", db_path.display()))?;
+            let mut lex = Lexicon::new();
+            let core_dict_candidates = [
+                PathBuf::from("dist/Chime.app/Contents/Resources/core.imedict"),
+                PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                    .join("Library/Input Methods/Chime.app/Contents/Resources/core.imedict"),
+            ];
+            let mut has_lex = false;
+            for cand in &core_dict_candidates {
+                if cand.is_file()
+                    && let Ok(d) = CompiledDict::open_mmap(cand)
+                {
+                    lex.mount_compiled_dict(d);
+                    has_lex = true;
+                    break;
+                }
+            }
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let rep =
+                store.consolidate_entities_with_lexicon(has_lex.then_some(&lex), now_secs, force);
+            writeln!(
+                stdout,
+                "Consolidated {} in {:.1} ms (ran={}, active={}, suppressed={}, filtered_noise={})",
+                db_path.display(),
+                t0.elapsed().as_secs_f64() * 1000.0,
+                rep.ran,
+                rep.active_entities,
+                rep.suppressed_entities,
+                rep.filtered_noise
+            )?;
+            for (idx, ent) in store.consolidated_entities().iter().take(top).enumerate() {
+                writeln!(
+                    stdout,
+                    "  {:>3}. {:<20} kind={:<5} conf={:>5.2} ev={:<4} sess={:<3} src=0x{:02x}",
+                    idx + 1,
+                    ent.canonical,
+                    ent.entity_kind,
+                    ent.confidence,
+                    ent.evidence_count,
+                    ent.session_count,
+                    ent.source_mask
+                )?;
+            }
         }
         Commands::Bench {
             tsv,

@@ -169,6 +169,7 @@ bool chime_voice_inprocess_set_cpu_mode(bool use_cpu);
 void chime_voice_inprocess_destroy(ChimeInProcessVoiceHandle *handle);
 
 uint32_t chime_engine_valid_next_pinyin_keys(ChimeEngineHandle *engine, uint64_t session_id);
+uint32_t chime_engine_consolidate_entities(ChimeEngineHandle *engine, bool force);
 int32_t chime_rewrite_worker_main(void);
 int32_t chime_rewrite_worker_main_with_timeout(uint64_t idle_timeout_secs);
 int32_t chime_classify_selection_intent(

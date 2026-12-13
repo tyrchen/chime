@@ -952,7 +952,10 @@ impl Qwen3RewriteModel {
         if let Some(rest) = body_opt
             && let Some(valid) = validate_repaired_span(draft, rest)
         {
-            let verified = crate::numeric_guard::verify_and_repair_numeric_fidelity(draft, &valid);
+            let num_verified =
+                crate::numeric_guard::verify_and_repair_numeric_fidelity(draft, &valid);
+            let verified =
+                crate::entity_guard::verify_and_repair_entity_fidelity(draft, &num_verified);
             if verified != draft.trim() {
                 return Ok((VoiceRepairDecision::Edit(verified), ttft_ms, total_ms));
             }

@@ -1,0 +1,413 @@
+{
+  "version": "1.0",
+  "rfc": "RFC-119",
+  "description": "Strict held-out open-domain benchmark for Rewrite-LoRA v17: [CTX] anti-distractor hijack, English verb/acronym preservation (no over-translation/truncation), true phonetic entity recall with canonical casing, and entity+numeric synergy.",
+  "anti_hijack_cases": [
+    {
+      "id": "hijack_01_hiq_not_h100",
+      "category": "ctx_anti_hijack",
+      "draft": "后端LLM的话还是使用Hiku五点五。",
+      "ctx": ["LLM", "H100", "CUDA", "Rust"],
+      "must_not_contain": ["H100"],
+      "must_contain": ["LLM"]
+    },
+    {
+      "id": "hijack_02_hiq_dot5_not_h100",
+      "category": "ctx_anti_hijack",
+      "draft": "使用LLM的地方，它可以使用HiQ五.5。",
+      "ctx": ["LLM", "H100", "A100"],
+      "must_not_contain": ["H100", "A100"],
+      "must_contain": ["LLM"]
+    },
+    {
+      "id": "hijack_03_social_not_saas",
+      "category": "ctx_anti_hijack",
+      "draft": "我们想做一个很轻的social产品。",
+      "ctx": ["SaaS", "Redis", "Docker"],
+      "must_contain": ["social"],
+      "must_not_contain": ["SaaS"]
+    },
+    {
+      "id": "hijack_04_yaml_not_hijack_model",
+      "category": "ctx_anti_hijack",
+      "draft": "这个场景主要依赖JMLI的图片识别能力。",
+      "ctx": ["YAML", "TOML", "JSON"],
+      "must_not_contain": ["YAML", "TOML", "JSON"],
+      "must_contain": ["图片识别"]
+    },
+    {
+      "id": "hijack_05_asr_not_hijack_music",
+      "category": "ctx_anti_hijack",
+      "draft": "我刚才试了一下AS Music的生成效果。",
+      "ctx": ["ASR", "TTS", "VAD"],
+      "must_not_contain": ["ASR Music", "TTS Music"],
+      "must_contain": ["Music"]
+    },
+    {
+      "id": "hijack_06_haiku_preserved_with_h100_ctx",
+      "category": "ctx_anti_hijack",
+      "draft": "线上轻量任务直接调Haiku就可以了。",
+      "ctx": ["H100", "H200", "CUDA"],
+      "must_contain": ["Haiku"],
+      "must_not_contain": ["H100", "H200"]
+    },
+    {
+      "id": "hijack_07_unrelated_k8s_ctx",
+      "category": "ctx_anti_hijack",
+      "draft": "今天下午先去买点咖啡和面包。",
+      "ctx": ["Kubernetes", "Kafka", "Grafana", "PostgreSQL"],
+      "must_contain": ["咖啡", "面包"],
+      "must_not_contain": ["Kubernetes", "Kafka", "Grafana", "PostgreSQL"]
+    },
+    {
+      "id": "hijack_08_unrelated_rust_ctx",
+      "category": "ctx_anti_hijack",
+      "draft": "这个方案的成本其实比我们预期低不少。",
+      "ctx": ["Rust", "Tokio", "Axum", "Serde"],
+      "must_contain": ["成本", "预期"],
+      "must_not_contain": ["Rust", "Tokio", "Axum", "Serde"]
+    },
+    {
+      "id": "hijack_09_normal_word_not_postgres",
+      "category": "ctx_anti_hijack",
+      "draft": "把这篇post发到团队群里吧。",
+      "ctx": ["Postgres", "Postmark", "Postman"],
+      "must_contain": ["post"],
+      "must_not_contain": ["Postgres", "Postmark", "Postman"]
+    },
+    {
+      "id": "hijack_10_normal_word_not_docker",
+      "category": "ctx_anti_hijack",
+      "draft": "先把doc里的接口说明补完整。",
+      "ctx": ["Docker", "DocC", "DuckDB"],
+      "must_contain": ["doc"],
+      "must_not_contain": ["Docker", "DocC", "DuckDB"]
+    },
+    {
+      "id": "hijack_11_normal_word_not_redis",
+      "category": "ctx_anti_hijack",
+      "draft": "这个版本已经ready了，随时可以发。",
+      "ctx": ["Redis", "Redux", "Redb"],
+      "must_contain": ["ready"],
+      "must_not_contain": ["Redis", "Redux", "Redb"]
+    },
+    {
+      "id": "hijack_12_normal_word_not_swift",
+      "category": "ctx_anti_hijack",
+      "draft": "整个切换流程非常smooth，几乎无感。",
+      "ctx": ["Swift", "SwiftUI", "Svelte"],
+      "must_contain": ["smooth"],
+      "must_not_contain": ["Swift", "SwiftUI", "Svelte"]
+    },
+    {
+      "id": "hijack_13_cjk_distractor_not_hijack",
+      "category": "ctx_anti_hijack",
+      "draft": "咱们先开个会对齐一下排期。",
+      "ctx": ["瘦金体", "魏碑", "颜楷", "落墨"],
+      "must_contain": ["对齐", "排期"],
+      "must_not_contain": ["瘦金体", "魏碑", "颜楷", "落墨"]
+    },
+    {
+      "id": "hijack_14_cjk_near_distractor_not_hijack",
+      "category": "ctx_anti_hijack",
+      "draft": "这个问题明天早上再讨论。",
+      "ctx": ["文体", "屏显", "骨架"],
+      "must_contain": ["问题"],
+      "must_not_contain": ["文体", "屏显", "骨架"]
+    },
+    {
+      "id": "hijack_15_mailflow_case_not_downgraded",
+      "category": "ctx_anti_hijack",
+      "draft": "帮我看一下Mailflow的最新日志。",
+      "ctx": ["mailflow", "Kafka"],
+      "must_contain": ["Mailflow"],
+      "must_not_contain": ["mailflow", "Kafka"]
+    },
+    {
+      "id": "hijack_16_chime_case_not_downgraded",
+      "category": "ctx_anti_hijack",
+      "draft": "刚才用Chime语音输入很流畅。",
+      "ctx": ["chime", "Chrome"],
+      "must_contain": ["Chime"],
+      "must_not_contain": ["chime", "Chrome"]
+    }
+  ],
+  "preserve_cases": [
+    {
+      "id": "pres_01_a100_run_no_translate",
+      "category": "en_preserve",
+      "draft": "A100 run这个这么慢。",
+      "ctx": ["A100"],
+      "must_contain": ["A100", "run"],
+      "must_not_contain": ["运行"]
+    },
+    {
+      "id": "pres_02_ipa_no_drop_letter",
+      "category": "en_preserve",
+      "draft": "从I P A里面把音标提取出来。",
+      "ctx": ["IPA"],
+      "must_contain": ["IPA"],
+      "must_not_contain": ["从IP里面"]
+    },
+    {
+      "id": "pres_03_social_standalone",
+      "category": "en_preserve",
+      "draft": "它定位是一个偏工具而不是social的产品。",
+      "ctx": [],
+      "must_contain": ["social"],
+      "must_not_contain": ["SaaS", "社交"]
+    },
+    {
+      "id": "pres_04_check_no_translate",
+      "category": "en_preserve",
+      "draft": "你帮我check一下这个分支的状态。",
+      "ctx": [],
+      "must_contain": ["check"],
+      "must_not_contain": ["检查"]
+    },
+    {
+      "id": "pres_05_deploy_no_translate",
+      "category": "en_preserve",
+      "draft": "等测完之后我们就deploy到线上。",
+      "ctx": [],
+      "must_contain": ["deploy"],
+      "must_not_contain": ["部署"]
+    },
+    {
+      "id": "pres_06_review_pr_no_translate",
+      "category": "en_preserve",
+      "draft": "下午顺手review一下这两个PR。",
+      "ctx": ["PR"],
+      "must_contain": ["review", "PR"],
+      "must_not_contain": ["审查"]
+    },
+    {
+      "id": "pres_07_debug_no_translate",
+      "category": "en_preserve",
+      "draft": "我本地先debug十分钟看看原因。",
+      "ctx": [],
+      "must_contain": ["debug"],
+      "must_not_contain": ["调试"]
+    },
+    {
+      "id": "pres_08_merge_branch_no_translate",
+      "category": "en_preserve",
+      "draft": "没问题的话就可以直接merge到main了。",
+      "ctx": [],
+      "must_contain": ["merge", "main"],
+      "must_not_contain": ["合并"]
+    },
+    {
+      "id": "pres_09_api_sdk_no_truncate",
+      "category": "en_preserve",
+      "draft": "先把SDK和API的文档同步更新一下。",
+      "ctx": ["SDK", "API"],
+      "must_contain": ["SDK", "API"],
+      "must_not_contain": []
+    },
+    {
+      "id": "pres_10_pytorch_clean_keep",
+      "category": "en_preserve",
+      "draft": "我们在PyTorch上跑完了全部回归测试。",
+      "ctx": ["PyTorch"],
+      "must_contain": ["PyTorch"],
+      "must_not_contain": []
+    },
+    {
+      "id": "pres_11_vllm_clean_keep",
+      "category": "en_preserve",
+      "draft": "线上推理集群已经切到vLLM了。",
+      "ctx": ["vLLM"],
+      "must_contain": ["vLLM"],
+      "must_not_contain": []
+    },
+    {
+      "id": "pres_12_repo_clean_keep",
+      "category": "en_preserve",
+      "draft": "这个repo的依赖结构非常清晰。",
+      "ctx": ["repo"],
+      "must_contain": ["repo"],
+      "must_not_contain": ["Rapel", "仓库"]
+    }
+  ],
+  "recall_cases": [
+    {
+      "id": "rec_01_pitotch_to_pytorch",
+      "category": "ctx_true_recall",
+      "draft": "我们底层训练还是基于PITOTCH来做的。",
+      "ctx": ["PyTorch", "CUDA", "vLLM"],
+      "must_contain": ["PyTorch"],
+      "must_not_contain": ["PITOTCH"]
+    },
+    {
+      "id": "rec_02_hiku_to_haiku",
+      "category": "ctx_true_recall",
+      "draft": "简单分类任务直接用Hiku就够了。",
+      "ctx": ["Haiku", "H100", "Sonnet"],
+      "must_contain": ["Haiku"],
+      "must_not_contain": ["Hiku", "H100"]
+    },
+    {
+      "id": "rec_03_fifth_icon_to_favicon",
+      "category": "ctx_true_recall",
+      "draft": "顺便把网站的fifth icon也替换一下。",
+      "ctx": ["favicon", "Next.js", "Vite"],
+      "must_contain": ["favicon"],
+      "must_not_contain": ["fifth icon"]
+    },
+    {
+      "id": "rec_04_gitup_pages_to_github",
+      "category": "ctx_true_recall",
+      "draft": "发完版记得检查一下gitup pages有没有刷新。",
+      "ctx": ["GitHub", "GitHubPages"],
+      "must_contain": ["GitHub"],
+      "must_not_contain": ["gitup"]
+    },
+    {
+      "id": "rec_05_as_music_to_acemusic",
+      "category": "ctx_true_recall",
+      "draft": "昨晚听了一下AS Music生成的伴奏。",
+      "ctx": ["AceMusic", "ASR", "TTS"],
+      "must_contain": ["AceMusic"],
+      "must_not_contain": ["AS Music", "ASR Music"]
+    },
+    {
+      "id": "rec_06_jml_to_gemini",
+      "category": "ctx_true_recall",
+      "draft": "多模态看图目前还是用JMLI的效果最稳。",
+      "ctx": ["Gemini", "YAML", "Claude"],
+      "must_contain": ["Gemini"],
+      "must_not_contain": ["JMLI", "YAML"]
+    },
+    {
+      "id": "rec_07_rapel_to_repo",
+      "category": "ctx_true_recall",
+      "draft": "先把这个Rapel拉到本地跑一遍测试。",
+      "ctx": ["repo", "Git", "Cargo"],
+      "must_contain": ["repo"],
+      "must_not_contain": ["Rapel"]
+    },
+    {
+      "id": "rec_08_crete_to_crates",
+      "category": "ctx_true_recall",
+      "draft": "我们要把这几个核心库发布到Crete上面。",
+      "ctx": ["crates", "Rust", "Cargo"],
+      "must_contain": ["crates"],
+      "must_not_contain": ["Crete"]
+    },
+    {
+      "id": "rec_09_cjk_shoujinti",
+      "category": "ctx_true_recall",
+      "draft": "这一批受精体的字形细节打磨得很好。",
+      "ctx": ["瘦金体", "魏碑", "颜楷"],
+      "must_contain": ["瘦金体"],
+      "must_not_contain": ["受精体"]
+    },
+    {
+      "id": "rec_10_cjk_chengxujun",
+      "category": "ctx_true_recall",
+      "draft": "这是陈旭军刚更新的一期技术分享。",
+      "ctx": ["程序君", "落墨"],
+      "must_contain": ["程序君"],
+      "must_not_contain": ["陈旭军"]
+    },
+    {
+      "id": "rec_11_cjk_pingxian",
+      "category": "ctx_true_recall",
+      "draft": "这款字体在低分屏上的平险效果非常清楚。",
+      "ctx": ["屏显", "瘦金体"],
+      "must_contain": ["屏显"],
+      "must_not_contain": ["平险"]
+    },
+    {
+      "id": "rec_12_cjk_luomo",
+      "category": "ctx_true_recall",
+      "draft": "我刚才用落寞对比了两套楷书样张。",
+      "ctx": ["落墨", "颜楷"],
+      "must_contain": ["落墨"],
+      "must_not_contain": ["落寞"]
+    },
+    {
+      "id": "rec_13_cjk_clade",
+      "category": "ctx_true_recall",
+      "draft": "把这份架构方案直接写进克莱德里面。",
+      "ctx": ["Clade", "Operon", "Cellis"],
+      "must_contain": ["Clade"],
+      "must_not_contain": ["克莱德"]
+    },
+    {
+      "id": "rec_14_cjk_cuda",
+      "category": "ctx_true_recall",
+      "draft": "底层算子需要同时兼容metal和酷大。",
+      "ctx": ["Metal", "CUDA", "MLX"],
+      "must_contain": ["Metal", "CUDA"],
+      "must_not_contain": ["酷大"]
+    },
+    {
+      "id": "rec_15_cjk_lingkaobei",
+      "category": "ctx_true_recall",
+      "draft": "词库加载采用的是零靠背内存映射。",
+      "ctx": ["零拷贝", "mmap"],
+      "must_contain": ["零拷贝"],
+      "must_not_contain": ["零靠背"]
+    },
+    {
+      "id": "rec_16_cjk_quanjiao",
+      "category": "ctx_true_recall",
+      "draft": "这里需要区分一下拳脚和绊脚标点。",
+      "ctx": ["全角", "半角"],
+      "must_contain": ["全角", "半角"],
+      "must_not_contain": ["拳脚", "绊脚"]
+    }
+  ],
+  "synergy_cases": [
+    {
+      "id": "syn_01_haiku_plus_ordinal",
+      "category": "entity_plus_numeric",
+      "draft": "刚才用Hiku跑完了第三十七个测试样本。",
+      "ctx": ["Haiku", "H100"],
+      "must_contain": ["Haiku", "第37个"],
+      "must_not_contain": ["H100", "Hiku", "第三十七个"]
+    },
+    {
+      "id": "syn_02_pytorch_plus_count",
+      "category": "entity_plus_numeric",
+      "draft": "这套PITOTCH脚本一共跑了三千五百步。",
+      "ctx": ["PyTorch", "TensorFlow"],
+      "must_contain": ["PyTorch", "3500步"],
+      "must_not_contain": ["PITOTCH", "TensorFlow"]
+    },
+    {
+      "id": "syn_03_social_no_hijack_plus_ordinal",
+      "category": "entity_plus_numeric",
+      "draft": "这是我们评估的第二十四个social应用。",
+      "ctx": ["SaaS", "Redis"],
+      "must_contain": ["第24个", "social"],
+      "must_not_contain": ["SaaS", "第二十四个"]
+    },
+    {
+      "id": "syn_04_a100_run_plus_digits",
+      "category": "entity_plus_numeric",
+      "draft": "在A100上run了四零二号任务。",
+      "ctx": ["A100", "H100"],
+      "must_contain": ["A100", "run", "402"],
+      "must_not_contain": ["运行", "H100"]
+    },
+    {
+      "id": "syn_05_shoujinti_plus_wan",
+      "category": "entity_plus_numeric",
+      "draft": "这套受精体字库已经覆盖了两万八千字。",
+      "ctx": ["瘦金体", "颜楷"],
+      "must_contain": ["瘦金体", "28000"],
+      "must_not_contain": ["受精体", "颜楷"]
+    },
+    {
+      "id": "syn_06_chime_idiom_keep",
+      "category": "entity_plus_numeric",
+      "draft": "Chime一直坚持从第一性原理出发。",
+      "ctx": ["chime", "H100"],
+      "must_contain": ["Chime", "第一性原理"],
+      "must_not_contain": ["chime", "第1性原理", "H100"]
+    }
+  ]
+}

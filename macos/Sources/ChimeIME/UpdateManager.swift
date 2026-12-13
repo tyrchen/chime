@@ -180,17 +180,20 @@ public final class ChimeUpdateManager: ObservableObject {
         self.installedBaseModelVersion = Self.readInstalledBaseModelVersion()
     }
 
-    /// Starts the non-intrusive 24-hour background update check scheduler (respects `auto_check_updates`).
+    /// Starts the non-intrusive 24-hour background update check scheduler (respects `auto_check_updates`)
+    /// and local offline daily proper-noun consolidation (`clade:RFC-119`).
     public func startBackgroundScheduler() {
         guard periodicTimer == nil else { return }
 
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(8))
+            _ = ChimeEngineBridge.shared.consolidatePersonalEntities(force: false)
             await self?.runScheduledCheckIfDue()
         }
 
         periodicTimer = Timer.scheduledTimer(withTimeInterval: 21_600, repeats: true) { [weak self] _ in
             Task { @MainActor in
+                _ = ChimeEngineBridge.shared.consolidatePersonalEntities(force: false)
                 await self?.runScheduledCheckIfDue()
             }
         }

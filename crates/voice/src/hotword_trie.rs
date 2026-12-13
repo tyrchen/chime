@@ -40,7 +40,7 @@ impl Default for HotwordTrieConfig {
             enabled,
             max_bias: 2.0,
             first_token_scale: 0.30,
-            max_terms: 512,
+            max_terms: 768,
         }
     }
 }

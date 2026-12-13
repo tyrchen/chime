@@ -25,8 +25,10 @@ pub use crate::{
         parse_scel_bytes, parse_tsv_dict,
     },
     user_store::{
-        TypingSample, UserHabit, UserStore, UserSyncAppAffinity, UserSyncBigram, UserSyncHabit,
-        UserSyncImportReport, UserSyncNegativeFeedback, UserSyncSnapshot,
+        ConsolidatedEntity, ENTITY_CONSOLIDATION_INTERVAL_SECS, ENTITY_CONSOLIDATION_VERSION,
+        EntityConsolidationReport, TypingSample, UserHabit, UserStore, UserSyncAppAffinity,
+        UserSyncBigram, UserSyncHabit, UserSyncImportReport, UserSyncNegativeFeedback,
+        UserSyncSnapshot,
     },
 };
 

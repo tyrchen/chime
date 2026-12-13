@@ -58,24 +58,26 @@ impl ChimeEngine {
         {
             terms = extract_surrounding_entities(&self.lexicon, rolling, 8);
         }
+        terms.retain(|t| !self.user_store.is_suppressed_entity(t));
         let app_live_entities = self.active_live_entities_for_app(app_id);
         for ent in &app_live_entities {
             if terms.len() >= 10 {
                 break;
             }
-            if !terms.iter().any(|t| t.eq_ignore_ascii_case(ent)) {
+            if !self.user_store.is_suppressed_entity(ent)
+                && !terms.iter().any(|t| t.eq_ignore_ascii_case(ent))
+            {
                 terms.push(ent.clone());
             }
         }
         let live_entities = self.active_live_entities();
 
-        // 2. Unified Lifetime Bilingual Personal Memory (`memory:` line): prioritize RAM-only live
-        //    screen/clipboard & 1-correction entities at the very front, followed by up to 450
-        //    high-information personal entities across BOTH CJK (2..=6 chars) AND
-        //    ASCII/alphanumeric/mixed terms (`Fn`, `4-bit`, `Qwen3`, `worktree`, `Hydrogen`,
-        //    `瘦金体`, `基座`). `--voice-worker` keeps this line completely out of Pass 1 (zero
-        //    prompt bloat / hijack) and indexes it into `PhoneticMemoryIndex` in `< 0.5 ms` for
-        //    unified Pass 1 -> Pass 2 phonetic RAG.
+        // 2. Unified Lifetime Bilingual Personal Memory (`memory:` line): prioritize verified
+        //    daily-consolidated personal entities (`consolidated_entities`, `clade:RFC-119`) and
+        //    RAM-only live screen/clipboard & 1-correction entities at the very front, followed by
+        //    high-information lifetime habits across BOTH CJK (2..=6 chars) AND
+        //    ASCII/alphanumeric/mixed terms. Explicitly excludes suppressed/corrected-away slips.
+        let consolidated = self.user_store.top_consolidated_entities(450);
         let raw_entities = self.user_store.all_lifetime_personal_entities(1400);
         let weight_by_lower: HashMap<String, f32> = raw_entities
             .iter()
@@ -83,6 +85,9 @@ impl ChimeEngine {
             .collect();
         let mut memory_scored: Vec<(f32, String)> = Vec::new();
         for (surface, weight) in raw_entities {
+            if self.user_store.is_suppressed_entity(&surface) {
+                continue;
+            }
             let char_cnt = surface.chars().count();
             let is_cjk = (2..=6).contains(&char_cnt)
                 && surface
@@ -145,21 +150,21 @@ impl ChimeEngine {
         }
         memory_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let mut memory_terms: Vec<String> = Vec::with_capacity(450);
+        let mut memory_ascii_idx: HashMap<String, usize> = HashMap::new();
         for ent in live_entities {
-            if !memory_terms.iter().any(|t| t.eq_ignore_ascii_case(&ent)) {
-                memory_terms.push(ent);
-                if memory_terms.len() >= 450 {
-                    break;
-                }
+            if !self.user_store.is_suppressed_entity(&ent) {
+                push_canonical_entity(&mut memory_terms, &mut memory_ascii_idx, ent, 450);
+            }
+        }
+        for (surface, _) in consolidated {
+            if !self.user_store.is_suppressed_entity(&surface)
+                && is_high_information_entity(&self.lexicon, &surface)
+            {
+                push_canonical_entity(&mut memory_terms, &mut memory_ascii_idx, surface, 450);
             }
         }
         for (_, surface) in memory_scored {
-            if !memory_terms.contains(&surface) {
-                memory_terms.push(surface);
-                if memory_terms.len() >= 450 {
-                    break;
-                }
-            }
+            push_canonical_entity(&mut memory_terms, &mut memory_ascii_idx, surface, 450);
         }
 
         // Line 1: strictly compact high-surprisal pre-speech terms for Pass 1.
@@ -522,6 +527,164 @@ impl ChimeEngine {
 /// surprisal worthy of ASR context biasing.
 const COMMON_TWO_CHAR_LOG_PROB: f32 = -4.25;
 
+/// Returns a preference rank for canonical ASCII casing (`clade:RFC-119`):
+/// mixed/camel/all-caps (`PyTorch`, `vLLM`, `CUDA`) > title-case (`Mailflow`, `Chime`) >
+/// all-lowercase (`mailflow`, `chime`).
+fn ascii_casing_score(surface: &str) -> u8 {
+    let mut upper = 0usize;
+    let mut lower = 0usize;
+    let mut internal_upper = false;
+    for (idx, b) in surface.bytes().enumerate() {
+        if b.is_ascii_uppercase() {
+            upper += 1;
+            if idx > 0 {
+                internal_upper = true;
+            }
+        } else if b.is_ascii_lowercase() {
+            lower += 1;
+        }
+    }
+    if upper == 0 {
+        1
+    } else if internal_upper || (upper >= 2 && lower == 0) {
+        3
+    } else {
+        2
+    }
+}
+
+fn push_canonical_entity(
+    out: &mut Vec<String>,
+    ascii_idx: &mut HashMap<String, usize>,
+    surface: String,
+    cap: usize,
+) {
+    if surface.is_ascii() {
+        let key = surface.to_ascii_lowercase();
+        if let Some(&idx) = ascii_idx.get(&key) {
+            if ascii_casing_score(&surface) > ascii_casing_score(&out[idx]) {
+                out[idx] = surface;
+            }
+            return;
+        }
+        if out.len() < cap {
+            ascii_idx.insert(key, out.len());
+            out.push(surface);
+        }
+    } else if out.len() < cap && !out.contains(&surface) {
+        out.push(surface);
+    }
+}
+
+/// Filters terminal/shell/filesystem/git-hash noise and truncated terminal slices (`ttys017`,
+/// `e2cfe1790`, `out-root`, `icrobiome`, `Dec`, `esc`, `ctrl`) so they never crowd out real
+/// entities in the 14-slot RAG budget (`clade:RFC-119`).
+pub(crate) fn is_terminal_or_code_noise_token(lexicon: &Lexicon, tok: &str) -> bool {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // 1. TTY / PTY device names (`ttys017`, `ttys004`, `tty0`, `pts12`).
+    for prefix in ["ttys", "tty", "pts"] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    // 2. Git commit hashes & hex identifiers (`e2cfe1790`, `5ce0a9f6`): length >= 7, all lowercase
+    //    ASCII hex digits (with optional hyphens), containing both digits and a..=f.
+    let hex_body: String = trimmed.chars().filter(|&c| c != '-').collect();
+    if hex_body.len() >= 7
+        && hex_body
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && hex_body.bytes().any(|b| b.is_ascii_digit())
+        && hex_body.bytes().any(|b| (b'a'..=b'f').contains(&b))
+    {
+        return true;
+    }
+    // 3. Common terminal chrome, Unix paths, date abbreviations, and shell control keys.
+    if matches!(
+        lower.as_str(),
+        "esc"
+            | "ctrl"
+            | "cmd"
+            | "alt"
+            | "shift"
+            | "tab"
+            | "enter"
+            | "return"
+            | "stdin"
+            | "stdout"
+            | "stderr"
+            | "usr"
+            | "var"
+            | "tmp"
+            | "etc"
+            | "opt"
+            | "bin"
+            | "sbin"
+            | "jan"
+            | "feb"
+            | "mar"
+            | "apr"
+            | "may"
+            | "jun"
+            | "jul"
+            | "aug"
+            | "sep"
+            | "oct"
+            | "nov"
+            | "dec"
+            | "mon"
+            | "tue"
+            | "wed"
+            | "thu"
+            | "fri"
+            | "sat"
+            | "sun"
+            | "mycode"
+            | "projects"
+            | "users"
+            | "library"
+            | "permissions"
+            | "out-root"
+            | "null"
+            | "true"
+            | "false"
+            | "none"
+            | "undefined"
+            | "localhost"
+            | "tchen"
+    ) {
+        return true;
+    }
+    // 4. Truncated terminal-wrap word fragments (`icrobiome` missing leading `m` from
+    //    `microbiome`): all-lowercase alphabetic token (len >= 6) absent from `en_dict` whose
+    //    single-letter prefix completion is a real common English word (`log_prob > -10.5`).
+    if trimmed.len() >= 6
+        && trimmed.bytes().all(|b| b.is_ascii_lowercase())
+        && lexicon.lookup_english(&lower).is_none()
+    {
+        let mut buf = String::with_capacity(lower.len() + 1);
+        for lead in b'a'..=b'z' {
+            buf.clear();
+            buf.push(lead as char);
+            buf.push_str(&lower);
+            if lexicon
+                .lookup_english(&buf)
+                .is_some_and(|e| e.log_prob > -10.5)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_common_ascii_two_letter_stopword(s: &str) -> bool {
     matches!(
         s.to_ascii_lowercase().as_str(),
@@ -797,6 +960,9 @@ pub(crate) fn is_high_information_entity(lexicon: &Lexicon, surface: &str) -> bo
         if char_count == 2 && is_common_ascii_two_letter_stopword(trimmed) {
             return false;
         }
+        if is_terminal_or_code_noise_token(lexicon, trimmed) {
+            return false;
+        }
         if is_ordinary_english_prose_or_typo(lexicon, trimmed) {
             return false;
         }
@@ -888,6 +1054,7 @@ pub(crate) fn extract_surrounding_entities(
                 && (has_upper_or_digit || len >= 3)
                 && !is_common_ascii_two_letter_stopword(tok)
                 && !is_ui_chrome_stopword(tok)
+                && !is_terminal_or_code_noise_token(lexicon, tok)
                 && !is_ordinary_english_prose_or_typo(lexicon, tok)
                 && !crate::sanitize::is_sensitive_or_secret_text(tok)
             {
@@ -970,7 +1137,26 @@ pub(crate) fn extract_surrounding_entities(
         }
     }
 
-    let mut ranked: Vec<(String, f32)> = scores.into_iter().collect();
+    // Merge case-variant ASCII tokens (`mailflow` + `Mailflow` -> `Mailflow`) keeping the most
+    // canonical capitalization while summing their occurrence scores (`clade:RFC-119`).
+    let mut merged: HashMap<String, (String, f32)> = HashMap::with_capacity(scores.len());
+    for (tok, score) in scores {
+        if tok.is_ascii() {
+            let key = tok.to_ascii_lowercase();
+            merged
+                .entry(key)
+                .and_modify(|(best_surf, total)| {
+                    *total += score;
+                    if ascii_casing_score(&tok) > ascii_casing_score(best_surf) {
+                        best_surf.clone_from(&tok);
+                    }
+                })
+                .or_insert((tok, score));
+        } else {
+            merged.insert(tok.clone(), (tok, score));
+        }
+    }
+    let mut ranked: Vec<(String, f32)> = merged.into_values().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.into_iter().take(max_terms).map(|(t, _)| t).collect()
 }
@@ -2001,5 +2187,32 @@ mod tests {
         assert!(!pass1_line.contains("ClaudeHaiku"), "pass1={pass1_line}");
         assert!(mem_line.contains("OpenLibrary"), "mem={mem_line}");
         assert!(mem_line.contains("ClaudeHaiku"), "mem={mem_line}");
+    }
+
+    #[test]
+    fn rfc119_filters_terminal_noise_hashes_and_truncations_and_preserves_casing() {
+        let mut lex = Lexicon::new();
+        lex.insert_english_term("microbiome", -8.0, false);
+        let text =
+            "ttys017 ttys004 e2cfe1790 out-root esc ctrl Dec icrobiome mailflow Mailflow PyTorch";
+        let terms = extract_surrounding_entities(&lex, text, 12);
+        for noise in [
+            "ttys017",
+            "ttys004",
+            "e2cfe1790",
+            "out-root",
+            "esc",
+            "ctrl",
+            "Dec",
+            "icrobiome",
+            "mailflow",
+        ] {
+            assert!(
+                !terms.iter().any(|t| t == noise),
+                "noise token `{noise}` leaked into surrounding entities: {terms:?}"
+            );
+        }
+        assert!(terms.iter().any(|t| t == "Mailflow"), "terms={terms:?}");
+        assert!(terms.iter().any(|t| t == "PyTorch"), "terms={terms:?}");
     }
 }

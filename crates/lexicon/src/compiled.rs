@@ -651,6 +651,79 @@ impl CompiledDict {
         }
     }
 
+    /// Zero-copy scan returning all canonical English entries in this dictionary (`clade:RFC-119`),
+    /// sorted by descending `log_prob` so callers can prioritize high-frequency tech terms.
+    #[must_use]
+    pub fn english_entries(&self) -> Vec<WordEntry> {
+        let mut out = Vec::with_capacity(self.english_count);
+        for idx in 0..self.english_count {
+            let rec_off = self.english_off + idx * 16;
+            let entry = self.read_english_at(rec_off);
+            if !entry.surface.is_empty() {
+                out.push(entry);
+            }
+        }
+        out.sort_by(|a, b| {
+            b.log_prob
+                .total_cmp(&a.log_prob)
+                .then_with(|| a.surface.cmp(&b.surface))
+        });
+        out
+    }
+
+    /// Zero-copy scan returning deduplicated CJK entries flagged as technical domain terms within
+    /// `[min_chars, max_chars]` (`clade:RFC-119`), sorted by descending `log_prob`.
+    #[must_use]
+    pub fn tech_cjk_entries(
+        &self,
+        min_chars: usize,
+        max_chars: usize,
+        max_entries: usize,
+    ) -> Vec<WordEntry> {
+        if self.word_record_count == 0 || max_entries == 0 {
+            return Vec::new();
+        }
+        let buf = self.backing.as_ref();
+        let mut best: BTreeMap<&str, f32> = BTreeMap::new();
+        for idx in 0..self.word_record_count {
+            let off = self.word_records_off + idx * 12;
+            let flags = read_u16(buf, off + 6);
+            if (flags & 1) == 0 {
+                continue;
+            }
+            let str_off = read_u32(buf, off) as usize;
+            let str_len = usize::from(read_u16(buf, off + 4));
+            let surface = self.get_str(str_off, str_len);
+            let char_cnt = surface.chars().count();
+            if !(min_chars..=max_chars).contains(&char_cnt)
+                || !surface
+                    .chars()
+                    .all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+            {
+                continue;
+            }
+            let log_prob = read_f32(buf, off + 8);
+            best.entry(surface)
+                .and_modify(|lp| *lp = lp.max(log_prob))
+                .or_insert(log_prob);
+        }
+        let mut out: Vec<WordEntry> = best
+            .into_iter()
+            .map(|(surface, log_prob)| WordEntry {
+                surface: surface.to_string(),
+                log_prob,
+                is_tech_term: true,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.log_prob
+                .total_cmp(&a.log_prob)
+                .then_with(|| a.surface.cmp(&b.surface))
+        });
+        out.truncate(max_entries);
+        out
+    }
+
     fn read_english_at(&self, rec_off: usize) -> WordEntry {
         let buf = self.backing.as_ref();
         let flags = read_u16(buf, rec_off + 6);

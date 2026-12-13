@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod entity_guard;
 pub mod error;
 pub mod intent;
 pub mod model;
@@ -21,6 +22,7 @@ pub mod numeric_guard;
 pub mod prompt;
 pub mod worker;
 
+pub use entity_guard::verify_and_repair_entity_fidelity;
 pub use error::RewriteError;
 pub use intent::{SelectionIntent, classify_selection_intent};
 pub use model::{

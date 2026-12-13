@@ -1223,6 +1223,29 @@ pub unsafe extern "C" fn chime_engine_valid_next_pinyin_keys(
     eng.inner.valid_next_pinyin_keys(session_id)
 }
 
+/// Runs local daily proper-noun consolidation (no-op unless >= 24h elapsed or `force == true`,
+/// `clade:RFC-119`), returning the number of active verified personal entities.
+///
+/// # Safety
+///
+/// `engine` must be null or a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_engine_consolidate_entities(
+    engine: *mut ChimeEngineHandle,
+    force: bool,
+) -> u32 {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, 0, |eng| {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let rep = eng.consolidate_personal_entities(now_secs, force);
+            u32::try_from(rep.active_entities).unwrap_or(u32::MAX)
+        })
+    }
+}
+
 /// Runs the isolated offline MLX selection-rewrite worker (`Chime --rewrite-worker`, `DES-370
 /// §2.1`) in default resident mode (`idle_timeout_secs = 0`).
 #[unsafe(no_mangle)]

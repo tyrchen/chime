@@ -1119,6 +1119,14 @@ public final class ChimeEngineBridge {
         }
     }
 
+    /// Runs local daily proper-noun consolidation (100% offline, < 30 ms; no-op unless >= 24h
+    /// elapsed or `force == true`, `clade:RFC-119`).
+    @discardableResult
+    public func consolidatePersonalEntities(force: Bool = false) -> UInt32 {
+        guard let handle else { return 0 }
+        return chime_engine_consolidate_entities(handle, force)
+    }
+
     public func caretRect(for controllerKey: ObjectIdentifier) -> NSRect {
         liveCaretOrMouseRect(for: controllerKey)
     }
