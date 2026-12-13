@@ -469,6 +469,7 @@ impl LoraCapabilities {
     const HISTORY_CONTEXT: u8 = 1 << 2;
     const KEEP_EARLY_EXIT: u8 = 1 << 3;
     const OPEN_HOMOPHONE_RESCUE: u8 = 1 << 4;
+    const GENERAL_NUMERIC_ITN: u8 = 1 << 5;
 
     const fn from_config(cfg: &RewriteLoraConfig) -> Self {
         let mut bits = 0u8;
@@ -486,6 +487,9 @@ impl LoraCapabilities {
         }
         if cfg.supports_open_homophone_rescue {
             bits |= Self::OPEN_HOMOPHONE_RESCUE;
+        }
+        if cfg.supports_general_numeric_itn {
+            bits |= Self::GENERAL_NUMERIC_ITN;
         }
         Self(bits)
     }
@@ -514,6 +518,8 @@ struct RewriteLoraConfig {
     supports_keep_early_exit: bool,
     #[serde(default)]
     supports_open_homophone_rescue: bool,
+    #[serde(default)]
+    supports_general_numeric_itn: bool,
     #[serde(default)]
     keep_early_exit_margin: Option<f32>,
 }
@@ -765,8 +771,17 @@ impl Qwen3RewriteModel {
             .has(LoraCapabilities::OPEN_HOMOPHONE_RESCUE)
     }
 
+    /// Returns `true` when the loaded `rewrite_lora` (`v16+`) supports universal Chinese/bilingual
+    /// spoken-number ITN (`clade:RFC-112`).
+    #[must_use]
+    pub const fn supports_general_numeric_itn(&self) -> bool {
+        self.capabilities.has(LoraCapabilities::GENERAL_NUMERIC_ITN)
+    }
+
     fn effective_voice_polish_instruction(&self) -> &'static str {
-        if self.supports_open_homophone_rescue() {
+        if self.supports_general_numeric_itn() {
+            crate::prompt::VOICE_UNIFIED_POLISH_V16_INSTRUCTION
+        } else if self.supports_open_homophone_rescue() {
             crate::prompt::VOICE_UNIFIED_POLISH_V15_INSTRUCTION
         } else if self.supports_history_context() || self.supports_keep_early_exit() {
             crate::prompt::VOICE_UNIFIED_POLISH_V13_INSTRUCTION
@@ -936,9 +951,11 @@ impl Qwen3RewriteModel {
             .or_else(|| raw_trimmed.strip_prefix("POLISH："));
         if let Some(rest) = body_opt
             && let Some(valid) = validate_repaired_span(draft, rest)
-            && valid != draft.trim()
         {
-            return Ok((VoiceRepairDecision::Edit(valid), ttft_ms, total_ms));
+            let verified = crate::numeric_guard::verify_and_repair_numeric_fidelity(draft, &valid);
+            if verified != draft.trim() {
+                return Ok((VoiceRepairDecision::Edit(verified), ttft_ms, total_ms));
+            }
         }
         Ok((VoiceRepairDecision::Keep, ttft_ms, total_ms))
     }

@@ -145,6 +145,41 @@ Polish this speech recognition transcript into clean, natural written text.\nRul
      text>` if edited, `CANCEL` if aborting dictation, or `REPLACE:<cleaned prev>` if [PREV] is \
      given and [RAW] corrects [PREV].";
 
+/// Stage 2B Unified Speculative Voice Polish v16 instruction (`clade:RFC-112`): extends Rule 6
+/// from technical-only ITN to universal Chinese/bilingual spoken-number ITN (ordinals, digit-by-
+/// digit codes/IDs/rooms/years/phones, exact quantities, dates, times, prices, measurements,
+/// percentages, decimals, and `万/亿` units) while strictly preserving idioms, lexicalized terms
+/// (`第一性原理`, `第一时间`, `三言两语`, `十分`, `万一`), proper nouns, approximations (`两三个`,
+/// `十几个`), and casual singular `一/两`.
+///
+/// MUST remain byte-for-byte identical to
+/// `tools/gpu_synth_rewrite_v16.py::VOICE_UNIFIED_POLISH_V16_INSTRUCTION`.
+pub const VOICE_UNIFIED_POLISH_V16_INSTRUCTION: &str =
+    "\
+Polish this speech recognition transcript into clean, natural written text.\nRules:\n1. [HISTORY] \
+     is read-only prior session context for topic/terminology disambiguation—NEVER repeat, merge, \
+     or replace [HISTORY].\n2. Remove hesitation fillers (呃/嗯/啊/um/uh), stutters, and spoken \
+     false starts (including non-adjacent restarts) while preserving legitimate correlative \
+     structures.\n3. Preserve EVERY factual clause, option, question, and meaning—NEVER delete \
+     valid content.\n4. Apply spoken self-corrections (including short cues like 不/呃不 and \
+     character-disambiguation cues like 瓶口的瓶) cleanly.\n5. Use [HISTORY] and [CTX] to fix \
+     acoustically confusable spellings, acronyms, and cross-lingual homophones ONLY when \
+     supported by both phonetics and context; NEVER insert unrelated distractors. For obvious \
+     open-domain Chinese ASR homophone, tone-collapse, or swallowed-syllable errors that make no \
+     sense in context, restore the phonetically matching intended characters—NEVER delete \
+     suspicious characters to evade correction, and keep valid names, places, and natural \
+     expressions untouched.\n6. Apply universal Chinese/bilingual spoken-number & technical ITN: \
+     convert multi-digit/compound numbers & ordinals (e.g. 第三十七个->第37个, 第十二章->第12章, \
+     二十五个->25个, 三百五十块->350块), digit-by-digit strings/codes/rooms/years/phones (e.g. \
+     四零二->402, 五零四->504, 二零二六->2026), full dates/clock \
+     minutes/decimals/percentages/万亿 quantities (e.g. 12月12日, 8点15, 95.3%, 3.5万), and \
+     technical symbols/CLI/paths/URLs into Arabic numerals with exact arithmetic, while \
+     preserving casual single-char everyday numerals (e.g. 下午三点, 二号会议室, 第八个, 一个人, \
+     这两天), idioms, lexicalized terms (e.g. 第一性原理, 第一时间, 三言两语, 十分, 万一), proper \
+     nouns (e.g. 三亚, 九寨沟), and approximations (e.g. 两三个, 十几个).\n7. Output ONLY `KEEP` \
+     if [RAW] is already clean written text, `POLISH:<cleaned text>` if edited, `CANCEL` if \
+     aborting dictation, or `REPLACE:<cleaned prev>` if [PREV] is given and [RAW] corrects [PREV].";
+
 /// Formats the `[CTX]` / `[PREV]` / `[RAW]` payload for Stage 2B Unified Speculative Voice Polish.
 ///
 /// MUST remain byte-for-byte identical to

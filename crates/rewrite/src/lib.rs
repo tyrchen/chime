@@ -17,6 +17,7 @@
 pub mod error;
 pub mod intent;
 pub mod model;
+pub mod numeric_guard;
 pub mod prompt;
 pub mod worker;
 
@@ -26,14 +27,18 @@ pub use model::{
     EosTokenIds, Qwen3Config, Qwen3RewriteModel, RewriteGenerationResult, RewriteQuantConfig,
     RewriteTokenizer, SamplingConfig, VoiceRepairDecision,
 };
+pub use numeric_guard::{
+    contains_candidate_spoken_chinese_number, count_zh_numeral_chars, is_zh_numeral_char,
+    verify_and_repair_numeric_fidelity,
+};
 pub use prompt::{
     FollowUpTurn, REWRITE_SYSTEM_PROMPT, SELECTION_INTENT_INSTRUCTION,
     VOICE_SELF_REPAIR_INSTRUCTION, VOICE_UNIFIED_POLISH_INSTRUCTION,
     VOICE_UNIFIED_POLISH_V13_INSTRUCTION, VOICE_UNIFIED_POLISH_V15_INSTRUCTION,
-    build_qwen3_chatml_prompt, compute_max_tokens, format_selection_intent_input,
-    format_voice_self_repair_input, format_voice_unified_polish_input,
-    format_voice_unified_polish_input_with_history, has_repetition_loop,
-    strip_conversational_wrapper,
+    VOICE_UNIFIED_POLISH_V16_INSTRUCTION, build_qwen3_chatml_prompt, compute_max_tokens,
+    format_selection_intent_input, format_voice_self_repair_input,
+    format_voice_unified_polish_input, format_voice_unified_polish_input_with_history,
+    has_repetition_loop, strip_conversational_wrapper,
 };
 pub use worker::{
     DEFAULT_IDLE_EXIT_SECS, InboundRewriteCommand, OutboundRewriteEvent, VoiceRepairRpcRequest,
