@@ -151,7 +151,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.39.0 · 全栈零 MLX 原生 Metal 3.1 + 零内存 BI-12L 救援 + Rewrite-LoRA v15）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.40.0 · 全栈零 MLX 原生 Metal 3.1 + 零内存 BI-12L 救援 + Rewrite-LoRA v16 通用数字 ITN）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -243,7 +243,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.36.0–v0.39.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 零内存 <code>BI-12L</code> 语音同音救援 + Pro <code>a8e4d4</code> + <code>Rewrite-LoRA v15</code> + Tier-2 · 0 C++ 依赖）</strong></td>
+                <td><code>v0.36.0–v0.40.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 零内存 <code>BI-12L</code> 语音同音救援 + Pro <code>a8e4d4</code> + <code>Rewrite-LoRA v16</code> + 数值保真守卫 + Tier-2 · 0 C++ 依赖）</strong></td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
                 <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
@@ -258,9 +258,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.39.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
+                <th>v0.40.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.39.0 全栈零 MLX Metal 3.1</th>
+                <th class="num">v0.40.0 全栈零 MLX Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -391,6 +391,14 @@
                 <td class="num"><strong>联合修复 95.0% (38/40)</strong></td>
                 <td class="num"><strong>负样本误改 0.00% (0/20)</strong></td>
                 <td class="num"><strong>删字 0 · KEEP p50 22 ms</strong></td>
+              </tr>
+              <tr class="highlight">
+                <td><code>v0.40.0</code> · <strong><code>Rewrite-LoRA v16</code>（Neuro-Symbolic 通用中文数字 ITN）+ 确定性数值保真守卫</strong></td>
+                <td class="num"><strong>+15.3 MB LoRA</strong></td>
+                <td class="num"><strong>数字 ITN 90.0% (93.3% 语义)</strong></td>
+                <td class="num"><strong>数字负例 0.00% (0/24)</strong></td>
+                <td class="num"><strong>同音负例 0.00% (0/20)</strong></td>
+                <td class="num"><strong>KEEP p50 23 ms · 100% 算术保真</strong></td>
               </tr>
             </tbody>
           </table>
@@ -581,8 +589,24 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.39.0</span>
+                <span class="release-tag">v0.40.0</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-13</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.40.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>Neuro-Symbolic 通用中文口语数字 ITN、确定性数值保真守卫与 Rewrite-LoRA v16</h3>
+            <ul class="release-list">
+              <li><strong><code>Rewrite-LoRA v16</code> 通用中文数字书面化（<code>clade:RFC-112</code>）</strong>：发布 <code>chime-rewrite-lora-qwen3-1.7b-r16-v16.zip</code>（<code>15.3 MB</code>，升级后自动后台同步），准确转换多位数序数（<code>第三十七个 → 第37个</code>）、逐位串码/房号/年份/手机号（<code>四零二 → 402</code>、<code>二零二六 → 2026</code>）、日期时刻、金额大数（<code>三万五 → 3.5万</code>）与百分比/小数，净室 Gate-5 开放域数字正例通过率由 <code>33.3%</code> 跃升至 <strong><code>90.0%</code>（语义 <code>93.3%</code>）</strong>。</li>
+              <li><strong>双负样本 0% 误改防线</strong>：成语、词法化术语（<code>第一性原理</code>、<code>第一时间</code>、<code>三言两语</code>、<code>十分</code>、<code>万一</code>）、专名（<code>三亚</code>、<code>九寨沟</code>）、概数（<code>两三个</code>、<code>十几个人</code>）与日常单字数字（<code>下午三点</code>、<code>二号会议室</code>、<code>一个人</code>）在 24 条高难数字负例与 20 条同音负例上均达 <strong><code>0.0%</code> 零误改</strong>，<code>KEEP p50 23 ms</code>。</li>
+              <li><strong>Rust 确定性数值保真守卫与 Pass-2 门控</strong>：新增 <code>verify_and_repair_numeric_fidelity</code>（层级解析 <code>万/亿</code>、保护中阿混合数字边界并自动纠正进位/漏位）、<code>contains_candidate_spoken_chinese_number</code> 门控与 <code>verified_numeric_compression_slack</code> 精确压缩余量。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.39.0</span>
                 <span class="release-date">2026-12-12</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.39.0" target="_blank" rel="noopener">GitHub ↗</a>
@@ -864,21 +888,6 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
             <ul class="release-list">
               <li><strong>极速按键响应</strong>：将输入过程中每次按键的 macOS IMK XPC 跨进程调用从 7 次压缩到 1 次，高频连打丝滑零丢键。</li>
               <li><strong>长句语音全量落盘 &amp; 同音字救援</strong>：解除语音长句收尾截断，并融合词典与 BI-12L 神经网络做同音字上下文救援。</li>
-            </ul>
-          </article>
-
-          <article class="release-card">
-            <div class="release-head">
-              <div class="release-meta">
-                <span class="release-tag">v0.19.5</span>
-                <span class="release-date">2026-11-29</span>
-              </div>
-              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.19.5" target="_blank" rel="noopener">GitHub ↗</a>
-            </div>
-            <h3>消除 200–562 ms 偶发卡顿与后台守护进程防断连</h3>
-            <ul class="release-list">
-              <li><strong>守护进程稳定性</strong>：忽略 <code>SIGPIPE</code> 彻底根治语音子进程管道关闭导致的静默退出。</li>
-              <li><strong>禁用 App Nap 延迟抖动</strong>：声明 <code>NSAppSleepDisabled</code>，消除 macOS 后台降频引起的 200–562 ms 偶发按键卡顿。</li>
             </ul>
           </article>
         </div>
