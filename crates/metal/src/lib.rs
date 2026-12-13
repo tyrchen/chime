@@ -11,6 +11,7 @@ pub mod error;
 pub mod heads;
 pub mod loader;
 pub mod lora;
+pub mod lora_trainer;
 pub mod model;
 pub mod qwen3;
 
@@ -32,6 +33,10 @@ pub use crate::{
         load_tensor_f32,
     },
     lora::{MetalLoraAdapter, MetalLoraLayer, MetalLoraPair},
+    lora_trainer::{
+        HiddenSupervisionSample, MicroLoraTrainConfig, MicroLoraTrainStats,
+        train_bi12l_micro_lora_from_hidden, train_bi12l_micro_lora_on_metal,
+    },
     model::{MetalBeamKv, MetalBi12lModel},
     qwen3::{MetalBidirQwen3, MetalCausalQwen3},
 };

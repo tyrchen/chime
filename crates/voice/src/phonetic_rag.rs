@@ -12,7 +12,7 @@ use std::{
     path::Path,
 };
 
-use chime_lexicon::CompiledDict;
+use chime_lexicon::{CompiledDict, PersonalConfusionEntry, normalize_confusion_slip};
 use chime_phonetics::{SyllableId, lookup_syllable};
 use pinyin::ToPinyinMulti;
 
@@ -460,7 +460,11 @@ impl PhoneticMemoryIndex {
                 let is_cjk_embedded_rare =
                     allow_cjk_embedded_rare && cjk_embedded && en_lp.is_some_and(|lp| lp < -8.5);
                 if (is_oov || is_cjk_embedded_rare)
-                    && let Some(replacement) = self.find_best_english_oov_entity(&lower, !is_oov)
+                    && let Some(replacement) = self.find_best_english_oov_entity_with_mode(
+                        &lower,
+                        !is_oov,
+                        !allow_cjk_embedded_rare,
+                    )
                     && replacement != tok
                     // Never downgrade an already capitalized entity (`Mailflow`, `Chime`,
                     // `PyTorch`) to a plain lowercase terminal/path variant (`mailflow`, `chime`)
@@ -554,13 +558,19 @@ impl PhoneticMemoryIndex {
                     matched = Some((span_len, surf));
                     break;
                 }
-                // 3. Acronym-ending split (`To be FM` -> `ToBFM`).
+                // 3. Acronym-ending split (`To be FM` -> `ToBFM`). Require the replacement to
+                //    preserve the trailing acronym (`ToBFM` ends with `fm`) so legitimate `<entity>
+                //    <ACRONYM>` pairs like `Rust AI` are NEVER truncated to `Rust` (flight-recorder
+                //    #2885).
                 let last_w = slice[span_len - 1].2;
                 let ends_with_acronym =
                     last_w.len() >= 2 && last_w.bytes().all(|b| b.is_ascii_uppercase());
                 if ends_with_acronym
                     && joined.bytes().all(|b| b.is_ascii_alphabetic())
                     && let Some(surf) = self.find_best_english_oov_entity(&joined, true)
+                    && surf
+                        .to_ascii_lowercase()
+                        .ends_with(&last_w.to_ascii_lowercase())
                 {
                     matched = Some((span_len, surf));
                     break;
@@ -732,6 +742,15 @@ impl PhoneticMemoryIndex {
         lower_oov: &str,
         strict_exact_skel: bool,
     ) -> Option<&str> {
+        self.find_best_english_oov_entity_with_mode(lower_oov, strict_exact_skel, false)
+    }
+
+    fn find_best_english_oov_entity_with_mode(
+        &self,
+        lower_oov: &str,
+        strict_exact_skel: bool,
+        strict_pack_mode: bool,
+    ) -> Option<&str> {
         // Invalid English onset `c` + consonant (`cnaps` from ASR rendering `sy-napse` as `C` +
         // `naps`) is pronounced soft `'s'`, not hard `'k'` (#808).
         let mut skel_input = lower_oov.to_string();
@@ -781,6 +800,18 @@ impl PhoneticMemoryIndex {
             let min_len = lower_oov.len().min(be.alpha_raw.len());
             let max_char_dist = if strict_exact_skel {
                 2
+            } else if strict_pack_mode {
+                // Large domain `.imepack` dictionaries (4,000+ entries) contain many 4-letter
+                // niche tools (`Pdoc`). Guard short targets to `char_dist <= 1 && skel_dist == 0`
+                // so `Hiku -> Haiku` and `VLMM -> vLLM` succeed while `Pitoc -> Pdoc` is blocked
+                // (flight-recorder #2885).
+                if min_len < 5 {
+                    usize::from(skel_dist == 0)
+                } else if skel_dist == 0 || min_len >= 6 {
+                    2
+                } else {
+                    1
+                }
             } else if skel_dist == 0 {
                 if target_skel.len() >= 4 && lower_oov.len().abs_diff(be.alpha_raw.len()) <= 2 {
                     usize::MAX
@@ -1668,6 +1699,231 @@ fn expand_keys(
             break;
         }
     }
+}
+
+/// Runtime lookup index for verified personal acoustic/spelling confusion mappings
+/// (`slip -> canonical`, `clade:RFC-121` §3.1).
+///
+/// - `confirm_count == 1`: contributes `canonical` to Pass-1 `HotwordBiasTrie` and Pass-2 `[CTX]`
+///   whenever `slip_norm` appears in the Pass-1 draft.
+/// - `confirm_count >= 2`: deterministically repairs OOV, multi-token (`F C -> RFC`, `Get Up ->
+///   GitHub`), or CJK (`哭得 -> CUDA`) slips after Pass-2 polish without ever blindly overwriting
+///   common single English words (`Time`).
+#[derive(Debug, Default, Clone)]
+pub struct PersonalConfusionGraph {
+    entries: Vec<PersonalConfusionEntry>,
+}
+
+impl PersonalConfusionGraph {
+    /// Builds a confusion graph sorted by descending slip length so longer multi-token slips
+    /// match before shorter substrings.
+    #[must_use]
+    pub fn from_entries(mut entries: Vec<PersonalConfusionEntry>) -> Self {
+        entries.retain(|e| e.enabled && !e.slip_norm.is_empty() && !e.canonical.is_empty());
+        entries.sort_by(|a, b| {
+            b.slip_norm
+                .len()
+                .cmp(&a.slip_norm.len())
+                .then_with(|| b.confirm_count.cmp(&a.confirm_count))
+                .then_with(|| a.slip_norm.cmp(&b.slip_norm))
+        });
+        Self { entries }
+    }
+
+    /// Returns `true` when no active confusion entries are loaded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns unique verified `canonical` surfaces for Pass-1 `HotwordBiasTrie` seeding.
+    #[must_use]
+    pub fn hotword_seed_terms(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in &self.entries {
+            if !out
+                .iter()
+                .any(|t: &String| t.eq_ignore_ascii_case(&e.canonical))
+            {
+                out.push(e.canonical.clone());
+            }
+        }
+        out
+    }
+
+    /// Retrieves verified `canonical` targets whose `slip_norm` occurs inside `draft`
+    /// (`confirm_count >= 1`) so Pass-2 Rewrite-LoRA receives exact `[CTX]` biasing.
+    #[must_use]
+    pub fn retrieve_ctx_for_draft(&self, draft: &str, max_hits: usize) -> Vec<String> {
+        if self.entries.is_empty() || draft.trim().is_empty() || max_hits == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for e in &self.entries {
+            if contains_confusion_slip(draft, &e.slip_norm)
+                && !out
+                    .iter()
+                    .any(|t: &String| t.eq_ignore_ascii_case(&e.canonical))
+            {
+                out.push(e.canonical.clone());
+                if out.len() >= max_hits {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Deterministically repairs high-confidence (`confirm_count >= 2`) personal slips after
+    /// Pass-2 polish, respecting ASCII token boundaries and protecting common single English words
+    /// present in `en_dict`.
+    #[must_use]
+    pub fn apply_direct_repairs(&self, text: &str, en_dict: Option<&CompiledDict>) -> String {
+        if self.entries.is_empty() || text.trim().is_empty() {
+            return text.to_string();
+        }
+        let mut cur = text.to_string();
+        for e in &self.entries {
+            let is_common_in_dict = if e.slip_norm.is_ascii() {
+                !e.slip_norm.contains(' ')
+                    && en_dict
+                        .and_then(|d| d.lookup_english(&e.slip_norm))
+                        .is_some_and(|w| w.log_prob >= -11.5)
+            } else {
+                en_dict.is_some_and(|d| {
+                    let syls: Vec<SyllableId> = e
+                        .slip_norm
+                        .chars()
+                        .filter_map(|c| {
+                            c.to_pinyin_multi()
+                                .and_then(|m| m.into_iter().next())
+                                .and_then(|p| lookup_syllable(p.plain()))
+                        })
+                        .collect();
+                    let mut hits = Vec::new();
+                    if !syls.is_empty() && syls.len() == e.slip_norm.chars().count() {
+                        d.lookup_exact_into(&syls, 16, &mut hits);
+                    }
+                    hits.iter()
+                        .any(|w| w.surface == e.slip_norm && w.log_prob >= -10.0)
+                })
+            };
+            if !e.is_direct_repair_eligible(is_common_in_dict) {
+                continue;
+            }
+            cur = replace_confusion_slip_bounded(&cur, &e.slip_norm, &e.canonical);
+        }
+        cur
+    }
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_confusion_slip(text: &str, slip_norm: &str) -> bool {
+    if slip_norm.is_empty() {
+        return false;
+    }
+    if slip_norm.is_ascii() {
+        let lower = text.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(slip_norm) {
+            let start = search_from + rel;
+            let end = start + slip_norm.len();
+            let left_ok = start == 0 || !is_ascii_word_byte(bytes[start - 1]);
+            let right_ok = end == bytes.len() || !is_ascii_word_byte(bytes[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+            search_from = start + 1;
+        }
+        false
+    } else {
+        text.contains(slip_norm)
+    }
+}
+
+fn replace_confusion_slip_bounded(text: &str, slip_norm: &str, canonical: &str) -> String {
+    if slip_norm.is_empty() {
+        return text.to_string();
+    }
+    if !slip_norm.is_ascii() {
+        return text.replace(slip_norm, canonical);
+    }
+    let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let orig_bytes = text.as_bytes();
+    if lower_bytes.len() != orig_bytes.len() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+    while cursor < lower.len() {
+        if let Some(rel) = lower[cursor..].find(slip_norm) {
+            let start = cursor + rel;
+            let end = start + slip_norm.len();
+            let left_ok = start == 0 || !is_ascii_word_byte(lower_bytes[start - 1]);
+            let right_ok = end == lower_bytes.len() || !is_ascii_word_byte(lower_bytes[end]);
+            if left_ok && right_ok {
+                out.push_str(&text[cursor..start]);
+                out.push_str(canonical);
+                cursor = end;
+                changed = true;
+            } else {
+                let next_ch_len = text[start..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&text[cursor..start + next_ch_len]);
+                cursor = start + next_ch_len;
+            }
+        } else {
+            out.push_str(&text[cursor..]);
+            break;
+        }
+    }
+    if changed { out } else { text.to_string() }
+}
+
+/// Parses a serialized `confusions: slip=>canonical=>count | ...` control line into
+/// [`PersonalConfusionEntry`] items.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn parse_confusions_control_line(rest: &str) -> Vec<PersonalConfusionEntry> {
+    let mut out = Vec::new();
+    for item in rest.split('|') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split("=>");
+        let Some(slip_raw) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(canonical) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let confirm_count = parts
+            .next()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(1);
+        let slip_norm = normalize_confusion_slip(slip_raw);
+        if slip_norm.is_empty() {
+            continue;
+        }
+        out.push(PersonalConfusionEntry {
+            slip_norm,
+            slip_raw: slip_raw.to_string(),
+            canonical: canonical.to_string(),
+            context_tags: String::new(),
+            confirm_count,
+            confidence: (0.55 + 0.15 * (confirm_count as f32)).min(0.99),
+            source: "user_store".to_string(),
+            last_seen_secs: 0,
+            enabled: true,
+        });
+    }
+    out
 }
 
 /// Zero-copy `mmap` Phonetic RAG over installed `.imepack` binary dictionaries (`pack.imedict`).
@@ -2565,5 +2821,63 @@ mod tests {
         assert!(fixed.contains("Haiku"), "fixed={fixed}");
         assert!(fixed.contains("GitHub"), "fixed={fixed}");
         assert!(fixed.contains("social"), "fixed={fixed}");
+
+        // Flight-recorder #2885 regressions:
+        // 1. `"Rust AI"` must NEVER lose `"AI"` via acronym-ending split collapse.
+        let rust_idx = PhoneticMemoryIndex::from_terms(["Rust", "ToBFM"]);
+        assert_eq!(
+            rust_idx.apply_english_oov_entity_repairs("语音说出Rust AI工具名和To be FM。", None),
+            "语音说出Rust AI工具名和ToBFM。"
+        );
+        // 2. 4-letter niche pack entry `Pdoc` must NEVER hijack 5-letter ASR slip `Pitoc`.
+        let mut pdoc_lex = chime_lexicon::Lexicon::new();
+        pdoc_lex.insert_english_term("Pdoc", -3.20, true);
+        let pdoc_path = dir.path().join("pdoc.imedict");
+        chime_lexicon::CompiledDictBuilder::from_lexicon(&pdoc_lex)
+            .write_to_file(&pdoc_path)
+            .expect("write pdoc pack");
+        let pdoc_rag = PackDictRag::from_paths(&[&pdoc_path]);
+        assert_eq!(
+            pdoc_rag.apply_domain_oov_repairs("比如说Pitoc和Qwen", Some(&en_dict)),
+            "比如说Pitoc和Qwen"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn rfc121_personal_confusion_graph_enforces_two_tier_safety() {
+        let mut en_base = chime_lexicon::Lexicon::new();
+        en_base.insert_english_term("time", -4.2, false);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let en_path = dir.path().join("en.imedict");
+        chime_lexicon::CompiledDictBuilder::from_lexicon(&en_base)
+            .write_to_file(&en_path)
+            .expect("write en");
+        let en_dict = CompiledDict::open_mmap(&en_path).expect("open en");
+
+        let parsed = parse_confusions_control_line(
+            "哭得=>CUDA=>2 | F C=>RFC=>2 | Get Up=>GitHub=>2 | Pitoc=>PyTorch=>2 | Time=>Chime=>3 \
+             | LAI=>CLI=>1",
+        );
+        let graph = PersonalConfusionGraph::from_entries(parsed);
+
+        // Tier-1 soft RAG & hotword seeding triggers at `confirm_count >= 1` (including `Time` &
+        // `LAI`).
+        let ctx = graph.retrieve_ctx_for_draft("用Time和LAI测试Get Up和哭得", 8);
+        assert!(ctx.iter().any(|t| t == "Chime"), "ctx={ctx:?}");
+        assert!(ctx.iter().any(|t| t == "CLI"), "ctx={ctx:?}");
+        assert!(ctx.iter().any(|t| t == "GitHub"), "ctx={ctx:?}");
+        assert!(ctx.iter().any(|t| t == "CUDA"), "ctx={ctx:?}");
+
+        // Tier-2 deterministic direct repair fixes `confirm >= 2` OOV/multi-token/CJK slips
+        // while NEVER blindly overwriting common English `Time` or `confirm == 1` `LAI`.
+        let repaired = graph.apply_direct_repairs(
+            "启动这个F C，在Get Up上用Pitoc跑哭得，看看next time和LAI。",
+            Some(&en_dict),
+        );
+        assert_eq!(
+            repaired,
+            "启动这个RFC，在GitHub上用PyTorch跑CUDA，看看next time和LAI。"
+        );
     }
 }

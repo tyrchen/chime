@@ -1,6 +1,8 @@
 import AppKit
+import CoreGraphics
 import CryptoKit
 import Foundation
+import IOKit.ps
 
 /// Signed static release manifest published at `https://tyrchen.github.io/chime/releases-manifest.json`.
 public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
@@ -127,6 +129,10 @@ public final class ChimeUpdateManager: ObservableObject {
     private static let checkIntervalSeconds: TimeInterval = 86_400
     private static let lastAutoCheckDefaultsKey = "chime.updater.lastAutoCheckEpoch"
     private static let lastPromptedVersionDefaultsKey = "chime.updater.lastPromptedVersion"
+    private static let lastNightlyEvolutionDefaultsKey = "chime.evolution.lastAutoEpoch"
+    private static let minIdleSecondsForEvolution: TimeInterval = 900 // 15 minutes idle
+
+    private var evolutionTimer: Timer?
 
     @Published public private(set) var currentVersion: String
     @Published public private(set) var latestManifest: ChimeReleaseManifest?
@@ -195,6 +201,51 @@ public final class ChimeUpdateManager: ObservableObject {
             Task { @MainActor in
                 _ = ChimeEngineBridge.shared.consolidatePersonalEntities(force: false)
                 await self?.runScheduledCheckIfDue()
+            }
+        }
+
+        // Zero-disturbance nightly personalization scheduler (`clade:RFC-121` §5.1):
+        // polls every 15 minutes (< 0.1 ms) and triggers ONLY when AC Power + Idle >= 15 min +
+        // Thermal Nominal + >= 24h since last evolution.
+        evolutionTimer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.runNightlyEvolutionIfEligible()
+            }
+        }
+    }
+
+    /// Returns `true` when this Mac is connected to AC power (or desktop Mac without battery).
+    private nonisolated static func isOnACPower() -> Bool {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let typeRef = IOPSGetProvidingPowerSourceType(snapshot)?.takeRetainedValue() as String?
+        else {
+            return true
+        }
+        return typeRef == kIOPSACPowerValue
+    }
+
+    /// Returns seconds elapsed since the last user keyboard/mouse/trackpad event.
+    private nonisolated static func systemIdleSeconds() -> TimeInterval {
+        let keyIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        let mouseIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved)
+        let clickIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+        return min(keyIdle, min(mouseIdle, clickIdle))
+    }
+
+    /// Runs `RFC-121` Nightly Personalization Flywheel in the background strictly when AC power,
+    /// >= 15 min user idle, nominal thermal state, and >= 24h interval are all satisfied.
+    public func runNightlyEvolutionIfEligible() {
+        let now = Date().timeIntervalSince1970
+        let last = UserDefaults.standard.double(forKey: Self.lastNightlyEvolutionDefaultsKey)
+        guard now - last >= Self.checkIntervalSeconds else { return }
+        guard ProcessInfo.processInfo.thermalState == .nominal else { return }
+        guard Self.isOnACPower() else { return }
+        guard Self.systemIdleSeconds() >= Self.minIdleSecondsForEvolution else { return }
+
+        UserDefaults.standard.set(now, forKey: Self.lastNightlyEvolutionDefaultsKey)
+        Task.detached(priority: .background) {
+            await MainActor.run {
+                _ = ChimeEngineBridge.shared.runNightlyEvolution(force: false, enableLora: true)
             }
         }
     }

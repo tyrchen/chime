@@ -351,6 +351,62 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+    /// Runs the `RFC-121` Nightly Personalization Flywheel (implicit edit mining, personal
+    /// confusion graph, keyboard reranker head, BI-12L Micro-LoRA, and 60-case canary dual-gate).
+    Evolve {
+        /// Path to `user_store.db` (defaults to `~/Library/Application
+        /// Support/Chime/user_store.db`).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Force running even if already executed within the past 24 hours.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Run shadow gates and report without mutating active state.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Skip `BI-12L` Metal Micro-LoRA training (run Stage 0 + Confusion Graph + Reranker
+        /// only).
+        #[arg(long, default_value_t = false)]
+        skip_lora: bool,
+    },
+    /// Inspects recent `RFC-121` daily evolution reports and active personal confusion mappings.
+    EvolutionStatus {
+        /// Path to `user_store.db`.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Maximum number of recent reports to display.
+        #[arg(long, default_value_t = 5)]
+        reports: usize,
+    },
+    /// Manages personal acoustic/spelling confusion mappings (`slip -> canonical`,
+    /// `clade:RFC-121`).
+    Confusion {
+        /// Action: `list`, `add`, `enable`, `disable`, `delete`.
+        action: String,
+        /// Spoken/input slip string (required for `add`/`enable`/`disable`/`delete`).
+        slip: Option<String>,
+        /// Verified canonical target string (required for `add`).
+        canonical: Option<String>,
+        /// Confirmation count for `add` (`1` = soft RAG bias, `>= 2` = direct OOV/phrase repair).
+        #[arg(long, default_value_t = 2)]
+        confirm: u32,
+        /// Path to `user_store.db`.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Rolls back the previous nightly personalization snapshot (`personal_confusion_map`,
+    /// `personal_reranker_state`, and `personal-daily.imepack`).
+    EvolutionRollback {
+        /// Path to `user_store.db`.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Resets all `RFC-121` personal evolution artifacts back to clean defaults.
+    EvolutionReset {
+        /// Path to `user_store.db`.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug)]
@@ -798,6 +854,190 @@ fn main() -> Result<()> {
                     ent.source_mask
                 )?;
             }
+        }
+        Commands::Evolve {
+            db,
+            force,
+            dry_run,
+            skip_lora,
+        } => {
+            let app_support = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join("Library/Application Support/Chime");
+            let db_path = db.unwrap_or_else(|| app_support.join("user_store.db"));
+            let t0 = Instant::now();
+            let mut store = chime_lexicon::UserStore::open_sqlite(&db_path)
+                .with_context(|| format!("failed to open {}", db_path.display()))?;
+            let mut lex = Lexicon::new();
+            for cand in [
+                PathBuf::from("dist/Chime.app/Contents/Resources/core.imedict"),
+                PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                    .join("Library/Input Methods/Chime.app/Contents/Resources/core.imedict"),
+            ] {
+                if cand.is_file()
+                    && let Ok(d) = CompiledDict::open_mmap(&cand)
+                {
+                    lex.mount_compiled_dict(d);
+                    break;
+                }
+            }
+            let opts = chime_core::evolution::NightlyEvolutionOptions {
+                force,
+                dry_run,
+                enable_lora: !skip_lora,
+                enable_resident_llm_review: true,
+                now_secs: 0,
+            };
+            let rep = chime_core::evolution::run_nightly_evolution(
+                &mut store,
+                &lex,
+                Some(&app_support),
+                &opts,
+                None,
+            );
+            writeln!(
+                stdout,
+                "Nightly Evolution [{}] finished in {:.1} ms (promoted={}, canary={}, \
+                 gain={:+.1}%)",
+                rep.day_key,
+                t0.elapsed().as_secs_f64() * 1000.0,
+                rep.promoted,
+                rep.canary_score,
+                rep.personal_gain * 100.0
+            )?;
+            if let Some(reason) = &rep.rejection_reason {
+                writeln!(stdout, "  REJECTED: {reason}")?;
+            }
+            for h in &rep.highlights {
+                writeln!(stdout, "  - {h}")?;
+            }
+        }
+        Commands::EvolutionStatus { db, reports } => {
+            let db_path = db.unwrap_or_else(|| {
+                PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                    .join("Library/Application Support/Chime/user_store.db")
+            });
+            let store = chime_lexicon::UserStore::open_sqlite(&db_path)
+                .with_context(|| format!("failed to open {}", db_path.display()))?;
+            writeln!(
+                stdout,
+                "Personal Confusion Graph: {} entries (active={}), Reranker train_pairs={}",
+                store.personal_confusions().len(),
+                store.active_personal_confusions().len(),
+                store.personal_reranker().train_pairs
+            )?;
+            for c in store.personal_confusions().iter().take(20) {
+                writeln!(
+                    stdout,
+                    "  [{}] {:<16} => {:<16} confirm={} conf={:.2} src={}",
+                    if c.enabled { "ON " } else { "OFF" },
+                    c.slip_raw,
+                    c.canonical,
+                    c.confirm_count,
+                    c.confidence,
+                    c.source
+                )?;
+            }
+            writeln!(stdout, "\nRecent Evolution Reports:")?;
+            for rep in store.recent_evolution_reports(reports) {
+                writeln!(
+                    stdout,
+                    "  {} promoted={} canary={} mined={} conf(+{}/~{}) rr={} lora={}({})",
+                    rep.day_key,
+                    rep.promoted,
+                    rep.canary_score,
+                    rep.mined_edits,
+                    rep.confusion_added,
+                    rep.confusion_confirmed,
+                    rep.reranker_trained,
+                    rep.lora_trained,
+                    rep.lora_steps
+                )?;
+                for h in &rep.highlights {
+                    writeln!(stdout, "      * {h}")?;
+                }
+            }
+        }
+        Commands::Confusion {
+            action,
+            slip,
+            canonical,
+            confirm,
+            db,
+        } => {
+            let db_path = db.unwrap_or_else(|| {
+                PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                    .join("Library/Application Support/Chime/user_store.db")
+            });
+            let mut store = chime_lexicon::UserStore::open_sqlite(&db_path)
+                .with_context(|| format!("failed to open {}", db_path.display()))?;
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            match action.as_str() {
+                "list" => {
+                    for c in store.personal_confusions() {
+                        writeln!(
+                            stdout,
+                            "[{}] {:<16} => {:<16} confirm={} conf={:.2} src={}",
+                            if c.enabled { "ON " } else { "OFF" },
+                            c.slip_raw,
+                            c.canonical,
+                            c.confirm_count,
+                            c.confidence,
+                            c.source
+                        )?;
+                    }
+                }
+                "add" => {
+                    let s = slip.context("missing <slip>")?;
+                    let t = canonical.context("missing <canonical>")?;
+                    let is_new = store
+                        .upsert_personal_confusion(&s, &t, "manual", "manual", now_secs, confirm);
+                    writeln!(
+                        stdout,
+                        "{} confusion mapping: {s} => {t} (confirm+={confirm})",
+                        if is_new { "Added" } else { "Updated" }
+                    )?;
+                }
+                "enable" => {
+                    let s = slip.context("missing <slip>")?;
+                    let ok = store.set_personal_confusion_enabled(&s, true);
+                    writeln!(stdout, "enable `{s}` => {ok}")?;
+                }
+                "disable" => {
+                    let s = slip.context("missing <slip>")?;
+                    let ok = store.set_personal_confusion_enabled(&s, false);
+                    writeln!(stdout, "disable `{s}` => {ok}")?;
+                }
+                "delete" => {
+                    let s = slip.context("missing <slip>")?;
+                    let ok = store.delete_personal_confusion(&s);
+                    writeln!(stdout, "delete `{s}` => {ok}")?;
+                }
+                other => anyhow::bail!(
+                    "unknown confusion action `{other}` (expected list|add|enable|disable|delete)"
+                ),
+            }
+        }
+        Commands::EvolutionRollback { db } => {
+            let app_support = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join("Library/Application Support/Chime");
+            let db_path = db.unwrap_or_else(|| app_support.join("user_store.db"));
+            let mut store = chime_lexicon::UserStore::open_sqlite(&db_path)
+                .with_context(|| format!("failed to open {}", db_path.display()))?;
+            let db_ok = store.rollback_personalization_snapshot();
+            let pack_ok = chime_core::evolution::rollback_personal_daily_pack(Some(&app_support));
+            writeln!(stdout, "Rollback complete (db={db_ok}, pack={pack_ok})")?;
+        }
+        Commands::EvolutionReset { db } => {
+            let app_support = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                .join("Library/Application Support/Chime");
+            let db_path = db.unwrap_or_else(|| app_support.join("user_store.db"));
+            let mut store = chime_lexicon::UserStore::open_sqlite(&db_path)
+                .with_context(|| format!("failed to open {}", db_path.display()))?;
+            store.reset_personalization();
+            chime_core::evolution::remove_personal_daily_pack(Some(&app_support));
+            writeln!(stdout, "Reset all RFC-121 personalization state.")?;
         }
         Commands::Bench {
             tsv,

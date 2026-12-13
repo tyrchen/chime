@@ -15,6 +15,7 @@ pub mod worker;
 use std::{cell::RefCell, collections::HashMap, path::Path};
 
 use chime_metal::{MetalBi12lModel, MetalEagleHead, MetalLoraRouterHead, MetalSmartPunctHead};
+pub use chime_metal::{MicroLoraTrainConfig, MicroLoraTrainStats};
 use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
 use half::f16;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,43 @@ use crate::{
 #[must_use]
 pub fn is_metal_available() -> bool {
     chime_metal::MetalContext::is_available()
+}
+
+/// Trains a pure-Rust + Native Metal `BI-12L` top-4-layer `r=4` personal Micro-LoRA adapter from
+/// sanitized `(personal + 50% general replay)` sentences and writes FP16 `lora.safetensors`
+/// atomically to `out_path` (`clade:RFC-121` §3.2 Step 2).
+///
+/// # Errors
+///
+/// Returns [`NeuralError`] if `vocab.json`, `BI-12L` weights, or Metal training fails.
+pub fn train_personal_bi12l_lora(
+    model_dir: &Path,
+    sentences: &[String],
+    out_path: &Path,
+    cfg: &MicroLoraTrainConfig,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<MicroLoraTrainStats, NeuralError> {
+    let vocab_bytes = std::fs::read(model_dir.join("vocab.json"))?;
+    let tokens: Vec<String> = serde_json::from_slice(&vocab_bytes)?;
+    let vocab = CompactVocab::from_tokens(&tokens);
+    let sequences: Vec<Vec<u32>> = sentences
+        .iter()
+        .map(|s| vocab.encode(s, true))
+        .filter(|ids| ids.len() >= 2)
+        .collect();
+    if sequences.is_empty() {
+        return Err(NeuralError::Safetensors(
+            "no valid tokenized sentences for BI-12L Micro-LoRA training".to_owned(),
+        ));
+    }
+    let mut metal_model = MetalBi12lModel::load_dir(model_dir)?;
+    Ok(chime_metal::train_bi12l_micro_lora_on_metal(
+        &mut metal_model,
+        &sequences,
+        out_path,
+        cfg,
+        cancel,
+    )?)
 }
 
 /// Scoring mode controlling right-boundary punctuation closure and logit calibration.

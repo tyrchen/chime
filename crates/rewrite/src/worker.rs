@@ -145,6 +145,10 @@ pub struct VoiceRepairRpcRequest {
     /// preempted by an incoming final utterance request (`clade:RFC-64` M4.1).
     #[serde(default)]
     pub is_prepolish: bool,
+    /// Optional local nightly review prompt (`clade:RFC-121` Stage 0) executed against the
+    /// resident `Qwen3-1.7B` worker with `0 MB` extra unified memory.
+    #[serde(default)]
+    pub nightly_review_prompt: Option<String>,
 }
 
 /// Single-line NDJSON RPC reply returned by `Chime --rewrite-worker` for [`VoiceRepairRpcRequest`].
@@ -223,6 +227,7 @@ pub fn try_remote_voice_unified_polish_with_history(
         unified_polish: true,
         history: history.map(str::to_string),
         is_prepolish: false,
+        nightly_review_prompt: None,
     };
     send_rpc_request(&sock_path, &req)
 }
@@ -245,8 +250,33 @@ pub fn try_remote_voice_unified_prepolish_with_history(
         unified_polish: true,
         history: history.map(str::to_string),
         is_prepolish: true,
+        nightly_review_prompt: None,
     };
     send_rpc_request(&sock_path, &req)
+}
+
+/// Attempts an offline nightly semantic review RPC against an already-resident
+/// `Chime --rewrite-worker` socket (`0 MB` extra RAM, `clade:RFC-121` Stage 0).
+/// Returns `None` immediately when no rewrite worker is resident.
+#[must_use]
+pub fn try_remote_nightly_review(prompt: &str) -> Option<String> {
+    let sock_path = default_repair_socket_path()?;
+    let req = VoiceRepairRpcRequest {
+        draft: String::new(),
+        prev_commit: None,
+        selected_text: None,
+        rag_hits: Vec::new(),
+        unified_polish: false,
+        history: None,
+        is_prepolish: true,
+        nightly_review_prompt: Some(prompt.to_string()),
+    };
+    let resp = send_rpc_request_with_timeout(&sock_path, &req, Duration::from_secs(8))?;
+    if resp.supported {
+        resp.repaired.filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    }
 }
 
 /// Attempts a fast (`< 25 ms` total) 1-token Selection Intent Gate (`COMMAND` vs `INSERT`) RPC
@@ -279,6 +309,7 @@ fn try_remote_selection_intent_gate_at(
         unified_polish: false,
         history: None,
         is_prepolish: false,
+        nightly_review_prompt: None,
     };
     send_rpc_request(sock_path, &req)
 }
@@ -297,6 +328,7 @@ fn try_remote_voice_repair_gate_at(
         unified_polish: false,
         history: None,
         is_prepolish: false,
+        nightly_review_prompt: None,
     };
     send_rpc_request(sock_path, &req)
 }
@@ -305,8 +337,15 @@ fn send_rpc_request(
     sock_path: &Path,
     req: &VoiceRepairRpcRequest,
 ) -> Option<VoiceRepairRpcResponse> {
+    send_rpc_request_with_timeout(sock_path, req, Duration::from_millis(1200))
+}
+
+fn send_rpc_request_with_timeout(
+    sock_path: &Path,
+    req: &VoiceRepairRpcRequest,
+    timeout: Duration,
+) -> Option<VoiceRepairRpcResponse> {
     let mut stream = UnixStream::connect(sock_path).ok()?;
-    let timeout = Duration::from_millis(1200);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let mut line = serde_json::to_string(req).ok()?;
@@ -558,6 +597,36 @@ fn handle_socket_repair_gate(
     let Some((_, model)) = loaded_model else {
         return unsupported;
     };
+    if let Some(review_prompt) = req
+        .nightly_review_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cfg = SamplingConfig {
+            max_tokens: Some(256),
+            ..SamplingConfig::greedy()
+        };
+        return match model.generate_stream(
+            review_prompt,
+            "Extract verified multi-word proper nouns and technical phrases as a JSON array of \
+             strings only.",
+            &[],
+            &cfg,
+            |_| true,
+        ) {
+            Ok(done) => VoiceRepairRpcResponse {
+                supported: true,
+                repaired: Some(done.final_text),
+                replace_prev: false,
+                cancel: false,
+                is_command: None,
+                ttft_ms: done.ttft_ms,
+                total_ms: done.total_ms,
+            },
+            Err(_) => unsupported,
+        };
+    }
     if req.unified_polish {
         if !model.supports_unified_polish() {
             return unsupported;

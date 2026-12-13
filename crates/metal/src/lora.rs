@@ -240,7 +240,9 @@ pub fn load_lora_adapter(
             .and_then(|n| n.parse::<usize>().ok())
             .is_some_and(|idx| idx >= num_hidden_layers)
     });
-    if num_hidden_layers >= 4 && (matched_layers != num_hidden_layers || has_extra_layers) {
+    // Allow both full-depth adapters and sparse top-layer adapters (e.g. `RFC-121` top-4-layer
+    // `BI-12L` personal Micro-LoRA), while strictly rejecting out-of-range layer indices.
+    if matched_layers == 0 || has_extra_layers {
         return Err(MetalError::Weights(format!(
             "incompatible LoRA layer depth in {} (matched {matched_layers}/{num_hidden_layers}, \
              extra_layers={has_extra_layers})",

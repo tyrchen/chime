@@ -24,6 +24,51 @@ public struct ChimeCandidate: Decodable, Sendable, Equatable {
     public let consumed_bytes: Int
 }
 
+/// Verified personal acoustic/spelling confusion mapping (`clade:RFC-121`).
+public struct ChimePersonalConfusionDTO: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { slip_norm }
+    public let slip_norm: String
+    public let slip_raw: String
+    public let canonical: String
+    public let context_tags: String
+    public let confirm_count: UInt32
+    public let confidence: Float
+    public let source: String
+    public let last_seen_secs: UInt64
+    public let enabled: Bool
+}
+
+/// Transparent daily evolution report returned by the `RFC-121` Nightly Personalization Flywheel.
+public struct ChimeDailyEvolutionReportDTO: Codable, Sendable, Equatable, Identifiable {
+    public var id: UInt64 { created_secs }
+    public let day_key: String
+    public let created_secs: UInt64
+    public let mined_edits: Int
+    public let new_entities: Int
+    public let confusion_added: Int
+    public let confusion_confirmed: Int
+    public let llm_reviewed: Bool
+    public let llm_discovered_phrases: [String]
+    public let reranker_trained: Bool
+    public let reranker_pairs: Int
+    public let lora_trained: Bool
+    public let lora_steps: Int
+    public let lora_loss_before: Float
+    public let lora_loss_after: Float
+    public let canary_passed: Bool
+    public let canary_score: String
+    public let personal_gain: Float
+    public let promoted: Bool
+    public let rejection_reason: String?
+    public let highlights: [String]
+}
+
+/// Snapshot combining recent daily evolution reports and personal confusion entries for Settings.
+public struct ChimeEvolutionStatusDTO: Codable, Sendable, Equatable {
+    public let reports: [ChimeDailyEvolutionReportDTO]
+    public let confusions: [ChimePersonalConfusionDTO]
+}
+
 /// Synchronous keystroke response snapshot (< 2ms hot path).
 public struct ChimeResponse: Decodable, Sendable, Equatable {
     public let handled: Bool
@@ -1125,6 +1170,82 @@ public final class ChimeEngineBridge {
     public func consolidatePersonalEntities(force: Bool = false) -> UInt32 {
         guard let handle else { return 0 }
         return chime_engine_consolidate_entities(handle, force)
+    }
+
+    /// Runs the `RFC-121` Nightly Personalization Flywheel (implicit edit mining, personal
+    /// confusion graph, keyboard reranker head, pure-Metal BI-12L Micro-LoRA, and 60-case canary
+    /// shadow dual-gate) and returns the structured report.
+    @discardableResult
+    public func runNightlyEvolution(
+        force: Bool = false,
+        enableLora: Bool = true
+    ) -> ChimeDailyEvolutionReportDTO? {
+        guard let handle,
+              let ptr = chime_engine_run_nightly_evolution_json(handle, force, enableLora)
+        else { return nil }
+        defer { chime_string_free(ptr) }
+        let raw = String(cString: ptr)
+        guard let data = raw.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(ChimeDailyEvolutionReportDTO.self, from: data)
+    }
+
+    /// Fetches recent daily evolution reports and all persisted personal confusion mappings for
+    /// the Settings transparency panel (`clade:RFC-121` §5.3).
+    public func fetchEvolutionStatus(reportLimit: UInt32 = 7) -> ChimeEvolutionStatusDTO {
+        guard let handle,
+              let ptr = chime_engine_evolution_status_json(handle, reportLimit)
+        else {
+            return ChimeEvolutionStatusDTO(reports: [], confusions: [])
+        }
+        defer { chime_string_free(ptr) }
+        let raw = String(cString: ptr)
+        guard let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(ChimeEvolutionStatusDTO.self, from: data)
+        else {
+            return ChimeEvolutionStatusDTO(reports: [], confusions: [])
+        }
+        return decoded
+    }
+
+    @discardableResult
+    public func upsertPersonalConfusion(
+        slip: String,
+        canonical: String,
+        confirmCount: UInt32 = 2
+    ) -> Bool {
+        guard let handle else { return false }
+        return slip.withCString { sPtr in
+            canonical.withCString { cPtr in
+                chime_engine_upsert_personal_confusion(handle, sPtr, cPtr, confirmCount)
+            }
+        }
+    }
+
+    @discardableResult
+    public func setPersonalConfusionEnabled(slip: String, enabled: Bool) -> Bool {
+        guard let handle else { return false }
+        return slip.withCString { sPtr in
+            chime_engine_set_personal_confusion_enabled(handle, sPtr, enabled)
+        }
+    }
+
+    @discardableResult
+    public func deletePersonalConfusion(slip: String) -> Bool {
+        guard let handle else { return false }
+        return slip.withCString { sPtr in
+            chime_engine_delete_personal_confusion(handle, sPtr)
+        }
+    }
+
+    @discardableResult
+    public func rollbackPersonalization() -> Bool {
+        guard let handle else { return false }
+        return chime_engine_rollback_personalization(handle)
+    }
+
+    public func resetPersonalization() {
+        guard let handle else { return }
+        chime_engine_reset_personalization(handle)
     }
 
     public func caretRect(for controllerKey: ObjectIdentifier) -> NSRect {

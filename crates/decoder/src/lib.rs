@@ -1346,6 +1346,50 @@ impl LatticeDecoder {
             }
         }
 
+        // Apply lightweight L2-anchored personal keyboard reranker delta (`clade:RFC-121` §3.2
+        // Step 1, `< 50 KB`, bounded in `[-1.5, +1.5]` so global decoding stays rock-solid).
+        let personal_rr = user_store.personal_reranker();
+        if !personal_rr.is_empty() {
+            let mut rr_changed = false;
+            for cand in &mut full_candidates {
+                if cand.kind == MatchKind::Completion || cand.kind == MatchKind::Emoji {
+                    continue;
+                }
+                let has_habit = user_store.score_boost(
+                    &lower_all,
+                    &cand.text,
+                    ctx.app_bundle_id,
+                    ctx.now_epoch_secs,
+                ) > 0.05;
+                let has_app = !ctx.app_bundle_id.is_empty()
+                    && user_store.score_boost(&lower_all, &cand.text, ctx.app_bundle_id, 0)
+                        > user_store.score_boost(&lower_all, &cand.text, "", 0) + 0.01;
+                let feats = chime_lexicon::compute_surface_features(
+                    &cand.text,
+                    cand.kind == MatchKind::Exact,
+                    cand.kind == MatchKind::Fuzzy,
+                    cand.kind == MatchKind::Abbreviation,
+                    cand.kind == MatchKind::TypoCorrected,
+                    cand.kind == MatchKind::CodeSwitch,
+                    has_habit,
+                    has_app,
+                );
+                let delta = personal_rr.score_candidate_delta(
+                    &lower_all,
+                    ctx.app_bundle_id,
+                    &cand.text,
+                    feats,
+                );
+                if delta.abs() > 1e-4 {
+                    cand.score += delta;
+                    rr_changed = true;
+                }
+            }
+            if rr_changed {
+                full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+            }
+        }
+
         // Never promote `MatchKind::Completion` into the numbered candidate bar: untyped
         // continuations/completions are strictly Tab-only (`ChimeEngine` separates them out of
         // `all_candidates` into `tab_completion`) so Space / 1..9 only commit what the user typed.

@@ -79,11 +79,17 @@ struct ChimeSettingsView: View {
     @State private var config: ChimeConfigDTO = ChimeEngineBridge.shared.getConfig() ?? .default
     @State private var status: ChimeStatusDTO? = ChimeEngineBridge.shared.getStatus()
     @State private var confirmClearHabits = false
+    @State private var confirmResetEvolution = false
     @State private var confirmCleanVoiceOnDisable = false
     @State private var confirmRemoveVoiceModel = false
     @State private var selectedVoiceTier: VoiceModelTier = VoiceModelManager.shared.installedTier
     @State private var syncStatusMessage: String?
     @State private var memoryReleaseNotice: String?
+    @State private var evolutionStatus: ChimeEvolutionStatusDTO = ChimeEngineBridge.shared.fetchEvolutionStatus()
+    @State private var isRunningEvolution = false
+    @State private var evolutionMessage: String?
+    @State private var newConfusionSlip = ""
+    @State private var newConfusionCanonical = ""
     @State private var micStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
     @ObservedObject private var updater = ChimeUpdateManager.shared
     @ObservedObject private var voiceModels = VoiceModelManager.shared
@@ -124,6 +130,7 @@ struct ChimeSettingsView: View {
         .frame(minWidth: 660, idealWidth: 680, minHeight: 700, idealHeight: 740)
         .onAppear {
             status = ChimeEngineBridge.shared.getStatus()
+            evolutionStatus = ChimeEngineBridge.shared.fetchEvolutionStatus()
             micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
             voiceModels.refresh()
             updater.ensureManifestLoadedQuietly()
@@ -136,10 +143,22 @@ struct ChimeSettingsView: View {
             Button("清空", role: .destructive) {
                 ChimeEngineBridge.shared.clearUserHabits()
                 status = ChimeEngineBridge.shared.getStatus()
+                evolutionStatus = ChimeEngineBridge.shared.fetchEvolutionStatus()
             }
             Button("取消", role: .cancel) {}
         } message: {
             Text("这将清除本地 SQLite 中记录的个人选词偏好与退格纠偏记录，静态核心词库与扩展模型包不受影响。")
+        }
+        .alert("确认重置全部个人夜间进化数据？", isPresented: $confirmResetEvolution) {
+            Button("重置", role: .destructive) {
+                ChimeEngineBridge.shared.resetPersonalization()
+                evolutionStatus = ChimeEngineBridge.shared.fetchEvolutionStatus()
+                status = ChimeEngineBridge.shared.getStatus()
+                evolutionMessage = "已重置个人声学混淆图谱、重排头与个人 Micro-LoRA。"
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清空本地个人混淆映射、每日进化简报与 personal-daily.imepack，不影响基础打字习惯与官方模型。")
         }
     }
 
@@ -628,6 +647,150 @@ struct ChimeSettingsView: View {
                     Text(updater.statusMessage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("夜间自进化（100% 离线个人微训练）") {
+                Text("仅在插电、系统空闲 ≥ 15 分钟且机身温度正常时自动运行；每次更新均须通过 60 题通用金丝雀零退化验收与个人留出集门控，全程不联网。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if let latest = evolutionStatus.reports.first {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("最近进化：\(latest.day_key)")
+                                .font(.subheadline.weight(.medium))
+                            Spacer()
+                            Text(latest.promoted ? "已生效 · 金丝雀 \(latest.canary_score)" : "已拦截 · \(latest.canary_score)")
+                                .font(.caption)
+                                .foregroundStyle(latest.promoted ? .green : .orange)
+                        }
+                        ForEach(latest.highlights, id: \.self) { line in
+                            Text("• \(line)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let reason = latest.rejection_reason, !reason.isEmpty {
+                            Text("拦截原因：\(reason)")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } else {
+                    Text("尚未生成每日进化简报（可点击下方按钮立即离线复盘）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 10) {
+                    Button(isRunningEvolution ? "复盘微训练中…" : "立即复盘进化") {
+                        isRunningEvolution = true
+                        evolutionMessage = nil
+                        Task { @MainActor in
+                            let rep = ChimeEngineBridge.shared.runNightlyEvolution(
+                                force: true,
+                                enableLora: true
+                            )
+                            evolutionStatus = ChimeEngineBridge.shared.fetchEvolutionStatus()
+                            status = ChimeEngineBridge.shared.getStatus()
+                            isRunningEvolution = false
+                            if let rep {
+                                evolutionMessage = rep.promoted
+                                    ? "已完成进化（金丝雀 \(rep.canary_score)，新增混淆 \(rep.confusion_added) 条）。"
+                                    : (rep.rejection_reason ?? "影子门控未通过，已保留稳定快照。")
+                            }
+                        }
+                    }
+                    .disabled(isRunningEvolution)
+
+                    Button("回滚上一版") {
+                        let ok = ChimeEngineBridge.shared.rollbackPersonalization()
+                        evolutionStatus = ChimeEngineBridge.shared.fetchEvolutionStatus()
+                        status = ChimeEngineBridge.shared.getStatus()
+                        evolutionMessage = ok ? "已回滚到上一次进化前的稳定快照。" : "当前没有可回滚的历史快照。"
+                    }
+
+                    Spacer()
+
+                    Button("重置个人进化…", role: .destructive) {
+                        confirmResetEvolution = true
+                    }
+                }
+
+                if let msg = evolutionMessage {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                HStack(spacing: 8) {
+                    TextField("语音误识别词（如 哭得 / F C）", text: $newConfusionSlip)
+                        .textFieldStyle(.roundedBorder)
+                    Text("→")
+                        .foregroundStyle(.secondary)
+                    TextField("正确专名（如 CUDA / RFC）", text: $newConfusionCanonical)
+                        .textFieldStyle(.roundedBorder)
+                    Button("添加映射") {
+                        let slip = newConfusionSlip.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let canon = newConfusionCanonical.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !slip.isEmpty, !canon.isEmpty else { return }
+                        _ = ChimeEngineBridge.shared.upsertPersonalConfusion(
+                            slip: slip,
+                            canonical: canon,
+                            confirmCount: 2
+                        )
+                        newConfusionSlip = ""
+                        newConfusionCanonical = ""
+                        evolutionStatus = ChimeEngineBridge.shared.fetchEvolutionStatus()
+                    }
+                    .disabled(
+                        newConfusionSlip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || newConfusionCanonical.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+
+                if !evolutionStatus.confusions.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("已学个人声学混淆映射（\(evolutionStatus.confusions.count) 条 · 确认 ≥ 2 次直接纠偏）")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        ForEach(evolutionStatus.confusions.prefix(12)) { entry in
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: Binding(
+                                    get: { entry.enabled },
+                                    set: { newVal in
+                                        _ = ChimeEngineBridge.shared.setPersonalConfusionEnabled(
+                                            slip: entry.slip_norm,
+                                            enabled: newVal
+                                        )
+                                        evolutionStatus = ChimeEngineBridge.shared.fetchEvolutionStatus()
+                                    }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+
+                                Text("\(entry.slip_raw) → \(entry.canonical)")
+                                    .font(.caption.monospaced())
+                                Spacer()
+                                Text("×\(entry.confirm_count)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Button {
+                                    _ = ChimeEngineBridge.shared.deletePersonalConfusion(slip: entry.slip_norm)
+                                    evolutionStatus = ChimeEngineBridge.shared.fetchEvolutionStatus()
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
                 }
             }
 
