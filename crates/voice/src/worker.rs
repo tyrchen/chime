@@ -29,7 +29,9 @@ use crate::{
     },
     mel::{SAMPLE_RATE, compress_long_silences, find_low_energy_split, has_speech_energy},
     model::{PreviewCancel, Qwen3AsrEngine, StreamCache},
-    phonetic_rag::{PackDictRag, PhoneticMemoryIndex},
+    phonetic_rag::{
+        PackDictRag, PersonalConfusionGraph, PhoneticMemoryIndex, parse_confusions_control_line,
+    },
     postprocess::clean_transcript_with_style,
     protocol::{
         HostMsg, InboundHostFrame, VoiceDebugTrace, VoiceLmRescueRpcResponse, WorkerMsg,
@@ -257,6 +259,8 @@ struct ParsedPromptPayload {
     pack_dict_paths: Vec<PathBuf>,
     en_dict_path: Option<PathBuf>,
     history_context: Option<String>,
+    confusions_key: String,
+    personal_confusions: Vec<chime_lexicon::PersonalConfusionEntry>,
 }
 
 fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
@@ -267,6 +271,8 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
     let mut pack_dict_paths: Vec<PathBuf> = Vec::new();
     let mut en_dict_path: Option<PathBuf> = None;
     let mut history_context: Option<String> = None;
+    let mut confusions_key = String::new();
+    let mut personal_confusions = Vec::new();
     for line in raw_prompt.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("memory:") {
@@ -298,6 +304,12 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
             if !unescaped.trim().is_empty() {
                 history_context = Some(unescaped);
             }
+        } else if let Some(rest) = trimmed.strip_prefix("confusions:") {
+            let raw_conf = rest.trim();
+            if !raw_conf.is_empty() {
+                confusions_key = raw_conf.to_string();
+                personal_confusions = parse_confusions_control_line(raw_conf);
+            }
         } else if !trimmed.is_empty() {
             if pass1_lines.is_empty() {
                 for term in trimmed.split(',') {
@@ -324,6 +336,8 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
         pack_dict_paths,
         en_dict_path,
         history_context,
+        confusions_key,
+        personal_confusions,
     }
 }
 
@@ -338,6 +352,8 @@ struct WorkerPromptCache {
     pack_rag: Arc<PackDictRag>,
     en_dict_sig: Option<(PathBuf, u64, u128)>,
     en_dict: Option<Arc<CompiledDict>>,
+    confusions_key: String,
+    personal_confusions: Arc<PersonalConfusionGraph>,
 }
 
 type ResolvedPromptAssets = (
@@ -347,6 +363,7 @@ type ResolvedPromptAssets = (
     Arc<PackDictRag>,
     Option<Arc<CompiledDict>>,
     Option<String>,
+    Arc<PersonalConfusionGraph>,
 );
 
 impl WorkerPromptCache {
@@ -376,6 +393,12 @@ impl WorkerPromptCache {
                 .map(Arc::new);
             self.en_dict_sig = next_en_sig;
         }
+        if parsed.confusions_key != self.confusions_key {
+            self.personal_confusions = Arc::new(PersonalConfusionGraph::from_entries(
+                parsed.personal_confusions,
+            ));
+            self.confusions_key = parsed.confusions_key;
+        }
         (
             parsed.pass1_prompt,
             Arc::clone(&self.phonetic_memory),
@@ -383,6 +406,7 @@ impl WorkerPromptCache {
             Arc::clone(&self.pack_rag),
             self.en_dict.clone(),
             parsed.history_context,
+            Arc::clone(&self.personal_confusions),
         )
     }
 }
@@ -845,9 +869,12 @@ fn finalize_pass2_text(utt: &ActiveUtterance, rag_hits: &[String], raw: &str) ->
     let domain_oov_fixed = utt
         .pack_rag
         .apply_domain_oov_repairs(&en_oov_fixed, utt.en_dict.as_deref());
+    let confusion_fixed = utt
+        .personal_confusions
+        .apply_direct_repairs(&domain_oov_fixed, utt.en_dict.as_deref());
     let spell_fixed = match utt.en_dict.as_deref() {
-        Some(dict) => repair_doubled_letter_english_typos(&domain_oov_fixed, dict, rag_hits),
-        None => domain_oov_fixed,
+        Some(dict) => repair_doubled_letter_english_typos(&confusion_fixed, dict, rag_hits),
+        None => confusion_fixed,
     };
     let itn_fixed = crate::postprocess::normalize_bilingual_technical_itn(&spell_fixed);
     normalize_script_punctuation_and_spacing(&itn_fixed)
@@ -1928,9 +1955,16 @@ fn try_edit_tagger_pass2(
 }
 
 fn retrieve_pass2_rag_hits(utt: &ActiveUtterance, draft: &str) -> Vec<String> {
-    // Prioritize verified personal memory first, then supplement with mounted `.imepack`
+    // Tier-0: verified personal acoustic confusion hits (`clade:RFC-121` §3.1, `confirm >= 1`)
+    // take top priority so Pass-2 Rewrite-LoRA receives exact canonical targets first.
+    let mut rag_hits = utt.personal_confusions.retrieve_ctx_for_draft(draft, 6);
+    // Prioritize verified personal memory next, then supplement with mounted `.imepack`
     // domain/technical & poetry phonetic hits (`clade:RFC-119`).
-    let mut rag_hits = utt.phonetic_memory.retrieve_for_draft(draft, 6);
+    for hit in utt.phonetic_memory.retrieve_for_draft(draft, 6) {
+        if !rag_hits.iter().any(|t| t.eq_ignore_ascii_case(&hit)) && rag_hits.len() < 10 {
+            rag_hits.push(hit);
+        }
+    }
     for hit in utt.pack_rag.retrieve_for_draft(draft, 6) {
         if !rag_hits.iter().any(|t| t.eq_ignore_ascii_case(&hit)) && rag_hits.len() < 10 {
             rag_hits.push(hit);
@@ -2107,6 +2141,7 @@ struct ActiveUtterance {
     history_context: Option<String>,
     phonetic_memory: Arc<PhoneticMemoryIndex>,
     pack_rag: Arc<PackDictRag>,
+    personal_confusions: Arc<PersonalConfusionGraph>,
     en_dict: Option<Arc<CompiledDict>>,
     debug_dir: Option<PathBuf>,
     prev_commit: String,
@@ -2139,14 +2174,22 @@ impl ActiveUtterance {
     ) -> Self {
         let clamped_secs = max_record_secs.clamp(10, 1800);
         let max_samples = usize::try_from(clamped_secs).unwrap_or(600) * SAMPLE_RATE;
-        let (pass1_prompt, phonetic_memory, debug_dir, pack_rag, en_dict, history_context) =
-            prompt_cache.resolve(system_prompt);
+        let (
+            pass1_prompt,
+            phonetic_memory,
+            debug_dir,
+            pack_rag,
+            en_dict,
+            history_context,
+            personal_confusions,
+        ) = prompt_cache.resolve(system_prompt);
         Self {
             session_id,
             system_prompt: pass1_prompt,
             history_context,
             phonetic_memory,
             pack_rag,
+            personal_confusions,
             en_dict,
             debug_dir,
             prev_commit: prev_commit.trim().to_string(),
@@ -3044,7 +3087,12 @@ fn finish_two_pass_deliver<W: io::Write>(
     // system prompt when trie biasing is enabled to prevent prompt-echo hallucinations.
     let trie_enabled = crate::hotword_trie::HotwordTrieConfig::default().enabled;
     let hotword_terms: Vec<String> = if trie_enabled {
-        let mut terms = utt.phonetic_memory.all_terms();
+        let mut terms = utt.personal_confusions.hotword_seed_terms();
+        for t in utt.phonetic_memory.all_terms() {
+            if !terms.iter().any(|e| e.eq_ignore_ascii_case(&t)) {
+                terms.push(t);
+            }
+        }
         for t in utt
             .system_prompt
             .trim_start_matches("terms:")

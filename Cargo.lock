@@ -179,6 +179,7 @@ dependencies = [
  "pinyin",
  "rusqlite",
  "serde",
+ "serde_json",
  "smallvec",
  "tempfile",
  "thiserror",
@@ -197,6 +198,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

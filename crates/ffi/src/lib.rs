@@ -1246,6 +1246,177 @@ pub unsafe extern "C" fn chime_engine_consolidate_entities(
     }
 }
 
+/// Runs the `RFC-121` Nightly Personalization Flywheel and returns the resulting
+/// [`chime_lexicon::DailyEvolutionReport`] serialized as a heap-allocated UTF-8 JSON string (must
+/// be freed with [`chime_string_free`]).
+///
+/// # Safety
+///
+/// `engine` must be null or a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_engine_run_nightly_evolution_json(
+    engine: *mut ChimeEngineHandle,
+    force: bool,
+    enable_lora: bool,
+) -> *mut c_char {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            let opts = chime_core::evolution::NightlyEvolutionOptions {
+                force,
+                dry_run: false,
+                enable_lora,
+                enable_resident_llm_review: true,
+                now_secs: 0,
+            };
+            let rep = eng.run_nightly_evolution(&opts);
+            serde_json::to_string(&rep)
+                .ok()
+                .map_or(std::ptr::null_mut(), |s| to_c_string(&s))
+        })
+    }
+}
+
+/// Returns recent `RFC-121` daily evolution reports (`limit` newest first) + active personal
+/// confusion mappings as a single UTF-8 JSON payload for the macOS Settings transparency panel
+/// (must be freed with [`chime_string_free`]).
+///
+/// # Safety
+///
+/// `engine` must be null or a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_engine_evolution_status_json(
+    engine: *mut ChimeEngineHandle,
+    report_limit: u32,
+) -> *mut c_char {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_ref(engine, std::ptr::null_mut(), |eng| {
+            let reports = eng.recent_evolution_reports(usize::try_from(report_limit).unwrap_or(7));
+            let confusions = eng.personal_confusions();
+            let payload = serde_json::json!({
+                "reports": reports,
+                "confusions": confusions,
+            });
+            serde_json::to_string(&payload)
+                .ok()
+                .map_or(std::ptr::null_mut(), |s| to_c_string(&s))
+        })
+    }
+}
+
+/// Manually adds or updates a personal acoustic confusion mapping (`slip -> canonical`).
+///
+/// # Safety
+///
+/// `engine`, `slip`, and `canonical` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_engine_upsert_personal_confusion(
+    engine: *mut ChimeEngineHandle,
+    slip: *const c_char,
+    canonical: *const c_char,
+    confirm_count: u32,
+) -> bool {
+    if slip.is_null() || canonical.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees valid NUL-terminated UTF-8 strings.
+    let slip_str = unsafe { CStr::from_ptr(slip) }.to_string_lossy();
+    // SAFETY: Caller guarantees valid NUL-terminated UTF-8 strings.
+    let canon_str = unsafe { CStr::from_ptr(canonical) }.to_string_lossy();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, false, |eng| {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            eng.upsert_personal_confusion(&slip_str, &canon_str, confirm_count.max(1), now_secs)
+        })
+    }
+}
+
+/// Enables or disables one personal confusion mapping by `slip`.
+///
+/// # Safety
+///
+/// `engine` and `slip` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_engine_set_personal_confusion_enabled(
+    engine: *mut ChimeEngineHandle,
+    slip: *const c_char,
+    enabled: bool,
+) -> bool {
+    if slip.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees valid NUL-terminated UTF-8 string.
+    let slip_str = unsafe { CStr::from_ptr(slip) }.to_string_lossy();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, false, |eng| {
+            eng.set_personal_confusion_enabled(&slip_str, enabled)
+        })
+    }
+}
+
+/// Permanently deletes one personal confusion mapping by `slip`.
+///
+/// # Safety
+///
+/// `engine` and `slip` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_engine_delete_personal_confusion(
+    engine: *mut ChimeEngineHandle,
+    slip: *const c_char,
+) -> bool {
+    if slip.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees valid NUL-terminated UTF-8 string.
+    let slip_str = unsafe { CStr::from_ptr(slip) }.to_string_lossy();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, false, |eng| {
+            eng.delete_personal_confusion(&slip_str)
+        })
+    }
+}
+
+/// Rolls back the previous nightly personalization snapshot (`personal_confusion_map`,
+/// `personal_reranker_state`, and `personal-daily.imepack`).
+///
+/// # Safety
+///
+/// `engine` must be null or a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_engine_rollback_personalization(
+    engine: *mut ChimeEngineHandle,
+) -> bool {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(
+            engine,
+            false,
+            chime_core::ChimeEngine::rollback_personalization,
+        )
+    }
+}
+
+/// Resets all `RFC-121` personal evolution artifacts while keeping basic keyboard typing habits.
+///
+/// # Safety
+///
+/// `engine` must be null or a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_engine_reset_personalization(engine: *mut ChimeEngineHandle) {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), |eng| {
+            eng.reset_personalization();
+        });
+    }
+}
+
 /// Runs the isolated offline MLX selection-rewrite worker (`Chime --rewrite-worker`, `DES-370
 /// §2.1`) in default resident mode (`idle_timeout_secs = 0`).
 #[unsafe(no_mangle)]

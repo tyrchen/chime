@@ -7,6 +7,7 @@
 pub mod config;
 pub mod datetime;
 pub mod emoji;
+pub mod evolution;
 pub mod key;
 pub mod metrics;
 pub mod personalize;
@@ -1075,6 +1076,91 @@ impl ChimeEngine {
     ) -> chime_lexicon::EntityConsolidationReport {
         self.user_store
             .consolidate_entities_with_lexicon(Some(&self.lexicon), now_secs, force)
+    }
+
+    /// Runs the full `RFC-121` Nightly Personalization Flywheel (Stage 0 implicit edit mining +
+    /// optional resident 1.7B review -> Stage 1 personal confusion graph, L2-anchored keyboard
+    /// reranker head, and pure-Metal `BI-12L` Micro-LoRA -> Stage 3 60-case canary + personal
+    /// holdout dual-gate -> atomic promotion).
+    pub fn run_nightly_evolution(
+        &mut self,
+        opts: &evolution::NightlyEvolutionOptions,
+    ) -> chime_lexicon::DailyEvolutionReport {
+        let app_dir = self.app_support_dir.clone();
+        let report = evolution::run_nightly_evolution(
+            &mut self.user_store,
+            &self.lexicon,
+            app_dir.as_deref(),
+            opts,
+            None,
+        );
+        if report.promoted && report.lora_trained {
+            self.reload_assets();
+        }
+        report
+    }
+
+    /// Returns the most recent `limit` local daily evolution reports (newest first).
+    #[must_use]
+    pub fn recent_evolution_reports(
+        &self,
+        limit: usize,
+    ) -> Vec<chime_lexicon::DailyEvolutionReport> {
+        self.user_store.recent_evolution_reports(limit)
+    }
+
+    /// Returns all persisted personal acoustic/spelling confusion mappings (`clade:RFC-121`).
+    #[must_use]
+    pub fn personal_confusions(&self) -> &[chime_lexicon::PersonalConfusionEntry] {
+        self.user_store.personal_confusions()
+    }
+
+    /// Manually adds or strengthens a personal acoustic confusion mapping (`slip -> canonical`).
+    pub fn upsert_personal_confusion(
+        &mut self,
+        slip: &str,
+        canonical: &str,
+        confirm_count: u32,
+        now_secs: u64,
+    ) -> bool {
+        self.user_store.upsert_personal_confusion(
+            slip,
+            canonical,
+            "manual",
+            "manual",
+            now_secs,
+            confirm_count,
+        )
+    }
+
+    /// Enables or disables one personal confusion mapping without deleting it.
+    pub fn set_personal_confusion_enabled(&mut self, slip: &str, enabled: bool) -> bool {
+        self.user_store
+            .set_personal_confusion_enabled(slip, enabled)
+    }
+
+    /// Permanently deletes one personal confusion mapping.
+    pub fn delete_personal_confusion(&mut self, slip: &str) -> bool {
+        self.user_store.delete_personal_confusion(slip)
+    }
+
+    /// Atomically rolls back the last nightly personalization promotion (confusion map, personal
+    /// reranker head, and `personal-daily.imepack`).
+    pub fn rollback_personalization(&mut self) -> bool {
+        let db_ok = self.user_store.rollback_personalization_snapshot();
+        let pack_ok = evolution::rollback_personal_daily_pack(self.app_support_dir.as_deref());
+        if pack_ok {
+            self.reload_assets();
+        }
+        db_ok || pack_ok
+    }
+
+    /// Resets all `RFC-121` personal evolution artifacts (confusion map, personal reranker head,
+    /// daily evolution reports, and `personal-daily.imepack`).
+    pub fn reset_personalization(&mut self) {
+        self.user_store.reset_personalization();
+        evolution::remove_personal_daily_pack(self.app_support_dir.as_deref());
+        self.reload_assets();
     }
 
     /// Allocates a lightweight `session_id`, evicting the oldest session if over
@@ -3641,6 +3727,14 @@ impl ChimeEngine {
                 .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
             self.user_store
                 .record_negative_feedback(&reading, &wrong_span, trimmed);
+            let _ = self.user_store.upsert_personal_confusion(
+                &wrong_span,
+                trimmed,
+                &app_id,
+                "keyboard_repair",
+                now_epoch_secs,
+                1,
+            );
             let now_ms = now_epoch_secs.saturating_mul(1000);
             let last_voice_log_id = self.sessions[idx].last_voice_log_id;
             self.user_store.record_timeline_event(

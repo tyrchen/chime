@@ -4,6 +4,7 @@
 pub mod base_builder;
 pub mod builtin;
 pub mod compiled;
+pub mod evolution;
 pub(crate) mod generated {
     include!(concat!(env!("OUT_DIR"), "/generated_lexicon_data.rs"));
 }
@@ -20,6 +21,14 @@ use thiserror::Error;
 pub use crate::{
     base_builder::{annotate_chinese_word, build_comprehensive_lexicon},
     compiled::{CompiledDict, CompiledDictBuilder},
+    evolution::{
+        CROSS_MODAL_WINDOW_MS, DailyEvolutionReport, MinedImplicitEdit,
+        NIGHTLY_EVOLUTION_INTERVAL_SECS, PERSONALIZATION_SCHEMA_VERSION, PersonalConfusionEntry,
+        PersonalRerankerWeights, RERANKER_FEATURE_DIM, RerankerTrainingPair, TimelineEventRecord,
+        acoustic_plausibility, compute_surface_features, contains_sensitive_or_noise_pattern,
+        evaluate_personal_reranker_pairs, extract_minimal_diff_span, is_safe_confusion_pair,
+        mine_implicit_edits, normalize_confusion_slip, train_personal_reranker,
+    },
     importers::{
         ImportStats, import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml,
         parse_scel_bytes, parse_tsv_dict,

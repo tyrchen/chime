@@ -210,6 +210,30 @@ impl ChimeEngine {
                 out_lines.push(format!("history: {escaped}"));
             }
         }
+        // Line 7 (optional): `confusions: ...` verified personal acoustic confusion graph
+        // (`clade:RFC-121` §3.1) for Pass-1 hotword seeding, Pass-2 soft `[CTX]` bias, and
+        // `confirm_count >= 2` deterministic OOV/phrase direct repair.
+        let active_confs = self.user_store.active_personal_confusions();
+        if !active_confs.is_empty() {
+            let parts: Vec<String> = active_confs
+                .into_iter()
+                .take(64)
+                .map(|c| {
+                    let s = c
+                        .slip_raw
+                        .replace(['|', '\n', '\r'], " ")
+                        .replace("=>", " ");
+                    let t = c
+                        .canonical
+                        .replace(['|', '\n', '\r'], " ")
+                        .replace("=>", " ");
+                    format!("{s}=>{t}=>{}", c.confirm_count)
+                })
+                .collect();
+            if !parts.is_empty() {
+                out_lines.push(format!("confusions: {}", parts.join(" | ")));
+            }
+        }
         out_lines.join("\n")
     }
 
@@ -321,6 +345,14 @@ impl ChimeEngine {
                     .record_commit(&reading, &repaired_new, &app_id, now_secs);
             }
             let _ = self.promote_live_entity(&repaired_new);
+            let _ = self.user_store.upsert_personal_confusion(
+                &repaired_old,
+                &repaired_new,
+                &app_id,
+                "voice_repair",
+                now_secs,
+                1,
+            );
             self.user_store.record_timeline_event(
                 now_ms,
                 "voice_repair",

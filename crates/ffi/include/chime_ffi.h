@@ -170,6 +170,29 @@ void chime_voice_inprocess_destroy(ChimeInProcessVoiceHandle *handle);
 
 uint32_t chime_engine_valid_next_pinyin_keys(ChimeEngineHandle *engine, uint64_t session_id);
 uint32_t chime_engine_consolidate_entities(ChimeEngineHandle *engine, bool force);
+char *chime_engine_run_nightly_evolution_json(
+    ChimeEngineHandle *engine,
+    bool force,
+    bool enable_lora
+);
+char *chime_engine_evolution_status_json(ChimeEngineHandle *engine, uint32_t report_limit);
+bool chime_engine_upsert_personal_confusion(
+    ChimeEngineHandle *engine,
+    const char *slip,
+    const char *canonical,
+    uint32_t confirm_count
+);
+bool chime_engine_set_personal_confusion_enabled(
+    ChimeEngineHandle *engine,
+    const char *slip,
+    bool enabled
+);
+bool chime_engine_delete_personal_confusion(
+    ChimeEngineHandle *engine,
+    const char *slip
+);
+bool chime_engine_rollback_personalization(ChimeEngineHandle *engine);
+void chime_engine_reset_personalization(ChimeEngineHandle *engine);
 int32_t chime_rewrite_worker_main(void);
 int32_t chime_rewrite_worker_main_with_timeout(uint64_t idle_timeout_secs);
 int32_t chime_classify_selection_intent(

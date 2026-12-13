@@ -38,7 +38,10 @@ pub use crate::{
         AudioTowerConfig, Qwen3AsrEngine, StreamCache, TextDecoderConfig, TranscriptConfidence,
         VoiceModelConfig, VoiceQuantConfig,
     },
-    phonetic_rag::{PackDictRag, PhoneticMemoryIndex, normalize_fuzzy_syllable},
+    phonetic_rag::{
+        PackDictRag, PersonalConfusionGraph, PhoneticMemoryIndex, normalize_fuzzy_syllable,
+        parse_confusions_control_line,
+    },
     postprocess::{VoiceOutputStyle, clean_transcript, clean_transcript_with_style},
     protocol::{
         HostMsg, VoiceDebugTrace, VoiceLmRescueRpcRequest, VoiceLmRescueRpcResponse, WorkerMsg,
