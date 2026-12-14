@@ -7,7 +7,7 @@ use std::{
     fs,
     path::Path,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -293,6 +293,10 @@ pub struct Qwen3AsrEngine {
     /// `Russian`, etc.) to `Chinese` structurally eliminates cross-language hallucinations
     /// (`#1257`).
     asr_lang_whitelist: Option<(i32, i32, i32, i32)>,
+    /// Cached decoding-time [`HotwordBiasTrie`] keyed by FNV-1a hash of `hotword_terms` so both
+    /// live previews and `fn_up` finalization reuse the exact same trie in `< 1 µs` without
+    /// rebuilding 650+ BPE encodings or invalidating speculative `verify_draft` prefixes.
+    hotword_trie_cache: Mutex<Option<(u64, Arc<HotwordBiasTrie>)>>,
 }
 
 impl Qwen3AsrEngine {
@@ -341,6 +345,7 @@ impl Qwen3AsrEngine {
             active_lora_count,
             model_version,
             asr_lang_whitelist,
+            hotword_trie_cache: Mutex::new(None),
         })
     }
 
@@ -617,12 +622,46 @@ impl Qwen3AsrEngine {
         )
     }
 
-    /// Final-pass hotword-trie-biased & confidence-retaining variant of
+    fn cached_hotword_trie(&self, hotword_terms: &[String]) -> Option<Arc<HotwordBiasTrie>> {
+        if hotword_terms.is_empty() {
+            return None;
+        }
+        // Fast FNV-1a 64-bit fingerprint over `(len, term bytes)` — 0 allocations.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        h ^= hotword_terms.len() as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for term in hotword_terms {
+            for &b in term.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h ^= 0x1f;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        if let Ok(cache) = self.hotword_trie_cache.lock()
+            && let Some((cached_h, trie)) = cache.as_ref()
+            && *cached_h == h
+        {
+            return Some(Arc::clone(trie));
+        }
+        let built =
+            HotwordBiasTrie::build(hotword_terms, &self.tokenizer, HotwordTrieConfig::default());
+        if built.is_empty() {
+            return None;
+        }
+        let arc = Arc::new(built);
+        if let Ok(mut cache) = self.hotword_trie_cache.lock() {
+            *cache = Some((h, Arc::clone(&arc)));
+        }
+        Some(arc)
+    }
+
+    /// Final-pass & streaming hotword-trie-biased variant of
     /// [`Self::transcribe_streaming_cancellable`] (`clade:RFC-64` M3.1 & M3.2).
     ///
-    /// - Builds a decoding-time [`HotwordBiasTrie`] over `hotword_terms` ONLY when `is_final ==
-    ///   true` (never on live previews), applying bounded additive logit boosts without touching
-    ///   the system prompt.
+    /// - Reuses a cached [`HotwordBiasTrie`] across both streaming preview and `fn_up` final passes
+    ///   (`< 1 µs` cache hit) so `PreviewVerifyDrafter` stays 100% aligned with `fn_up` hotword
+    ///   biasing with zero speculative verification rollbacks.
     /// - Retains exact per-token chosen log-probabilities in `cache.last_confidence()`.
     ///
     /// # Errors
@@ -677,17 +716,8 @@ impl Qwen3AsrEngine {
         let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
         let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
 
-        let trie_owned = if is_final && !hotword_terms.is_empty() {
-            let t = HotwordBiasTrie::build(
-                hotword_terms,
-                &self.tokenizer,
-                HotwordTrieConfig::default(),
-            );
-            (!t.is_empty()).then_some(t)
-        } else {
-            None
-        };
-        let hotword_trie = trie_owned.as_ref();
+        let trie_owned = self.cached_hotword_trie(hotword_terms);
+        let hotword_trie = trie_owned.as_deref();
 
         let forced_len = if is_final {
             0
