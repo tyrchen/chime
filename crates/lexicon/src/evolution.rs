@@ -455,6 +455,18 @@ pub fn extract_in_field_manual_edits(
         };
         let win_str: String = win_chars.iter().collect();
         for (old_span, new_span) in extract_multi_span_diffs(clause, &win_str) {
+            // Block mid-backspace transient prefix truncations (`fly -> fl`, `record -> rec`) so
+            // 2-second AX polling never logs half-deleted words while the user is still typing.
+            if old_span.is_ascii()
+                && new_span.is_ascii()
+                && new_span.len() < old_span.len()
+                && new_span.len() <= 3
+                && old_span
+                    .to_ascii_lowercase()
+                    .starts_with(&new_span.to_ascii_lowercase())
+            {
+                continue;
+            }
             if !is_safe_confusion_pair(&old_span, &new_span) {
                 continue;
             }

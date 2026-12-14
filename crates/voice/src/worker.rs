@@ -2218,7 +2218,39 @@ impl ActiveUtterance {
     /// identical (`""`) so `StreamCache` audio features and speculative preview drafts stay warm.
     fn uses_empty_pass1_prompt_for_trie(&self) -> bool {
         crate::hotword_trie::HotwordTrieConfig::default().enabled
-            && (!self.phonetic_memory.is_empty() || !self.system_prompt.trim().is_empty())
+            && (!self.phonetic_memory.is_empty()
+                || !self.personal_confusions.is_empty()
+                || !self.system_prompt.trim().is_empty())
+    }
+
+    /// Collects the ordered hotword terms shared identically by streaming preview and `fn_up`
+    /// finalization so the cached `HotwordBiasTrie` keeps `PreviewVerifyDrafter` 100% aligned.
+    fn collect_hotword_terms(&self) -> Vec<String> {
+        if !crate::hotword_trie::HotwordTrieConfig::default().enabled {
+            return Vec::new();
+        }
+        let mut terms = self.personal_confusions.hotword_seed_terms();
+        for t in self.phonetic_memory.all_terms() {
+            if !terms.iter().any(|e| e.eq_ignore_ascii_case(&t)) {
+                terms.push(t);
+            }
+        }
+        for t in self
+            .system_prompt
+            .trim_start_matches("terms:")
+            .split([',', '，', ';', '\n'])
+        {
+            let clean = t.trim();
+            if !clean.is_empty() && !terms.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
+                terms.push(clean.to_string());
+            }
+        }
+        for t in self.pack_rag.hotword_seed_terms() {
+            if !terms.iter().any(|e| e.eq_ignore_ascii_case(t)) {
+                terms.push(t.clone());
+            }
+        }
+        terms
     }
 
     /// Opportunistically dispatches background pre-polishing on the idle `--rewrite-worker` Unix
@@ -2815,11 +2847,19 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
                         let eff_style = pipeline.pass1_postprocess_style();
                         let allow_replace =
                             pipeline == DeliveryPipeline::NativeWritten && utt.allows_replace(true);
+                        let preview_hotwords = if pipeline == DeliveryPipeline::TwoPassDeliver
+                            && utt.uses_empty_pass1_prompt_for_trie()
+                        {
+                            utt.collect_hotword_terms()
+                        } else {
+                            Vec::new()
+                        };
                         let preview_started_at = Instant::now();
                         let cancel = PreviewCancel::new(&control_gen, snap_gen);
-                        let preview_res = eng.transcribe_streaming_cancellable(
+                        let preview_res = eng.transcribe_streaming_with_hotwords(
                             &utt.active_pcm,
                             &eff_prompt,
+                            &preview_hotwords,
                             preview_budget,
                             &mut utt.stream_cache,
                             false,
@@ -3083,37 +3123,10 @@ fn finish_two_pass_deliver<W: io::Write>(
 ) -> Result<(), VoiceError> {
     let eff_prompt = DeliveryPipeline::TwoPassDeliver.pass1_prompt(utt);
     // Collect all personal memory terms (~450) + live screen terms for decoding-time bounded
-    // hotword prefix trie logit biasing (`clade:RFC-64` M3.2), removing hotwords from the Pass-1
-    // system prompt when trie biasing is enabled to prevent prompt-echo hallucinations.
+    // hotword prefix trie logit biasing (`clade:RFC-64` M3.2), matching streaming preview's exact
+    // cached `HotwordBiasTrie` so `PreviewVerifyDrafter` achieves ~100% acceptance on `fn_up`.
     let trie_enabled = crate::hotword_trie::HotwordTrieConfig::default().enabled;
-    let hotword_terms: Vec<String> = if trie_enabled {
-        let mut terms = utt.personal_confusions.hotword_seed_terms();
-        for t in utt.phonetic_memory.all_terms() {
-            if !terms.iter().any(|e| e.eq_ignore_ascii_case(&t)) {
-                terms.push(t);
-            }
-        }
-        for t in utt
-            .system_prompt
-            .trim_start_matches("terms:")
-            .split([',', '，', ';', '\n'])
-        {
-            let clean = t.trim();
-            if !clean.is_empty() && !terms.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
-                terms.push(clean.to_string());
-            }
-        }
-        // Seed top mounted domain `.imepack` technical hotwords (`PyTorch`, `vLLM`, `Haiku`,
-        // `GitHub`, `Kubernetes`, …) behind personal entities (`clade:RFC-119`).
-        for t in utt.pack_rag.hotword_seed_terms() {
-            if !terms.iter().any(|e| e.eq_ignore_ascii_case(t)) {
-                terms.push(t.clone());
-            }
-        }
-        terms
-    } else {
-        Vec::new()
-    };
+    let hotword_terms = utt.collect_hotword_terms();
     let pass1_prompt = if trie_enabled && !hotword_terms.is_empty() {
         ""
     } else {
@@ -3155,18 +3168,24 @@ fn finish_two_pass_deliver<W: io::Write>(
                 )?;
                 return Ok(());
             }
-            // Host-resident `BI-12L` surprisal gate & phonetically-constrained homophone rescue
-            // (`clade:RFC-99` P0, `0 MB` extra memory).
+            // Pre-apply deterministic `confirm_count >= 2` personal confusion repairs (`0.02 ms`,
+            // e.g. `face 一/二/6/8 -> phase 1/2/6/8`) BEFORE Pass-2 so Cursor-Guided Speculative
+            // PLD inside `Qwen3-1.7B` accepts already-repaired spans in one parallel pass instead
+            // of suffering 4+ autoregressive rollbacks (~400-550 ms saved on multi-edit sentences).
+            let pre_repaired_draft = utt
+                .personal_confusions
+                .apply_direct_repairs(&draft, utt.en_dict.as_deref());
             let protect_terms = collect_protect_terms(
-                &retrieve_pass2_rag_hits(utt, &draft),
+                &retrieve_pass2_rag_hits(utt, &pre_repaired_draft),
                 &utt.system_prompt,
                 &[],
             );
-            let lm_rescue = request_host_lm_rescue(stdout, lm_chan, utt, &draft, &protect_terms);
+            let lm_rescue =
+                request_host_lm_rescue(stdout, lm_chan, utt, &pre_repaired_draft, &protect_terms);
             let rescued_draft = lm_rescue
                 .as_ref()
-                .map_or(draft.as_str(), |r| r.rescued_draft.as_str());
-            let lm_rescued_changed = rescued_draft != draft;
+                .map_or(pre_repaired_draft.as_str(), |r| r.rescued_draft.as_str());
+            let lm_rescued_changed = rescued_draft != pre_repaired_draft;
 
             let p2 = execute_deliver_pass2(
                 eng,
