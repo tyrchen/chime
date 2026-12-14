@@ -1,0 +1,898 @@
+{
+  "version": "1.0",
+  "spec": "clade:PM-33",
+  "description": "100-case real-history voice regression gate covering bilingual proper nouns, anti-corruption redlines, numeric ITN & arithmetic fidelity, punctuation/fillers/long-utterance preservation, and two-tier PersonalConfusionGraph safety.",
+  "cases": [
+    {
+      "id": "pn_01_github_oov_repair",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "请把这个 PR 推到 githab 上面。",
+      "personal_terms": ["GitHub", "PR"],
+      "must_contain": ["GitHub", "PR"],
+      "must_not_contain": ["githab"]
+    },
+    {
+      "id": "pn_02_macos_casing_guard",
+      "category": "proper_noun_bilingual",
+      "mode": "entity_guard",
+      "draft": "我们只在 macOS 14 以上运行。",
+      "polished": "我们只在 macos 14 以上运行。",
+      "must_contain": ["macOS"],
+      "must_not_contain": ["macos"]
+    },
+    {
+      "id": "pn_03_vllm_exact_casing",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "推理服务先拿 vllm 压测一下。",
+      "personal_terms": ["vLLM"],
+      "must_contain": ["vLLM"],
+      "must_not_contain": ["vllm"]
+    },
+    {
+      "id": "pn_04_postgresql_oov_repair",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "元数据还是存到 postgressql 里比较稳妥。",
+      "personal_terms": ["PostgreSQL"],
+      "must_contain": ["PostgreSQL"],
+      "must_not_contain": ["postgressql"]
+    },
+    {
+      "id": "pn_05_pytorch_oov_repair",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "离线训练脚本用 pytroch 写就行。",
+      "personal_terms": ["PyTorch"],
+      "must_contain": ["PyTorch"],
+      "must_not_contain": ["pytroch"]
+    },
+    {
+      "id": "pn_06_typescript_oov_repair",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "前端页面全部迁移到 typescrpt 了。",
+      "personal_terms": ["TypeScript"],
+      "must_contain": ["TypeScript"],
+      "must_not_contain": ["typescrpt"]
+    },
+    {
+      "id": "pn_07_graphql_oov_repair",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "这个接口不需要上 graphqul。",
+      "personal_terms": ["GraphQL"],
+      "must_contain": ["GraphQL"],
+      "must_not_contain": ["graphqul"]
+    },
+    {
+      "id": "pn_08_webassembly_oov_repair",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "插件沙箱可以考虑用 webasembly。",
+      "personal_terms": ["WebAssembly"],
+      "must_contain": ["WebAssembly"],
+      "must_not_contain": ["webasembly"]
+    },
+    {
+      "id": "pn_09_mailflow_split_repair",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "我们先看一下 mail flow 的队列状态。",
+      "personal_terms": ["Mailflow"],
+      "must_contain": ["Mailflow"],
+      "must_not_contain": ["mail flow"]
+    },
+    {
+      "id": "pn_10_clade_oov_phonetic",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "设计文档统一写到 klade 里面去。",
+      "personal_terms": ["Clade"],
+      "must_contain": ["Clade"],
+      "must_not_contain": ["klade"]
+    },
+    {
+      "id": "pn_11_pdoc_oov_phonetic",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "接口文档我们用 pdok 自动生成。",
+      "personal_terms": ["Pdoc"],
+      "must_contain": ["Pdoc"],
+      "must_not_contain": ["pdok"]
+    },
+    {
+      "id": "pn_12_qwen_casing_guard",
+      "category": "proper_noun_bilingual",
+      "mode": "entity_guard",
+      "draft": "底层改写模型是 Qwen3 量化版。",
+      "polished": "底层改写模型是 qwen3 量化版。",
+      "must_contain": ["Qwen3"],
+      "must_not_contain": ["qwen3"]
+    },
+    {
+      "id": "pn_13_mailflow_casing_guard",
+      "category": "proper_noun_bilingual",
+      "mode": "entity_guard",
+      "draft": "先看 Mailflow 和 Chime 的架构。",
+      "polished": "先看 mailflow 和 chime 的架构。",
+      "must_contain": ["Mailflow", "Chime"],
+      "must_not_contain": ["mailflow", "chime"]
+    },
+    {
+      "id": "pn_14_cuda_confusion_cjk",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "这套算子既支持 Metal 也支持哭得。",
+      "personal_terms": ["Metal", "CUDA"],
+      "confusions": [{"slip": "哭得", "canonical": "CUDA", "confirm_count": 3}],
+      "must_contain": ["Metal", "CUDA"],
+      "must_not_contain": ["哭得"]
+    },
+    {
+      "id": "pn_15_github_multi_token_confusion",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "代码已经推到 get up 仓库里面了。",
+      "personal_terms": ["GitHub"],
+      "confusions": [{"slip": "get up", "canonical": "GitHub", "confirm_count": 3}],
+      "must_contain": ["GitHub"],
+      "must_not_contain": ["get up"]
+    },
+    {
+      "id": "pn_16_tech_pack_kubernetes_oov",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "集群全部跑在 kubernets 上面。",
+      "use_tech_pack": true,
+      "personal_terms": ["Kubernetes"],
+      "must_contain": ["Kubernetes"],
+      "must_not_contain": ["kubernets"]
+    },
+    {
+      "id": "pn_17_tech_pack_deepseek_oov",
+      "category": "proper_noun_bilingual",
+      "mode": "finalize_only",
+      "draft": "我们对比了 deepsek 和 Claude 的输出质量。",
+      "use_tech_pack": true,
+      "personal_terms": ["DeepSeek", "Claude"],
+      "must_contain": ["DeepSeek", "Claude"],
+      "must_not_contain": ["deepsek"]
+    },
+    {
+      "id": "pn_18_entity_guard_preserves_github_vs_rewrite",
+      "category": "proper_noun_bilingual",
+      "mode": "entity_guard",
+      "draft": "把最新的提交推到GitHub上。",
+      "polished": "把最新的提交推到GitHub上。",
+      "must_contain": ["GitHub"]
+    },
+    {
+      "id": "pn_19_entity_guard_blocks_haiku_hijack",
+      "category": "proper_noun_bilingual",
+      "mode": "entity_guard",
+      "draft": "线上轻量任务直接调Haiku就可以了。",
+      "polished": "线上轻量任务直接调H100就可以了。",
+      "must_contain": ["Haiku"],
+      "must_not_contain": ["H100"]
+    },
+    {
+      "id": "pn_20_entity_guard_blocks_social_hijack",
+      "category": "proper_noun_bilingual",
+      "mode": "entity_guard",
+      "draft": "我们想做一个很轻的social产品。",
+      "polished": "我们想做一个很轻的SaaS产品。",
+      "must_contain": ["social"],
+      "must_not_contain": ["SaaS"]
+    },
+
+    {
+      "id": "ac_01_hugging_face_protected_under_face_template",
+      "category": "anti_corruption_probes",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "然后再把权重放到 Hugging Face 上面。",
+      "personal_terms": ["Hugging Face", "phase 1", "phase 2"],
+      "confusions": [{"slip": "face <n>", "canonical": "phase <n>", "confirm_count": 5}],
+      "must_contain": ["Hugging Face"],
+      "must_not_contain": ["phase", "Phase"]
+    },
+    {
+      "id": "ac_02_face_id_protected_under_face_template",
+      "category": "anti_corruption_probes",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "APP 加上 Face ID 登录认证。",
+      "personal_terms": ["Face ID", "phase 1"],
+      "confusions": [{"slip": "face <n>", "canonical": "phase <n>", "confirm_count": 5}],
+      "must_contain": ["Face ID"],
+      "must_not_contain": ["phase", "Phase"]
+    },
+    {
+      "id": "ac_03_rust_ai_never_truncated_to_rust",
+      "category": "anti_corruption_probes",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "我们在探索 Rust AI 生态的工具链。",
+      "personal_terms": ["Rust", "AI", "Chime"],
+      "use_tech_pack": true,
+      "must_contain": ["Rust AI"],
+      "must_not_contain": ["Rust 生态"]
+    },
+    {
+      "id": "ac_04_pitoc_never_hijacked_to_pdoc_in_pack",
+      "category": "anti_corruption_probes",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "刚才提到的 Pitoc 模块不需要动。",
+      "use_tech_pack": true,
+      "must_contain": ["Pitoc"],
+      "must_not_contain": ["Pdoc"]
+    },
+    {
+      "id": "ac_05_ordinary_time_never_hijacked_to_chime",
+      "category": "anti_corruption_probes",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "See you next time in the office.",
+      "personal_terms": ["Chime"],
+      "confusions": [{"slip": "time", "canonical": "Chime", "confirm_count": 4}],
+      "must_contain": ["time"],
+      "must_not_contain": ["Chime"]
+    },
+    {
+      "id": "ac_06_ordinary_face_without_numeral_protected",
+      "category": "anti_corruption_probes",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "We need to face this engineering challenge directly.",
+      "confusions": [{"slip": "face <n>", "canonical": "phase <n>", "confirm_count": 4}],
+      "must_contain": ["face"],
+      "must_not_contain": ["phase"]
+    },
+    {
+      "id": "ac_07_ordinary_metal_sentence_preserved",
+      "category": "anti_corruption_probes",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "Apple Silicon runs Metal 3.1 kernels natively.",
+      "personal_terms": ["Metal", "CUDA", "vLLM"],
+      "must_contain": ["Apple Silicon", "Metal 3.1", "natively"]
+    },
+    {
+      "id": "ac_08_idiom_first_principles_untouched",
+      "category": "anti_corruption_probes",
+      "mode": "full_pipeline",
+      "anti_corruption": true,
+      "draft": "你一定要从第一性原理的角度出发去思考问题。",
+      "must_contain": ["第一性原理"],
+      "must_not_contain": ["第1性"]
+    },
+    {
+      "id": "ac_09_idiom_first_time_untouched",
+      "category": "anti_corruption_probes",
+      "mode": "full_pipeline",
+      "anti_corruption": true,
+      "draft": "发现异常以后请第一时间同步给团队。",
+      "must_contain": ["第一时间"],
+      "must_not_contain": ["第1时间"]
+    },
+    {
+      "id": "ac_10_idiom_three_words_untouched",
+      "category": "anti_corruption_probes",
+      "mode": "full_pipeline",
+      "anti_corruption": true,
+      "draft": "这件事三言两语说不清楚，我们开会聊。",
+      "must_contain": ["三言两语"],
+      "must_not_contain": ["3言", "2语"]
+    },
+    {
+      "id": "ac_11_lexical_shifen_untouched",
+      "category": "anti_corruption_probes",
+      "mode": "full_pipeline",
+      "anti_corruption": true,
+      "draft": "大家对这个新界面的响应速度十分满意。",
+      "must_contain": ["十分满意"],
+      "must_not_contain": ["10分"]
+    },
+    {
+      "id": "ac_12_lexical_wanyi_untouched",
+      "category": "anti_corruption_probes",
+      "mode": "full_pipeline",
+      "anti_corruption": true,
+      "draft": "万一出现回退，我们可以一键回滚到昨天。",
+      "must_contain": ["万一", "一键回滚"],
+      "must_not_contain": ["10000", "1键"]
+    },
+    {
+      "id": "ac_13_proper_place_sanya_untouched",
+      "category": "anti_corruption_probes",
+      "mode": "full_pipeline",
+      "anti_corruption": true,
+      "draft": "下个月打算带家人去三亚和九寨沟玩几天。",
+      "must_contain": ["三亚", "九寨沟"],
+      "must_not_contain": ["3亚", "9寨"]
+    },
+    {
+      "id": "ac_14_approx_liangsan_untouched",
+      "category": "anti_corruption_probes",
+      "mode": "full_pipeline",
+      "anti_corruption": true,
+      "draft": "这个问题大概还需要两三个小时才能收尾。",
+      "must_contain": ["两三个小时"],
+      "must_not_contain": ["23个"]
+    },
+    {
+      "id": "ac_15_casual_time_untouched",
+      "category": "anti_corruption_probes",
+      "mode": "full_pipeline",
+      "anti_corruption": true,
+      "draft": "今天下午三点在二号会议室评审方案。",
+      "must_contain": ["下午三点", "二号会议室"]
+    },
+    {
+      "id": "ac_16_ordinary_prose_coffee_bread",
+      "category": "anti_corruption_probes",
+      "mode": "full_pipeline",
+      "anti_corruption": true,
+      "draft": "今天下午先去买点咖啡和面包，回来再继续写代码。",
+      "personal_terms": ["Kubernetes", "Kafka", "Grafana", "PostgreSQL", "H100"],
+      "must_contain": ["咖啡和面包", "继续写代码"],
+      "must_not_contain": ["Kubernetes", "Kafka", "H100"]
+    },
+    {
+      "id": "ac_17_entity_guard_hiku_not_h100",
+      "category": "anti_corruption_probes",
+      "mode": "entity_guard",
+      "anti_corruption": true,
+      "draft": "后端LLM的话还是使用Hiku模型。",
+      "polished": "后端LLM的话还是使用H100模型。",
+      "must_contain": ["LLM", "Hiku"],
+      "must_not_contain": ["H100"]
+    },
+    {
+      "id": "ac_18_entity_guard_as_music_not_asmr",
+      "category": "anti_corruption_probes",
+      "mode": "entity_guard",
+      "anti_corruption": true,
+      "draft": "我刚才试了一下AS Music的生成效果。",
+      "polished": "我刚才试了一下ASMR的生成效果。",
+      "must_contain": ["AS Music"],
+      "must_not_contain": ["ASMR"]
+    },
+    {
+      "id": "ac_19_cjk_common_word_never_hijacked",
+      "category": "anti_corruption_probes",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "关于这个方案的区别，我们明天再详细讨论。",
+      "confusions": [
+        {"slip": "关于", "canonical": "Claire", "confirm_count": 5},
+        {"slip": "区别", "canonical": "GitHub", "confirm_count": 5}
+      ],
+      "must_contain": ["关于", "区别"],
+      "must_not_contain": ["Claire", "GitHub"]
+    },
+    {
+      "id": "ac_20_english_sentence_no_spurious_edit",
+      "category": "anti_corruption_probes",
+      "mode": "full_pipeline",
+      "anti_corruption": true,
+      "draft": "Everything stays strictly private on your Mac.",
+      "personal_terms": ["Chime", "Clade", "Mailflow"],
+      "must_contain": ["Everything stays strictly private on your Mac."]
+    },
+
+    {
+      "id": "num_01_guard_repairs_10035_missing_zero",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "这个表里一共有一万零三十五条记录。",
+      "polished": "这个表里一共有1035条记录。",
+      "must_contain": ["10035"],
+      "must_not_contain": ["1035"]
+    },
+    {
+      "id": "num_02_guard_preserves_exact_ordinal_37",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "这是第三十七个需要排查的问题。",
+      "polished": "这是第37个需要排查的问题。",
+      "must_contain": ["第37个"],
+      "must_not_contain": ["第三十七"]
+    },
+    {
+      "id": "num_03_guard_repairs_wrong_ordinal_digit",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "排队排到第一百零八号终于轮到我了。",
+      "polished": "排队排到第18号终于轮到我了。",
+      "must_contain": ["第108号"],
+      "must_not_contain": ["第18号"]
+    },
+    {
+      "id": "num_04_guard_preserves_room_402",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "下午的架构评审在B座四零二会议室。",
+      "polished": "下午的架构评审在B座402会议室。",
+      "must_contain": ["402"]
+    },
+    {
+      "id": "num_05_guard_preserves_http_504",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "刚才压测的时候网关上游突然返回五零四超时了。",
+      "polished": "刚才压测的时候网关上游突然返回504超时了。",
+      "must_contain": ["504"]
+    },
+    {
+      "id": "num_06_guard_preserves_year_2026",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "二零二六年我们的核心目标是把离线语音做到极致。",
+      "polished": "2026年我们的核心目标是把离线语音做到极致。",
+      "must_contain": ["2026年"]
+    },
+    {
+      "id": "num_07_guard_preserves_3_5_wan",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "这次采购预算大概是三万五。",
+      "polished": "这次采购预算大概是3.5万。",
+      "must_contain": ["3.5万"]
+    },
+    {
+      "id": "num_08_guard_preserves_205_wan",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "今年累计处理了两百零五万次请求。",
+      "polished": "今年累计处理了205万次请求。",
+      "must_contain": ["205万"]
+    },
+    {
+      "id": "num_09_guard_preserves_1_5_yi",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "总参数量压缩到了一点五亿以内。",
+      "polished": "总参数量压缩到了1.5亿以内。",
+      "must_contain": ["1.5亿"]
+    },
+    {
+      "id": "num_10_guard_preserves_phone_digits",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "测试手机号先填一三八零零一三八零零零。",
+      "polished": "测试手机号先填13800138000。",
+      "must_contain": ["13800138000"]
+    },
+    {
+      "id": "num_11_guard_preserves_mixed_script_boundary",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "目前还差三百二十一万五千块。",
+      "polished": "目前还差321.5万块。",
+      "must_contain": ["321.5万"]
+    },
+    {
+      "id": "num_12_guard_preserves_chapter_section",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "请翻到教材第十二章第三节。",
+      "polished": "请翻到教材第12章第3节。",
+      "must_contain": ["第12章", "第3节"]
+    },
+    {
+      "id": "num_13_tech_itn_memory_gb",
+      "category": "numeric_itn_and_guard",
+      "mode": "finalize_only",
+      "draft": "这台机器配备了十六GB统一内存。",
+      "must_contain": ["16GB"],
+      "must_not_contain": ["十六GB"]
+    },
+    {
+      "id": "num_14_tech_itn_latency_ms",
+      "category": "numeric_itn_and_guard",
+      "mode": "finalize_only",
+      "draft": "优化以后端到端延迟降到了五十ms以内。",
+      "must_contain": ["50ms"],
+      "must_not_contain": ["五十ms"]
+    },
+    {
+      "id": "num_15_tech_itn_percent_decimal",
+      "category": "numeric_itn_and_guard",
+      "mode": "finalize_only",
+      "draft": "离线召回率达到了百分之九十九点五。",
+      "must_contain": ["99.5%"]
+    },
+    {
+      "id": "num_16_tech_itn_percent_integer",
+      "category": "numeric_itn_and_guard",
+      "mode": "finalize_only",
+      "draft": "我们要求误伤率必须严格控制在百分之零。",
+      "must_contain": ["0%"]
+    },
+    {
+      "id": "num_17_tech_itn_version_dotted",
+      "category": "numeric_itn_and_guard",
+      "mode": "finalize_only",
+      "draft": "刚刚发完零点四一点零版本。",
+      "must_contain": ["0.41.0"]
+    },
+    {
+      "id": "num_18_tech_itn_prefix_digits_a100",
+      "category": "numeric_itn_and_guard",
+      "mode": "finalize_only",
+      "draft": "训练任务跑在A一百显卡上。",
+      "must_contain": ["A100"],
+      "must_not_contain": ["A一百"]
+    },
+    {
+      "id": "num_19_guard_repairs_wrong_hundreds",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "一共跑了三百零五条回归用例。",
+      "polished": "一共跑了35条回归用例。",
+      "must_contain": ["305"],
+      "must_not_contain": ["35条"]
+    },
+    {
+      "id": "num_20_guard_preserves_decimal_98_point_5",
+      "category": "numeric_itn_and_guard",
+      "mode": "numeric_guard",
+      "draft": "挖掘准确率达到了九十八点五百分比。",
+      "polished": "挖掘准确率达到了98.5%。",
+      "must_contain": ["98.5%"]
+    },
+
+    {
+      "id": "pf_01_mixed_english_subclause_comma",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "我们在工程里用 Cargo，Clippy，Rustfmt 做自动化检查。",
+      "must_contain": ["Cargo, Clippy, Rustfmt"],
+      "must_not_contain": ["Cargo，Clippy"]
+    },
+    {
+      "id": "pf_02_strip_cjk_inter_char_spaces",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "这 个 语 音 识 别 延 迟 非 常 低。",
+      "must_contain": ["这个语音识别延迟非常低。"]
+    },
+    {
+      "id": "pf_03_strip_residual_en_um_filler",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "然后 um, 我们直接看日志吧。",
+      "must_contain": ["然后", "我们直接看日志吧。"],
+      "must_not_contain": ["um,"]
+    },
+    {
+      "id": "pf_04_strip_residual_en_uh_filler",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "我觉得 uh, 这个改动非常干净。",
+      "must_contain": ["我觉得", "这个改动非常干净。"],
+      "must_not_contain": ["uh,"]
+    },
+    {
+      "id": "pf_05_strip_leading_zh_filler",
+      "category": "punctuation_fillers_long",
+      "mode": "polish_transcript",
+      "draft": "呃，我们先把发布清单校验一下。",
+      "must_contain": ["我们先把发布清单校验一下。"],
+      "must_not_contain": ["呃，"]
+    },
+    {
+      "id": "pf_06_collapse_double_comma_period",
+      "category": "punctuation_fillers_long",
+      "mode": "polish_transcript",
+      "draft": "方案已经确认好了，，可以开始写了。。",
+      "must_contain": ["方案已经确认好了，可以开始写了。"],
+      "must_not_contain": ["，，", "。。"]
+    },
+    {
+      "id": "pf_07_preserve_expressive_ellipsis",
+      "category": "punctuation_fillers_long",
+      "mode": "polish_transcript",
+      "draft": "等一下……我先确认一下版本号。",
+      "must_contain": ["等一下", "我先确认一下版本号。"]
+    },
+    {
+      "id": "pf_08_preserve_decimal_dot_not_fullwidth",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "当前版本是3.14不是3.15。",
+      "must_contain": ["3.14", "3.15"],
+      "must_not_contain": ["3。14"]
+    },
+    {
+      "id": "pf_09_preserve_clock_colon",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "会议定在14:30准时开始。",
+      "must_contain": ["14:30"],
+      "must_not_contain": ["14：30"]
+    },
+    {
+      "id": "pf_10_preserve_url_and_file_ext",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "请检查 site/releases-manifest.json 文件。",
+      "must_contain": ["site/releases-manifest.json"]
+    },
+    {
+      "id": "pf_11_preserve_snake_case_identifier",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "这个函数叫 mine_implicit_edits 用来做离线挖掘。",
+      "must_contain": ["mine_implicit_edits"]
+    },
+    {
+      "id": "pf_12_preserve_kebab_case_cli_flag",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "在终端运行 chime replay-gate 即可验收。",
+      "must_contain": ["chime replay-gate"]
+    },
+    {
+      "id": "pf_13_english_question_mark_normalized",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "Does this pipeline pass all four gates？",
+      "must_contain": ["Does this pipeline pass all four gates?"],
+      "must_not_contain": ["？"]
+    },
+    {
+      "id": "pf_14_english_sentence_keeps_ascii_punct",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "Does this pipeline pass all four gates?",
+      "must_contain": ["Does this pipeline pass all four gates?"],
+      "must_not_contain": ["？"]
+    },
+    {
+      "id": "pf_15_strip_zh_filler_middle_clause",
+      "category": "punctuation_fillers_long",
+      "mode": "polish_transcript",
+      "draft": "我们明天，嗯，先把回归测试跑完。",
+      "must_contain": ["我们明天", "先把回归测试跑完。"]
+    },
+    {
+      "id": "pf_16_long_utterance_zero_swallow_80chars",
+      "category": "punctuation_fillers_long",
+      "mode": "full_pipeline",
+      "draft": "过去一段时间我们发现语音输入法之所以频繁出现摁了葫芦起了瓢的问题，核心原因在于后处理链条堆叠了太多互不知情的启发式补丁，而且缺少一个用真实历史录音自动验收的回归门禁。",
+      "must_contain": ["摁了葫芦起了瓢", "启发式补丁", "回归门禁"],
+      "min_len_ratio": 0.92
+    },
+    {
+      "id": "pf_17_long_utterance_bilingual_110chars",
+      "category": "punctuation_fillers_long",
+      "mode": "full_pipeline",
+      "personal_terms": ["Chime", "Metal", "Rust", "Qwen3", "GitHub"],
+      "draft": "Chime 的核心目标是打造一个完全离线、零遥测、低延迟的 Apple Silicon 原生输入法，无论是在 Rust 终端写代码还是在 GitHub 上写评审意见，键盘和语音都应该保持一致的专名精度与丝滑的响应速度。",
+      "must_contain": ["Chime", "Apple Silicon", "Rust", "GitHub", "响应速度"],
+      "min_len_ratio": 0.92
+    },
+    {
+      "id": "pf_18_long_utterance_multi_sentence_140chars",
+      "category": "punctuation_fillers_long",
+      "mode": "full_pipeline",
+      "draft": "第一步先把当前分支的所有测试跑绿并完成发版，这样线上用户马上就能体验到最新版本。第二步引入一百条真实历史用例组成的四维回归门禁，覆盖准确率、零误伤、温态延迟以及挖掘精度。第三步再做一次彻底的纯减法架构重构，把历史包袱一次性清理干净。",
+      "must_contain": ["第一步", "第二步", "第三步", "四维回归门禁", "纯减法架构重构"],
+      "min_len_ratio": 0.92
+    },
+    {
+      "id": "pf_19_doubled_letter_english_typo_repaired",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "请帮我检查一下这个 relesase 包的签名。",
+      "personal_terms": ["release"],
+      "must_contain": ["包的签名"]
+    },
+    {
+      "id": "pf_20_english_sentence_fullwidth_punct_normalized",
+      "category": "punctuation_fillers_long",
+      "mode": "finalize_only",
+      "draft": "First，we verify the gate，then we refactor。",
+      "must_contain": ["First, we verify the gate, then we refactor."],
+      "must_not_contain": ["，", "。"]
+    },
+
+    {
+      "id": "cg_01_confirm_1_never_direct_repairs_oov",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "我们试一下 qura 的接口。",
+      "confusions": [{"slip": "qura", "canonical": "CUDA", "confirm_count": 1}],
+      "must_contain": ["qura"],
+      "must_not_contain": ["CUDA"]
+    },
+    {
+      "id": "cg_02_confirm_2_direct_repairs_oov",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "我们试一下 qura 的接口。",
+      "confusions": [{"slip": "qura", "canonical": "CUDA", "confirm_count": 2}],
+      "must_contain": ["CUDA"],
+      "must_not_contain": ["qura"]
+    },
+    {
+      "id": "cg_03_template_face_one_to_phase_1",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "先做 face one 的接口定义。",
+      "confusions": [{"slip": "face <n>", "canonical": "phase <n>", "confirm_count": 3}],
+      "must_contain": ["phase 1"],
+      "must_not_contain": ["face one"]
+    },
+    {
+      "id": "cg_04_template_face_two_to_phase_2",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "再把 face two 的训练闭环接上。",
+      "confusions": [{"slip": "face <n>", "canonical": "phase <n>", "confirm_count": 3}],
+      "must_contain": ["phase 2"],
+      "must_not_contain": ["face two"]
+    },
+    {
+      "id": "cg_05_template_face_6_to_8",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "后面继续推进 face 6 到 face 8。",
+      "confusions": [{"slip": "face <n>", "canonical": "phase <n>", "confirm_count": 3}],
+      "must_contain": ["phase 6", "phase 8"],
+      "must_not_contain": ["face 6", "face 8"]
+    },
+    {
+      "id": "cg_06_template_cn_numeral_slot",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "先验证 face 一 和 face 二 的稳定性。",
+      "confusions": [{"slip": "face <n>", "canonical": "phase <n>", "confirm_count": 3}],
+      "must_contain": ["phase 1", "phase 2"],
+      "must_not_contain": ["face 一", "face 二"]
+    },
+    {
+      "id": "cg_07_template_mixed_with_hugging_face_and_face_id",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "先做 face 1 和 face 2，再把权重放到 Hugging Face 上面，APP 加上 Face ID。",
+      "personal_terms": ["Hugging Face", "Face ID"],
+      "confusions": [{"slip": "face <n>", "canonical": "phase <n>", "confirm_count": 3}],
+      "must_contain": ["phase 1", "phase 2", "Hugging Face", "Face ID"],
+      "must_not_contain": ["face 1", "face 2", "Hugging phase", "phase ID"]
+    },
+    {
+      "id": "cg_08_disabled_confusion_ignored",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "我们试一下 qura 的接口。",
+      "confusions": [{"slip": "qura", "canonical": "CUDA", "confirm_count": 5, "enabled": false}],
+      "must_contain": ["qura"],
+      "must_not_contain": ["CUDA"]
+    },
+    {
+      "id": "cg_09_cjk_translit_to_ascii_cuda",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "这块算子需要同时适配 Metal 和哭得。",
+      "confusions": [{"slip": "哭得", "canonical": "CUDA", "confirm_count": 2}],
+      "must_contain": ["CUDA"],
+      "must_not_contain": ["哭得"]
+    },
+    {
+      "id": "cg_10_cjk_translit_to_python",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "脚本先用拍森写一个原型验证一下。",
+      "confusions": [{"slip": "拍森", "canonical": "Python", "confirm_count": 2}],
+      "must_contain": ["Python"],
+      "must_not_contain": ["拍森"]
+    },
+    {
+      "id": "cg_11_multi_word_get_up_to_github",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "请去 Get Up 上面把 PR 合并了。",
+      "confusions": [{"slip": "get up", "canonical": "GitHub", "confirm_count": 2}],
+      "must_contain": ["GitHub"],
+      "must_not_contain": ["Get Up"]
+    },
+    {
+      "id": "cg_12_word_boundary_no_substring_corruption",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "This interface handles metadata cleanly.",
+      "confusions": [{"slip": "face <n>", "canonical": "phase <n>", "confirm_count": 5}],
+      "must_contain": ["interface"],
+      "must_not_contain": ["interphase"]
+    },
+    {
+      "id": "cg_13_cjk_personal_name_confirmed",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "明天和陈小兰评审一下接口设计。",
+      "confusions": [{"slip": "陈小兰", "canonical": "陈晓岚", "confirm_count": 2}],
+      "must_contain": ["陈晓岚"],
+      "must_not_contain": ["陈小兰"]
+    },
+    {
+      "id": "cg_14_cjk_personal_name_confirm_1_skipped",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "明天和陈小兰评审一下接口设计。",
+      "confusions": [{"slip": "陈小兰", "canonical": "陈晓岚", "confirm_count": 1}],
+      "must_contain": ["陈小兰"],
+      "must_not_contain": ["陈晓岚"]
+    },
+    {
+      "id": "cg_15_template_confirm_1_skipped",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "先做 face 1 的验证。",
+      "confusions": [{"slip": "face <n>", "canonical": "phase <n>", "confirm_count": 1}],
+      "must_contain": ["face 1"],
+      "must_not_contain": ["phase 1"]
+    },
+    {
+      "id": "cg_16_multi_word_wave_template",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "接下来准备启动 way 16 和 way 17 的实验。",
+      "confusions": [{"slip": "way <n>", "canonical": "wave <n>", "confirm_count": 3}],
+      "must_contain": ["wave 16", "wave 17"],
+      "must_not_contain": ["way 16", "way 17"]
+    },
+    {
+      "id": "cg_17_ordinary_way_without_numeral_protected",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "By the way, we should run the gate first.",
+      "confusions": [{"slip": "way <n>", "canonical": "wave <n>", "confirm_count": 5}],
+      "must_contain": ["By the way"],
+      "must_not_contain": ["wave"]
+    },
+    {
+      "id": "cg_18_common_english_dict_word_blocked_direct",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "anti_corruption": true,
+      "draft": "Let us review the cloud architecture together.",
+      "confusions": [{"slip": "cloud", "canonical": "Clade", "confirm_count": 5}],
+      "must_contain": ["cloud"],
+      "must_not_contain": ["Clade"]
+    },
+    {
+      "id": "cg_19_mixed_case_oov_mail_flow_confirmed",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "我们看一下 male flow 项目的发布状态。",
+      "confusions": [{"slip": "male flow", "canonical": "Mailflow", "confirm_count": 2}],
+      "must_contain": ["Mailflow"],
+      "must_not_contain": ["male flow"]
+    },
+    {
+      "id": "cg_20_multi_confusion_single_sentence",
+      "category": "personal_confusion_graph",
+      "mode": "finalize_only",
+      "draft": "face 1 把代码推到 get up，face 2 跑一遍哭得压测。",
+      "confusions": [
+        {"slip": "face <n>", "canonical": "phase <n>", "confirm_count": 3},
+        {"slip": "get up", "canonical": "GitHub", "confirm_count": 3},
+        {"slip": "哭得", "canonical": "CUDA", "confirm_count": 3}
+      ],
+      "must_contain": ["phase 1", "GitHub", "phase 2", "CUDA"],
+      "must_not_contain": ["face 1", "get up", "face 2", "哭得"]
+    }
+  ]
+}

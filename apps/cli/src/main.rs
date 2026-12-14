@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod bench_extra;
+mod replay_gate;
 
 use std::{
     fs,
@@ -406,6 +407,50 @@ enum Commands {
         /// Path to `user_store.db`.
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+    /// Runs the 4-dimensional real-history voice regression gate (`clade:PM-33` P0 #1).
+    ReplayGate {
+        /// Curated 100-case real-history voice regression JSON suite.
+        #[arg(long, default_value = "benchmarks/voice_replay_gate_100.json")]
+        suite: PathBuf,
+        /// Optional compiled `.imedict` for English dictionary protection.
+        #[arg(long)]
+        en_dict: Option<PathBuf>,
+        /// Optional `tech-developer.imepack` directory for domain OOV & anti-hijack probes.
+        #[arg(long)]
+        tech_pack: Option<PathBuf>,
+        /// Optional `user_store.db` path for read-only Dimension-4 miner Precision & live log
+        /// stats.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional directory of real `.wav` debug recordings for Dimension-3 warm latency
+        /// redlines.
+        #[arg(long)]
+        wav_dir: Option<PathBuf>,
+        /// Optional local voice ASR model directory used together with `--wav-dir`.
+        #[arg(long)]
+        voice_model: Option<PathBuf>,
+        /// Maximum number of `.wav` files to benchmark when `--wav-dir` is set.
+        #[arg(long, default_value_t = 12)]
+        max_wavs: usize,
+        /// Optional output path for the structured JSON gate report.
+        #[arg(long)]
+        report_out: Option<PathBuf>,
+        /// Optional previous JSON gate report; any PASS->FAIL case fails the gate.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Warm overall WAV latency P50 redline in milliseconds.
+        #[arg(long, default_value_t = 200)]
+        max_p50_ms: u64,
+        /// Warm long-utterance (`>= 8s`) WAV latency P95 redline in milliseconds.
+        #[arg(long, default_value_t = 500)]
+        max_long_p95_ms: u64,
+        /// Minimum offline implicit-edit miner precision percentage.
+        #[arg(long, default_value_t = 98.0)]
+        min_miner_precision_pct: f64,
+        /// Minimum 100-case pass rate percentage.
+        #[arg(long, default_value_t = 100.0)]
+        min_pass_rate_pct: f64,
     },
 }
 
@@ -1038,6 +1083,37 @@ fn main() -> Result<()> {
             store.reset_personalization();
             chime_core::evolution::remove_personal_daily_pack(Some(&app_support));
             writeln!(stdout, "Reset all RFC-121 personalization state.")?;
+        }
+        Commands::ReplayGate {
+            suite,
+            en_dict,
+            tech_pack,
+            db,
+            wav_dir,
+            voice_model,
+            max_wavs,
+            report_out,
+            baseline,
+            max_p50_ms,
+            max_long_p95_ms,
+            min_miner_precision_pct,
+            min_pass_rate_pct,
+        } => {
+            replay_gate::run_replay_gate(&replay_gate::ReplayGateOptions {
+                suite_path: suite,
+                en_dict_path: en_dict,
+                tech_pack_path: tech_pack,
+                db_path: db,
+                wav_dir,
+                voice_model_dir: voice_model,
+                max_wavs,
+                report_out,
+                baseline_path: baseline,
+                max_p50_ms,
+                max_long_p95_ms,
+                min_miner_precision_pct,
+                min_pass_rate_pct,
+            })?;
         }
         Commands::Bench {
             tsv,

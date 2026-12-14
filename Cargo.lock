@@ -129,7 +129,12 @@ dependencies = [
  "chime-lexicon",
  "chime-neural",
  "chime-phonetics",
+ "chime-rewrite",
+ "chime-voice",
  "clap",
+ "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

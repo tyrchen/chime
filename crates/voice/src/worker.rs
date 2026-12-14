@@ -856,28 +856,42 @@ fn strip_residual_en_hesitations(text: &str) -> String {
     }
 }
 
-fn finalize_pass2_text(utt: &ActiveUtterance, rag_hits: &[String], raw: &str) -> String {
+/// Production deterministic post-Pass-2 voice text finalizer shared by the live voice worker and
+/// `chime replay-gate` (`clade:PM-33`).
+#[must_use]
+pub fn finalize_voice_deterministic(
+    phonetic_memory: &PhoneticMemoryIndex,
+    pack_rag: &PackDictRag,
+    personal_confusions: &PersonalConfusionGraph,
+    en_dict: Option<&CompiledDict>,
+    rag_hits: &[String],
+    raw: &str,
+) -> String {
     let no_cjk_spaces = strip_cjk_inter_char_spaces(raw);
     let no_en_fillers = strip_residual_en_hesitations(&no_cjk_spaces);
-    let pack_fixed = utt.pack_rag.apply_exact_phonetic_repairs(&no_en_fillers);
-    let dropped_syl_fixed = utt
-        .phonetic_memory
-        .apply_dropped_syllable_entity_repairs(&pack_fixed);
-    let en_oov_fixed = utt
-        .phonetic_memory
-        .apply_english_oov_entity_repairs(&dropped_syl_fixed, utt.en_dict.as_deref());
-    let domain_oov_fixed = utt
-        .pack_rag
-        .apply_domain_oov_repairs(&en_oov_fixed, utt.en_dict.as_deref());
-    let confusion_fixed = utt
-        .personal_confusions
-        .apply_direct_repairs(&domain_oov_fixed, utt.en_dict.as_deref());
-    let spell_fixed = match utt.en_dict.as_deref() {
+    let pack_fixed = pack_rag.apply_exact_phonetic_repairs(&no_en_fillers);
+    let dropped_syl_fixed = phonetic_memory.apply_dropped_syllable_entity_repairs(&pack_fixed);
+    let en_oov_fixed =
+        phonetic_memory.apply_english_oov_entity_repairs(&dropped_syl_fixed, en_dict);
+    let domain_oov_fixed = pack_rag.apply_domain_oov_repairs(&en_oov_fixed, en_dict);
+    let confusion_fixed = personal_confusions.apply_direct_repairs(&domain_oov_fixed, en_dict);
+    let spell_fixed = match en_dict {
         Some(dict) => repair_doubled_letter_english_typos(&confusion_fixed, dict, rag_hits),
         None => confusion_fixed,
     };
     let itn_fixed = crate::postprocess::normalize_bilingual_technical_itn(&spell_fixed);
     normalize_script_punctuation_and_spacing(&itn_fixed)
+}
+
+fn finalize_pass2_text(utt: &ActiveUtterance, rag_hits: &[String], raw: &str) -> String {
+    finalize_voice_deterministic(
+        &utt.phonetic_memory,
+        &utt.pack_rag,
+        &utt.personal_confusions,
+        utt.en_dict.as_deref(),
+        rag_hits,
+        raw,
+    )
 }
 
 fn discover_rewrite_model_dir() -> Option<PathBuf> {

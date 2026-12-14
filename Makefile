@@ -52,7 +52,7 @@ else \
 fi
 endef
 
-.PHONY: build test lint fmt check-fast gate gate-fast release-gate freeze-golden-voice verify-manifest swift-test build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k bench-personal train-personal-lora swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean
+.PHONY: build test lint fmt check-fast gate gate-fast release-gate replay-gate freeze-golden-voice verify-manifest swift-test build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k bench-personal train-personal-lora swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean
 
 build:
 	@cargo build --workspace --all-targets
@@ -80,6 +80,9 @@ gate-fast:
 
 release-gate:
 	@python3 tools/release_gate.py --mode full
+
+replay-gate:
+	@cargo run --release -p chime-cli -- replay-gate --suite benchmarks/voice_replay_gate_100.json
 
 freeze-golden-voice:
 	@python3 tools/freeze_golden_voice.py
