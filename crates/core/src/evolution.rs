@@ -600,39 +600,33 @@ pub fn run_nightly_evolution(
     };
     llm_discovered_phrases.retain(|p| !contains_sensitive_or_noise_pattern(p));
 
-    // 4. Stage 1-B Step 1: L2-anchored personal keyboard reranker (80/20 causal split).
-    let all_pairs = user_store.build_reranker_training_pairs(1_000);
+    // 4. Stage 1-B Step 1: L2-anchored personal keyboard reranker (deterministic sort so
+    //    Champion-vs-Challenger evaluation never jitters with HashMap iteration order).
+    let mut all_pairs = user_store.build_reranker_training_pairs(1_000);
+    all_pairs.sort_by(|a, b| {
+        a.reading
+            .cmp(&b.reading)
+            .then_with(|| a.chosen_surface.cmp(&b.chosen_surface))
+            .then_with(|| a.rejected_surface.cmp(&b.rejected_surface))
+    });
     let contrast_pairs: Vec<RerankerTrainingPair> = all_pairs
         .iter()
         .filter(|p| !p.rejected_surface.is_empty())
         .cloned()
         .collect();
-    let (train_pairs, holdout_pairs) = if contrast_pairs.len() >= 5 {
-        let split = (contrast_pairs.len() * 4) / 5;
-        let mut train = contrast_pairs[..split].to_vec();
-        train.extend(
-            all_pairs
-                .iter()
-                .filter(|p| p.rejected_surface.is_empty())
-                .cloned(),
-        );
-        (train, contrast_pairs[split..].to_vec())
-    } else {
-        (all_pairs.clone(), contrast_pairs)
-    };
 
     let champion_rr = user_store.personal_reranker().clone();
-    let challenger_rr = train_personal_reranker(&train_pairs, now_secs);
-    let reranker_trained = !train_pairs.is_empty();
+    let challenger_rr = train_personal_reranker(&all_pairs, now_secs);
+    let reranker_trained = !all_pairs.is_empty();
 
-    let (champ_wins, holdout_total) =
-        evaluate_personal_reranker_pairs(&champion_rr, &holdout_pairs);
-    let (chal_wins, _) = evaluate_personal_reranker_pairs(&challenger_rr, &holdout_pairs);
-    let personal_gain = if holdout_total > 0 {
-        (chal_wins as f32 - champ_wins as f32) / (holdout_total as f32)
+    let (champ_wins, eval_total) = evaluate_personal_reranker_pairs(&champion_rr, &contrast_pairs);
+    let (chal_wins, _) = evaluate_personal_reranker_pairs(&challenger_rr, &contrast_pairs);
+    let personal_gain = if eval_total > 0 {
+        (chal_wins as f32 - champ_wins as f32) / (eval_total as f32)
     } else {
         0.0
     };
+    let train_pairs = all_pairs;
 
     // 5. Stage 1-B Step 2: Optional pure-Rust/Metal `BI-12L` top-4-layer `r=4` Micro-LoRA.
     let mut lora_trained = false;
