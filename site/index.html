@@ -151,7 +151,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.40.0 · 全栈零 MLX 原生 Metal 3.1 + 零内存 BI-12L 救援 + Rewrite-LoRA v16 通用数字 ITN）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.41.0 · 全栈零 MLX 原生 Metal 3.1 + 端侧夜间自进化飞轮 + 专名保真守卫）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -243,7 +243,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.36.0–v0.40.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 零内存 <code>BI-12L</code> 语音同音救援 + Pro <code>a8e4d4</code> + <code>Rewrite-LoRA v16</code> + 数值保真守卫 + Tier-2 · 0 C++ 依赖）</strong></td>
+                <td><code>v0.36.0–v0.41.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 端侧夜间自进化 <code>BI-12L</code> Micro-LoRA + <code>entity_guard</code> + <code>Rewrite-LoRA v16</code> + 数值守卫 + Tier-2 · 0 C++ 依赖）</strong></td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
                 <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
@@ -258,9 +258,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.40.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
+                <th>v0.41.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.40.0 全栈零 MLX Metal 3.1</th>
+                <th class="num">v0.41.0 全栈零 MLX Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -400,6 +400,14 @@
                 <td class="num"><strong>同音负例 0.00% (0/20)</strong></td>
                 <td class="num"><strong>KEEP p50 23 ms · 100% 算术保真</strong></td>
               </tr>
+              <tr class="highlight">
+                <td><code>v0.41.0</code> · <strong>端侧夜间自进化飞轮（个人混淆图 + 重排器 + <code>BI-12L</code> Micro-LoRA）+ <code>entity_guard</code> + 5,686 词 <code>tech-developer</code></strong></td>
+                <td class="num"><strong>+65 KB Micro-LoRA</strong></td>
+                <td class="num"><strong>60 条金丝雀 60/60</strong></td>
+                <td class="num"><strong>个人增量 +8.1%</strong></td>
+                <td class="num"><strong>5,686 开发者术语</strong></td>
+                <td class="num"><strong>短句 ~105 ms · &lt;650 ms 收敛</strong></td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -449,13 +457,13 @@
                 <h3>tech-developer.imepack</h3>
                 <p class="pack-subtitle" data-i18n="p2.sub">系统编程、AI 推理与云原生中英双语增强包</p>
               </div>
-              <span class="pack-version" id="ver-tech">3.8 MB</span>
+              <span class="pack-version" id="ver-tech">3.9 MB</span>
             </div>
             <p class="pack-body" data-i18n="p2.body">
               针对程序员日常输入调优：涵盖 Rust、Swift 6、Apple Silicon、MLX、CoreML、Kubernetes、分布式存储与大模型工程中英术语，强化精确驼峰大小写（<code>macOS</code>、<code>GitHub</code>、<code>ChatGPT</code>、<code>PostgreSQL</code>）与中英混输连贯度。在终端与 IDE 中自动满权激活，在聊天软件中自动收敛权重。
             </p>
             <ul class="pack-specs">
-              <li><strong>pack.imedict</strong>: 双语技术词条 + 精确大小写词典</li>
+              <li><strong>pack.imedict</strong>: 5,686 双语技术词条 + 精确大小写词典</li>
               <li><strong>lora.safetensors</strong>: Rank-8 FP16 (4.14 MB · 12L SNLM 锚定)</li>
               <li><strong>SHA-256</strong>: <code id="sha-tech">见发布页 SHA256SUMS.txt</code></li>
             </ul>
@@ -589,8 +597,24 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.40.0</span>
+                <span class="release-tag">v0.41.0</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-13</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.41.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>100% 离线端侧夜间自进化飞轮、语音专名保真守卫与 5,686 词开发者双语卡带</h3>
+            <ul class="release-list">
+              <li><strong>端侧夜间自进化飞轮（<code>clade:RFC-121</code>）</strong>：自动捕捉任意输入框内手动纠正语音误识别的多跨度 LCS 差值（如 <code>face one → phase 1</code>）并合成 <code>&lt;word&gt; &lt;N&gt;</code> 模板，在接电源空闲窗口离线训练 <code>&lt; 50 KB</code> 个人键盘重排器与 <code>~65 KB</code> 纯 Metal <code>BI-12L</code> Top-4 Micro-LoRA（<code>&lt; 650 ms</code>），经 <strong>60 条通用金丝雀门禁（60/60）</strong>单调放行并支持偏好设置一键回滚。</li>
+              <li><strong>语音专名保真与 5,686 词 <code>tech-developer.imepack</code>（<code>clade:RFC-119</code>）</strong>：大幅扩充开发者双语词库至 5,686 条并新增每日个人实体汇总与确定性 <code>entity_guard</code>，阻断 <code>[CTX]</code> 干扰词劫持并保护常见英文与专名精确大小写。</li>
+              <li><strong>缓存 <code>HotwordBiasTrie</code> 低延迟闭环</strong>：流式预览与 <code>fn</code> 松手复用同一份 FNV-1a 缓存 Trie（<code>&lt; 1 µs</code>），并在 Pass 2 前先行消解已确认个人混淆，松手延迟稳定在短句 <code>~105 ms</code>。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.40.0</span>
                 <span class="release-date">2026-12-13</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.40.0" target="_blank" rel="noopener">GitHub ↗</a>
@@ -873,21 +897,6 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
             <ul class="release-list">
               <li><strong>三态语音交付协议</strong>：引入 <code>[APPEND]</code>（顺畅追加）、<code>[REWRITE]</code>（就地改写上句）、<code>[NOOP]</code>（口头取消不落字）三态智能交付。</li>
               <li><strong>闭环个人实体学习</strong>：自动记住用户在语音后手动修改的人名、项目名与专有术语，后续口述直接精准出词。</li>
-            </ul>
-          </article>
-
-          <article class="release-card">
-            <div class="release-head">
-              <div class="release-meta">
-                <span class="release-tag">v0.19.6</span>
-                <span class="release-date">2026-11-29</span>
-              </div>
-              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.19.6" target="_blank" rel="noopener">GitHub ↗</a>
-            </div>
-            <h3>打字 IMK XPC 通信减至 1 次与词库+BI-12L 同音字救援</h3>
-            <ul class="release-list">
-              <li><strong>极速按键响应</strong>：将输入过程中每次按键的 macOS IMK XPC 跨进程调用从 7 次压缩到 1 次，高频连打丝滑零丢键。</li>
-              <li><strong>长句语音全量落盘 &amp; 同音字救援</strong>：解除语音长句收尾截断，并融合词典与 BI-12L 神经网络做同音字上下文救援。</li>
             </ul>
           </article>
         </div>
