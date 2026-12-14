@@ -12,7 +12,10 @@ use std::{
     path::Path,
 };
 
-use chime_lexicon::{CompiledDict, PersonalConfusionEntry, normalize_confusion_slip};
+use chime_lexicon::{
+    CompiledDict, PersonalConfusionEntry, acoustic_plausibility, decompose_word_numeral_phrase,
+    is_template_confusion_slip, normalize_confusion_slip, parse_numeral_slot_token,
+};
 use chime_phonetics::{SyllableId, lookup_syllable};
 use pinyin::ToPinyinMulti;
 
@@ -418,15 +421,20 @@ impl PhoneticMemoryIndex {
             return cjk_translit_fixed;
         }
         let split_fixed = self.apply_split_ascii_entity_repairs(&cjk_translit_fixed);
-        let bytes = split_fixed.as_bytes();
+        let phrase_fixed = if allow_cjk_embedded_rare {
+            self.apply_session_numeral_phrase_repairs(&split_fixed)
+        } else {
+            split_fixed
+        };
+        let bytes = phrase_fixed.as_bytes();
         let n = bytes.len();
         let mut out = String::with_capacity(n + 8);
         let mut i = 0usize;
-        let mut changed = split_fixed != text;
+        let mut changed = phrase_fixed != text;
 
         while i < n {
             if !bytes[i].is_ascii_alphabetic() {
-                let ch = split_fixed[i..].chars().next().unwrap_or(' ');
+                let ch = phrase_fixed[i..].chars().next().unwrap_or(' ');
                 out.push(ch);
                 i += ch.len_utf8();
                 continue;
@@ -435,15 +443,15 @@ impl PhoneticMemoryIndex {
             while i < n && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
                 i += 1;
             }
-            let tok = &split_fixed[start..i];
+            let tok = &phrase_fixed[start..i];
             if tok.len() >= 4 && tok.bytes().all(|b| b.is_ascii_alphabetic()) {
                 let lower = tok.to_ascii_lowercase();
-                let left_cjk = split_fixed[..start]
+                let left_cjk = phrase_fixed[..start]
                     .trim_end()
                     .chars()
                     .next_back()
                     .is_some_and(is_cjk_han);
-                let right_cjk = split_fixed[i..]
+                let right_cjk = phrase_fixed[i..]
                     .trim_start()
                     .chars()
                     .next()
@@ -480,6 +488,33 @@ impl PhoneticMemoryIndex {
             out.push_str(tok);
         }
         if changed { out } else { text.to_string() }
+    }
+
+    /// Same-session `<word> <numeral>` phrase recall: when recent live context / memory contains
+    /// a phrase like `"phase 1"` or `"phase 2"`, rescues phonetically equivalent slips in the very
+    /// next utterance (`"face one"` -> `"phase 1"`, `"Face Two"` -> `"phase 2"`, `"Face六"` ->
+    /// `"phase 6"`) while NEVER touching non-numeral phrases like `"Hugging Face"` or `"Face ID"`.
+    fn apply_session_numeral_phrase_repairs(&self, text: &str) -> String {
+        let mut stems: Vec<(String, String)> = Vec::new();
+        for be in &self.bilingual_entries {
+            if let Some((canon_stem, _num)) = decompose_word_numeral_phrase(&be.surface)
+                && canon_stem.len() >= 4
+                && !stems
+                    .iter()
+                    .any(|(_, s)| s.eq_ignore_ascii_case(&canon_stem))
+            {
+                let skel = cross_lingual_voicing_fold(&english_phonetic_key(
+                    &canon_stem.to_ascii_lowercase(),
+                ));
+                if skel.len() >= 2 {
+                    stems.push((skel, canon_stem));
+                }
+            }
+        }
+        if stems.is_empty() {
+            return text.to_string();
+        }
+        apply_phonetic_numeral_phrase_scan(text, &stems)
     }
 
     /// Repairs multi-word space-split ASR renderings of single personal English entities:
@@ -1741,6 +1776,16 @@ impl PersonalConfusionGraph {
     pub fn hotword_seed_terms(&self) -> Vec<String> {
         let mut out = Vec::new();
         for e in &self.entries {
+            if is_template_confusion_slip(&e.slip_norm) {
+                if let Some(stem) = e.canonical.strip_suffix(" <n>") {
+                    for seed in [format!("{stem} 1"), format!("{stem} 2"), stem.to_string()] {
+                        if !out.iter().any(|t: &String| t.eq_ignore_ascii_case(&seed)) {
+                            out.push(seed);
+                        }
+                    }
+                }
+                continue;
+            }
             if !out
                 .iter()
                 .any(|t: &String| t.eq_ignore_ascii_case(&e.canonical))
@@ -1760,6 +1805,22 @@ impl PersonalConfusionGraph {
         }
         let mut out = Vec::new();
         for e in &self.entries {
+            if is_template_confusion_slip(&e.slip_norm) {
+                if let (Some(slip_stem), Some(canon_stem)) = (
+                    e.slip_norm.strip_suffix(" <n>"),
+                    e.canonical.strip_suffix(" <n>"),
+                ) {
+                    for hit in match_template_numeral_hits(draft, slip_stem, canon_stem) {
+                        if !out.iter().any(|t: &String| t.eq_ignore_ascii_case(&hit)) {
+                            out.push(hit);
+                            if out.len() >= max_hits {
+                                return out;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if contains_confusion_slip(draft, &e.slip_norm)
                 && !out
                     .iter()
@@ -1784,6 +1845,18 @@ impl PersonalConfusionGraph {
         }
         let mut cur = text.to_string();
         for e in &self.entries {
+            if is_template_confusion_slip(&e.slip_norm) {
+                if e.enabled
+                    && e.confirm_count >= 2
+                    && let (Some(slip_stem), Some(canon_stem)) = (
+                        e.slip_norm.strip_suffix(" <n>"),
+                        e.canonical.strip_suffix(" <n>"),
+                    )
+                {
+                    cur = apply_template_numeral_repair(&cur, slip_stem, canon_stem);
+                }
+                continue;
+            }
             let is_common_in_dict = if e.slip_norm.is_ascii() {
                 !e.slip_norm.contains(' ')
                     && en_dict
@@ -1815,6 +1888,185 @@ impl PersonalConfusionGraph {
         }
         cur
     }
+}
+
+/// Scans `text` for `<word> <numeral>` (space-separated `"face one"`, `"Face Two"`, `"face 1"`)
+/// or attached `<word><cjk_numeral>` (`"Face六"`, `"face一"`) whose word stem phonetically matches
+/// a session `<canon_stem> <digit>` phrase (e.g. `"phase 1"` in live context), replacing them
+/// cleanly while NEVER touching `"Hugging Face"` or `"Face ID"`.
+fn apply_phonetic_numeral_phrase_scan(text: &str, stems: &[(String, String)]) -> String {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 8);
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < n {
+        if !bytes[i].is_ascii_alphabetic() {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let left_ok = i == 0 || !is_ascii_word_byte(bytes[i - 1]);
+        let start = i;
+        while i < n && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let word = &text[start..i];
+        if left_ok
+            && (3..=20).contains(&word.len())
+            && let Some((num_digit, end_pos)) = parse_following_numeral_slot(text, i)
+        {
+            let lower = word.to_ascii_lowercase();
+            let word_skel = cross_lingual_voicing_fold(&english_phonetic_key(&lower));
+            if let Some((_, canon_stem)) = stems.iter().find(|(skel, cs)| {
+                !cs.eq_ignore_ascii_case(word)
+                    && *skel == word_skel
+                    && acoustic_plausibility(&lower, cs) >= 0.65
+            }) {
+                out.push_str(canon_stem);
+                out.push(' ');
+                out.push_str(&num_digit);
+                i = end_pos;
+                changed = true;
+                continue;
+            }
+        }
+        out.push_str(word);
+    }
+    if changed { out } else { text.to_string() }
+}
+
+/// Parses a numeral slot immediately following an ASCII word at byte index `after_word`:
+/// - space-separated English/Arabic/CJK numeral (`" one"`, `" Two"`, `" 1"`, `" 一"`, `" 六"`), OR
+/// - directly attached CJK numeral (`"六"`, `"八"`, `"一"`, `"二"`) or ASCII digit (`"1"`, `"2"`).
+///
+/// Returns `(canonical_arabic_digit, byte_end_exclusive)`.
+fn parse_following_numeral_slot(text: &str, after_word: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    if after_word >= n {
+        return None;
+    }
+    // Case 1: optional single space followed by ASCII word/digit or single CJK numeral.
+    if bytes[after_word] == b' ' {
+        let mut p = after_word + 1;
+        while p < n && bytes[p] == b' ' {
+            p += 1;
+        }
+        if p >= n {
+            return None;
+        }
+        if bytes[p].is_ascii_alphanumeric() {
+            let s = p;
+            while p < n && bytes[p].is_ascii_alphanumeric() {
+                p += 1;
+            }
+            let tok = &text[s..p];
+            if let Some(d) = parse_numeral_slot_token(tok) {
+                return Some((d, p));
+            }
+            return None;
+        }
+        if let Some(ch) = text[p..].chars().next() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            if let Some(d) = parse_numeral_slot_token(s) {
+                return Some((d, p + ch.len_utf8()));
+            }
+        }
+        return None;
+    }
+    // Case 2: attached ASCII digit (`Face1`, `Face2`).
+    if bytes[after_word].is_ascii_digit() {
+        let mut p = after_word;
+        while p < n && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p < n && bytes[p].is_ascii_alphabetic() {
+            return None;
+        }
+        let tok = &text[after_word..p];
+        if let Some(d) = parse_numeral_slot_token(tok) {
+            return Some((d, p));
+        }
+        return None;
+    }
+    // Case 3: directly attached CJK numeral (`Face六`, `Face八`, `face一`).
+    if let Some(ch) = text[after_word..].chars().next()
+        && is_cjk_han(ch)
+    {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        if let Some(d) = parse_numeral_slot_token(s) {
+            return Some((d, after_word + ch.len_utf8()));
+        }
+    }
+    None
+}
+
+fn match_template_numeral_hits(text: &str, slip_stem: &str, canon_stem: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if !bytes[i].is_ascii_alphabetic() {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            i += ch.len_utf8();
+            continue;
+        }
+        let left_ok = i == 0 || !is_ascii_word_byte(bytes[i - 1]);
+        let start = i;
+        while i < n && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let word = &text[start..i];
+        if left_ok
+            && word.eq_ignore_ascii_case(slip_stem)
+            && let Some((num_digit, end_pos)) = parse_following_numeral_slot(text, i)
+        {
+            hits.push(format!("{canon_stem} {num_digit}"));
+            i = end_pos;
+        }
+    }
+    hits
+}
+
+fn apply_template_numeral_repair(text: &str, slip_stem: &str, canon_stem: &str) -> String {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 8);
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < n {
+        if !bytes[i].is_ascii_alphabetic() {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let left_ok = i == 0 || !is_ascii_word_byte(bytes[i - 1]);
+        let start = i;
+        while i < n && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let word = &text[start..i];
+        if left_ok
+            && word.eq_ignore_ascii_case(slip_stem)
+            && let Some((num_digit, end_pos)) = parse_following_numeral_slot(text, i)
+        {
+            out.push_str(canon_stem);
+            out.push(' ');
+            out.push_str(&num_digit);
+            i = end_pos;
+            changed = true;
+            continue;
+        }
+        out.push_str(word);
+    }
+    if changed { out } else { text.to_string() }
 }
 
 fn is_ascii_word_byte(b: u8) -> bool {
@@ -2878,6 +3130,32 @@ mod tests {
         assert_eq!(
             repaired,
             "启动这个RFC，在GitHub上用PyTorch跑CUDA，看看next time和LAI。"
+        );
+
+        // Template rule `face <n> => phase <n>` generalizes across English/Arabic/CJK numerals
+        // (`face one`, `Face Two`, `Face六到Face八`) while strictly preserving `Hugging Face` and
+        // `Face ID`.
+        let tpl_graph = PersonalConfusionGraph::from_entries(parse_confusions_control_line(
+            "face <n>=>phase <n>=>2",
+        ));
+        let tpl_fixed = tpl_graph.apply_direct_repairs(
+            "先做face one和Face Two，再从Face六到Face八都做，模型放Hugging Face，App加Face ID。",
+            Some(&en_dict),
+        );
+        assert_eq!(
+            tpl_fixed,
+            "先做phase 1和phase 2，再从phase 6到phase 8都做，模型放Hugging Face，App加Face ID。"
+        );
+
+        // Same-session live phrase recall (`phase 1` in live memory) rescues `face one`/`Face Two`
+        // immediately without touching `Hugging Face` or `Face ID`.
+        let sess_idx = PhoneticMemoryIndex::from_terms(["phase 1", "phase 2"]);
+        assert_eq!(
+            sess_idx.apply_english_oov_entity_repairs(
+                "启动face one和Face Two，权重放到Hugging Face，需要Face ID。",
+                Some(&en_dict),
+            ),
+            "启动phase 1和phase 2，权重放到Hugging Face，需要Face ID。"
         );
     }
 }

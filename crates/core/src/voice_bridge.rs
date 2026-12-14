@@ -353,6 +353,18 @@ impl ChimeEngine {
                 now_secs,
                 1,
             );
+            if let Some((tpl_slip, tpl_canon)) =
+                chime_lexicon::synthesize_numeral_slot_template(&repaired_old, &repaired_new)
+            {
+                let _ = self.user_store.upsert_personal_confusion(
+                    &tpl_slip,
+                    &tpl_canon,
+                    &app_id,
+                    "voice_repair_template",
+                    now_secs,
+                    2,
+                );
+            }
             self.user_store.record_timeline_event(
                 now_ms,
                 "voice_repair",
@@ -445,6 +457,28 @@ impl ChimeEngine {
         {
             self.user_store
                 .record_negative_feedback(&reading, &old_span, &new_span);
+        }
+        if !old_span.is_empty() && old_span != new_span {
+            let _ = self.user_store.upsert_personal_confusion(
+                &old_span,
+                &new_span,
+                &app_id,
+                "user_manual_edit",
+                now_epoch_secs,
+                2,
+            );
+            if let Some((tpl_slip, tpl_canon)) =
+                chime_lexicon::synthesize_numeral_slot_template(&old_span, &new_span)
+            {
+                let _ = self.user_store.upsert_personal_confusion(
+                    &tpl_slip,
+                    &tpl_canon,
+                    &app_id,
+                    "user_manual_edit_template",
+                    now_epoch_secs,
+                    2,
+                );
+            }
         }
         self.record_session_entity(&new_span);
         let _ = self.promote_live_entity(&new_span);
@@ -1093,6 +1127,28 @@ pub(crate) fn extract_surrounding_entities(
                 *scores.entry(tok.to_string()).or_insert(0.0) += 6.0;
             }
             cur.clear();
+        }
+    }
+
+    // 1b. Two-token `<word> <numeral>` domain phrases (`phase 1`, `phase 2`, `Phase 1`, `Wave 10`,
+    //     `Step 2`, `Tier 2`, `RFC 121`) so same-session context immediately rescues phonetic
+    //     slips like `face one` / `face two` without waiting for overnight consolidation.
+    let ascii_words: Vec<&str> = surrounding
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    for win in ascii_words.windows(2) {
+        let stem = win[0];
+        let num = win[1];
+        if (3..=16).contains(&stem.len())
+            && stem.bytes().all(|b| b.is_ascii_alphabetic())
+            && (1..=3).contains(&num.len())
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && !is_ui_chrome_stopword(stem)
+            && !is_terminal_or_code_noise_token(lexicon, stem)
+        {
+            let phrase = format!("{stem} {num}");
+            *scores.entry(phrase).or_insert(0.0) += 7.5;
         }
     }
 
