@@ -11,13 +11,18 @@ use serde::{Deserialize, Serialize};
 
 /// Schema/migration version for `RFC-121` personalization tables (`personal_confusion_map`,
 /// `daily_evolution_reports`, `personal_reranker_state`).
-pub const PERSONALIZATION_SCHEMA_VERSION: u32 = 2;
+///
+/// - v2: tightened CJK/ASCII structural plausibility on mined edits.
+/// - v3: purged noisy unanchored `cross_modal_voice_keyboard` pairs, added `user_manual_edit`
+///   in-field diff capture and `<word> <n>` numeral-slot template generalization.
+pub const PERSONALIZATION_SCHEMA_VERSION: u32 = 3;
 
 /// Minimum interval (24 hours) between automatic nightly personalization runs.
 pub const NIGHTLY_EVOLUTION_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
-/// Maximum time window (60 seconds) for cross-modal `voice -> edit -> keyboard` alignment.
-pub const CROSS_MODAL_WINDOW_MS: i64 = 60_000;
+/// Maximum time window (15 seconds) for unanchored short cross-modal `voice -> keyboard`
+/// alignment (e.g. `"哭得。"` immediately followed by typing `"CUDA"`).
+pub const CROSS_MODAL_WINDOW_MS: i64 = 15_000;
 
 /// Number of linear candidate features scored by [`PersonalRerankerWeights`].
 pub const RERANKER_FEATURE_DIM: usize = 8;
@@ -113,6 +118,14 @@ pub struct MinedImplicitEdit {
     pub timestamp_secs: u64,
     /// Plausibility score in `[0.0, 1.0]`.
     pub plausibility: f32,
+    /// Recommended confirmation weight (`2` for explicit in-field `user_manual_edit`, `1` for
+    /// heuristic cross-modal / repair signals).
+    #[serde(default = "default_confirm_weight")]
+    pub confirm_weight: u32,
+}
+
+const fn default_confirm_weight() -> u32 {
+    1
 }
 
 /// Compact L2-anchored personal keyboard reranker (`< 50 KB`, CPU training `< 50 ms`,
@@ -263,6 +276,336 @@ pub struct DailyEvolutionReport {
     /// Human-readable bullet summary for the Settings UI and CLI.
     #[serde(default)]
     pub highlights: Vec<String>,
+}
+
+/// Parses a spoken English, Chinese, or Arabic numeral token into its canonical Arabic digit
+/// string (`"one"` / `"一"` / `"1"` -> `"1"`, `"two"` / `"二"` / `"两"` / `"2"` -> `"2"`, …).
+#[must_use]
+pub fn parse_numeral_slot_token(tok: &str) -> Option<String> {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= 3 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(trimmed.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "zero" | "零" | "〇" => "0",
+        "one" | "first" | "一" | "壹" => "1",
+        "two" | "second" | "二" | "两" | "貳" | "贰" => "2",
+        "three" | "third" | "三" | "叁" => "3",
+        "four" | "fourth" | "四" => "4",
+        "five" | "fifth" | "五" => "5",
+        "six" | "sixth" | "六" => "6",
+        "seven" | "seventh" | "七" => "7",
+        "eight" | "eighth" | "八" => "8",
+        "nine" | "ninth" | "九" => "9",
+        "ten" | "tenth" | "十" => "10",
+        "eleven" | "十一" => "11",
+        "twelve" | "十二" => "12",
+        _ => return None,
+    };
+    Some(mapped.to_string())
+}
+
+/// Decomposes a `<word><space?><numeral>` phrase (e.g. `"face one"`, `"Face Two"`, `"phase 1"`,
+/// `"Face六"`, `"face一"`) into `(word_stem, canonical_digit)`.
+#[must_use]
+pub fn decompose_word_numeral_phrase(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 2 {
+        let stem = parts[0];
+        if (2..=20).contains(&stem.len())
+            && stem.bytes().all(|b| b.is_ascii_alphabetic())
+            && let Some(num) = parse_numeral_slot_token(parts[1])
+        {
+            return Some((stem.to_string(), num));
+        }
+        return None;
+    }
+    if parts.len() == 1 {
+        // Handle attached ASCII+digit (`Face1`, `phase2`) or ASCII+CJK numeral (`Face六`,
+        // `face一`).
+        let alpha_end = trimmed
+            .char_indices()
+            .find(|(_, c)| !c.is_ascii_alphabetic())
+            .map(|(i, _)| i)?;
+        let stem = &trimmed[..alpha_end];
+        let tail = &trimmed[alpha_end..];
+        if (2..=20).contains(&stem.len())
+            && !tail.is_empty()
+            && let Some(num) = parse_numeral_slot_token(tail)
+        {
+            return Some((stem.to_string(), num));
+        }
+    }
+    None
+}
+
+/// Returns `true` when `slip_norm` is a generalized numeral-slot confusion template
+/// (e.g. `"face <n>"`).
+#[must_use]
+pub fn is_template_confusion_slip(slip_norm: &str) -> bool {
+    slip_norm.ends_with(" <n>") && slip_norm.len() >= 6
+}
+
+/// When a verified confusion pair maps `<slip_stem> <num> -> <canon_stem> <num>` with matching
+/// numeral value and phonetically plausible stems (e.g. `"face one" -> "phase 1"`,
+/// `"Face Two" -> "Phase 2"`, `"Face六" -> "Phase 6"`), synthesizes the generalized slot template
+/// `("face <n>", "phase <n>")` that automatically generalizes across all numerals while NEVER
+/// matching non-numeric phrases like `"Hugging Face"` or `"Face ID"`.
+#[must_use]
+pub fn synthesize_numeral_slot_template(
+    slip_raw: &str,
+    canonical: &str,
+) -> Option<(String, String)> {
+    let (s_stem, s_num) = decompose_word_numeral_phrase(slip_raw)?;
+    let (c_stem, c_num) = decompose_word_numeral_phrase(canonical)?;
+    if s_num != c_num || s_stem.eq_ignore_ascii_case(&c_stem) {
+        return None;
+    }
+    if acoustic_plausibility(&s_stem, &c_stem) < 0.55 {
+        return None;
+    }
+    Some((
+        format!("{} <n>", s_stem.to_ascii_lowercase()),
+        format!("{c_stem} <n>"),
+    ))
+}
+
+/// Extracts exact, anchored manual user edits `(old_span, new_span)` when the user modifies a
+/// recently committed voice utterance `voice_text` directly inside an active text field
+/// (`observed_field`, e.g. from `AXValue` or `IMKTextInput.attributedSubstring`).
+///
+/// Works identically for English typing (`face one -> phase 1`, `face two -> phase 2`), Chinese
+/// typing (`受精体 -> 瘦金体`), cursor back-edits, and copy-paste replacements while maintaining
+/// near-zero false positives via >= 4-char shared context anchoring.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn extract_in_field_manual_edits(
+    voice_text: &str,
+    observed_field: &str,
+) -> Vec<(String, String)> {
+    let v_trim = voice_text.trim();
+    let s_trim = observed_field.trim();
+    if v_trim.chars().count() < 4 || s_trim.chars().count() < 4 || s_trim.contains(v_trim) {
+        return Vec::new();
+    }
+
+    let mut edits: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    // Split into clause-level chunks so multi-sentence edits anchor tightly.
+    let clauses: Vec<&str> = v_trim
+        .split(['。', '！', '？', '\n'])
+        .map(str::trim)
+        .filter(|c| c.chars().count() >= 4)
+        .collect();
+    let probe_clauses: Vec<&str> = if clauses.is_empty() {
+        vec![v_trim]
+    } else {
+        clauses
+    };
+
+    for clause in probe_clauses {
+        if s_trim.contains(clause) {
+            continue;
+        }
+        let c_chars: Vec<char> = clause.chars().collect();
+        let s_chars: Vec<char> = s_trim.chars().collect();
+        if c_chars.len() < 6 || s_chars.len() < 4 {
+            continue;
+        }
+        // Locate a shared 4-char anchor from the start or end of `clause` inside `s_trim`.
+        let mut matched_window: Option<&[char]> = None;
+        let left_anchor_len = 4.min(c_chars.len());
+        let left_anchor = &c_chars[..left_anchor_len];
+        if let Some(pos) = find_char_subslice(&s_chars, left_anchor) {
+            let max_end = (pos + c_chars.len() + 24).min(s_chars.len());
+            // Clamp at the next sentence terminator when scanning a multi-sentence buffer so
+            // subsequent sentences (`。然后继续。`) never leak into the edited clause window.
+            let clause_end = s_chars[pos + left_anchor_len..max_end]
+                .iter()
+                .position(|&ch| matches!(ch, '。' | '！' | '？' | '\n'))
+                .map_or(max_end, |rel| pos + left_anchor_len + rel);
+            // Tighten right end using a 3-char suffix anchor when available.
+            let end_idx = if c_chars.len() >= 8 {
+                let right_anchor = &c_chars[c_chars.len() - 3..];
+                find_char_subslice(&s_chars[pos + left_anchor_len..clause_end], right_anchor)
+                    .map_or(clause_end, |rel| pos + left_anchor_len + rel + 3)
+            } else {
+                clause_end
+            };
+            matched_window = Some(&s_chars[pos..end_idx]);
+        } else if c_chars.len() >= 8 {
+            let right_anchor = &c_chars[c_chars.len() - 4..];
+            if let Some(rpos) = find_char_subslice(&s_chars, right_anchor) {
+                let start_idx = rpos.saturating_sub(c_chars.len() + 16);
+                matched_window = Some(&s_chars[start_idx..rpos + 4]);
+            }
+        }
+
+        let Some(win_chars) = matched_window else {
+            continue;
+        };
+        let win_str: String = win_chars.iter().collect();
+        for (old_span, new_span) in extract_multi_span_diffs(clause, &win_str) {
+            if !is_safe_confusion_pair(&old_span, &new_span) {
+                continue;
+            }
+            let plausible = pair_passes_structural_plausibility(&old_span, &new_span)
+                || synthesize_numeral_slot_template(&old_span, &new_span).is_some();
+            if !plausible {
+                continue;
+            }
+            let key = (normalize_confusion_slip(&old_span), new_span.clone());
+            if seen.insert(key) {
+                edits.push((old_span, new_span));
+            }
+        }
+    }
+    edits
+}
+
+fn find_char_subslice(haystack: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Tokenizes a mixed CJK/English string into atomic tokens (each CJK char or ASCII word/number)
+/// for multi-span minimal diffing (`"face one, face two"` vs `"phase 1, phase 2"`).
+fn tokenize_for_diff(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur_ascii = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            cur_ascii.push(ch);
+        } else {
+            if !cur_ascii.is_empty() {
+                out.push(std::mem::take(&mut cur_ascii));
+            }
+            if is_cjk_han(ch) {
+                out.push(ch.to_string());
+            }
+        }
+    }
+    if !cur_ascii.is_empty() {
+        out.push(cur_ascii);
+    }
+    out
+}
+
+fn join_diff_tokens(tokens: &[String]) -> String {
+    let mut out = String::new();
+    for tok in tokens {
+        if !out.is_empty()
+            && out
+                .bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+            && tok
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+        {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+/// Computes token-level LCS alignment between `old_text` and `new_text` and emits all concise
+/// differing spans (`1..=3` tokens on each side, e.g. `("face one", "phase 1")` AND
+/// `("face two", "phase 2")` from the same sentence).
+fn extract_multi_span_diffs(old_text: &str, new_text: &str) -> Vec<(String, String)> {
+    let old_toks = tokenize_for_diff(old_text);
+    let new_toks = tokenize_for_diff(new_text);
+    let old_len = old_toks.len();
+    let new_len = new_toks.len();
+    if old_len == 0 || new_len == 0 || old_len > 96 || new_len > 96 {
+        return Vec::new();
+    }
+
+    // Standard DP LCS table.
+    let mut dp = vec![vec![0u16; new_len + 1]; old_len + 1];
+    for i in (0..old_len).rev() {
+        for j in (0..new_len).rev() {
+            dp[i][j] = if old_toks[i] == new_toks[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    // Require substantial shared sentence overlap (>= 50% of shorter side) so we only diff
+    // genuine in-place edits, never two unrelated sentences.
+    let lcs_len = usize::from(dp[0][0]);
+    if lcs_len < 3 || lcs_len * 2 < old_len.min(new_len) {
+        return Vec::new();
+    }
+
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < old_len && j < new_len {
+        if old_toks[i] == new_toks[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let i0 = i;
+        let j0 = j;
+        if dp[i][j] == 0 {
+            // Trailing edit at the very end of the sentence (`...出现 face one, face two` ->
+            // `...出现 phase 1, phase 2`): consume both remaining tails together.
+            i = old_len;
+            j = new_len;
+        } else {
+            while i < old_len && j < new_len && old_toks[i] != new_toks[j] {
+                if dp[i + 1][j] == dp[i][j] {
+                    i += 1;
+                } else if dp[i][j + 1] == dp[i][j] {
+                    j += 1;
+                } else {
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        let old_slice = &old_toks[i0..i];
+        let new_slice = &new_toks[j0..j];
+        if !old_slice.is_empty()
+            && !new_slice.is_empty()
+            && old_slice.len() <= 3
+            && new_slice.len() <= 3
+        {
+            let old_s = join_diff_tokens(old_slice);
+            let new_s = join_diff_tokens(new_slice);
+            if old_s != new_s {
+                spans.push((old_s, new_s));
+            }
+        }
+        // Special case: user edited `"face one face two"` -> `"phase 1 phase 2"` (4 tokens
+        // back-to-back).
+        else if old_slice.len() == 4 && new_slice.len() == 4 {
+            for chunk_idx in [0usize, 2usize] {
+                let old_s = join_diff_tokens(&old_slice[chunk_idx..chunk_idx + 2]);
+                let new_s = join_diff_tokens(&new_slice[chunk_idx..chunk_idx + 2]);
+                if old_s != new_s {
+                    spans.push((old_s, new_s));
+                }
+            }
+        }
+    }
+    spans
 }
 
 /// Normalizes a slip token/phrase into its canonical confusion-map lookup key.
@@ -745,7 +1088,14 @@ fn pair_passes_structural_plausibility(slip: &str, canonical: &str) -> bool {
     }
     // ASCII -> ASCII (`F C -> RFC`, `Get Up -> GitHub`, `Pitoc -> PyTorch`, `Time -> Chime`).
     if slip.is_ascii() && canonical.is_ascii() {
+        if synthesize_numeral_slot_template(slip, canonical).is_some() {
+            return true;
+        }
         return acoustic_plausibility(slip, canonical) >= 0.58;
+    }
+    // Mixed/CJK numeral phrase (`Face六 -> Phase 6`): allow via numeral slot template.
+    if synthesize_numeral_slot_template(slip, canonical).is_some() {
+        return true;
     }
     // ASCII slip -> pure CJK word (`Claire -> 关于` false positives): require high direct pinyin
     // string similarity without consonant folding.
@@ -787,50 +1137,84 @@ pub fn mine_implicit_edits(
     let mut mined = Vec::new();
     let mut seen_dedup: HashSet<(String, String, i64)> = HashSet::new();
 
-    // 1. Explicit `voice_repair` / `keyboard_repair` diff spans.
+    // 1. Gold-standard explicit edits (`user_manual_edit`, `voice_repair`, `keyboard_repair`).
     for ev in events {
-        if (ev.modality == "voice_repair" || ev.modality == "keyboard_repair")
+        if (ev.modality == "user_manual_edit"
+            || ev.modality == "voice_repair"
+            || ev.modality == "keyboard_repair")
             && !ev.diff_old.is_empty()
             && !ev.diff_new.is_empty()
-            && let Some((old_span, new_span, left_ctx)) =
-                extract_minimal_diff_span(&ev.diff_old, &ev.diff_new)
-            && is_safe_confusion_pair(&old_span, &new_span)
-            && pair_passes_structural_plausibility(&old_span, &new_span)
         {
-            let plausibility = acoustic_plausibility(&old_span, &new_span);
-            let ts_secs = u64::try_from(ev.created_ms.max(0) / 1000).unwrap_or(0);
-            let dedup_key = (
-                normalize_confusion_slip(&old_span),
-                new_span.clone(),
-                ev.created_ms / 60_000,
-            );
-            if seen_dedup.insert(dedup_key) {
-                mined.push(MinedImplicitEdit {
-                    slip: old_span,
-                    canonical: new_span,
-                    app_bundle_id: ev.app_bundle_id.clone(),
-                    left_context: left_ctx,
-                    source: ev.modality.clone(),
-                    timestamp_secs: ts_secs,
-                    plausibility: plausibility.max(0.75),
-                });
+            let is_gold_manual = ev.modality == "user_manual_edit";
+            let pairs: Vec<(String, String, String)> = if is_gold_manual {
+                vec![(ev.diff_old.clone(), ev.diff_new.clone(), String::new())]
+            } else {
+                extract_minimal_diff_span(&ev.diff_old, &ev.diff_new)
+                    .into_iter()
+                    .collect()
+            };
+            for (old_span, new_span, left_ctx) in pairs {
+                if !is_safe_confusion_pair(&old_span, &new_span)
+                    || !pair_passes_structural_plausibility(&old_span, &new_span)
+                {
+                    continue;
+                }
+                let plausibility = acoustic_plausibility(&old_span, &new_span);
+                let ts_secs = u64::try_from(ev.created_ms.max(0) / 1000).unwrap_or(0);
+                let dedup_key = (
+                    normalize_confusion_slip(&old_span),
+                    new_span.clone(),
+                    ev.created_ms / 60_000,
+                );
+                if seen_dedup.insert(dedup_key) {
+                    let confirm_weight = if is_gold_manual { 2 } else { 1 };
+                    mined.push(MinedImplicitEdit {
+                        slip: old_span.clone(),
+                        canonical: new_span.clone(),
+                        app_bundle_id: ev.app_bundle_id.clone(),
+                        left_context: left_ctx,
+                        source: ev.modality.clone(),
+                        timestamp_secs: ts_secs,
+                        plausibility: plausibility.max(0.85),
+                        confirm_weight,
+                    });
+                    if let Some((tpl_slip, tpl_canon)) =
+                        synthesize_numeral_slot_template(&old_span, &new_span)
+                    {
+                        mined.push(MinedImplicitEdit {
+                            slip: tpl_slip,
+                            canonical: tpl_canon,
+                            app_bundle_id: ev.app_bundle_id.clone(),
+                            left_context: String::new(),
+                            source: format!("{}_template", ev.modality),
+                            timestamp_secs: ts_secs,
+                            plausibility: 0.92,
+                            confirm_weight: 2,
+                        });
+                    }
+                }
             }
         }
     }
 
-    // 2. Cross-modal `voice -> keyboard` alignment within 60 seconds in the same app.
+    // 2. Ultra-strict short cross-modal `voice -> keyboard` alignment (`<= 6` char voice slip
+    //    immediately followed within 15 seconds by an ASCII/mixed proper noun like `哭得。 ->
+    //    CUDA`). Long multi-clause voice utterances are NEVER heuristically paired against later
+    //    sentences (eliminating `github -> 区别` / `clade -> 就出来` false pairs).
     for (idx, ev) in events.iter().enumerate() {
         if ev.modality != "voice" || ev.text.trim().is_empty() {
             continue;
         }
         let voice_clean = ev.text.trim();
+        if voice_clean.chars().count() > 8 {
+            continue;
+        }
         let voice_spans = split_candidate_spans(voice_clean);
         if voice_spans.is_empty() {
             continue;
         }
-        let voice_is_short = voice_clean.chars().count() <= 10;
 
-        for next in events.iter().skip(idx + 1).take(6) {
+        for next in events.iter().skip(idx + 1).take(3) {
             let dt = next.created_ms - ev.created_ms;
             if dt < 0 {
                 continue;
@@ -838,17 +1222,20 @@ pub fn mine_implicit_edits(
             if dt > CROSS_MODAL_WINDOW_MS {
                 break;
             }
-            if next.modality != "keyboard" || next.app_bundle_id != ev.app_bundle_id {
+            if (next.modality != "keyboard" && next.modality != "keyboard_en")
+                || next.app_bundle_id != ev.app_bundle_id
+            {
                 continue;
             }
             let kb_text = next.text.trim();
+            // Strictly require ASCII/mixed entity canonical (never pair with ordinary CJK prose).
             if kb_text.is_empty()
                 || kb_text.chars().count() > 24
+                || kb_text.chars().all(is_cjk_han)
                 || !looks_like_proper_noun_or_entity(kb_text)
             {
                 continue;
             }
-            // Find the single highest-plausibility slip span inside the voice utterance.
             let mut best_span: Option<(String, f32)> = None;
             for span in &voice_spans {
                 if !is_safe_confusion_pair(span, kb_text)
@@ -857,9 +1244,7 @@ pub fn mine_implicit_edits(
                     continue;
                 }
                 let p = acoustic_plausibility(span, kb_text);
-                // Require high phonetic plausibility so ordinary follow-up typing never pairs.
-                let threshold = if voice_is_short { 0.62 } else { 0.72 };
-                if p >= threshold && best_span.as_ref().is_none_or(|(_, cur)| p > *cur) {
+                if p >= 0.65 && best_span.as_ref().is_none_or(|(_, cur)| p > *cur) {
                     best_span = Some((span.clone(), p));
                 }
             }
@@ -879,6 +1264,7 @@ pub fn mine_implicit_edits(
                         source: "cross_modal_voice_keyboard".to_string(),
                         timestamp_secs: ts_secs,
                         plausibility,
+                        confirm_weight: 1,
                     });
                 }
             }
@@ -900,6 +1286,7 @@ pub fn mine_implicit_edits(
                 source: "negative_feedback".to_string(),
                 timestamp_secs: 0,
                 plausibility: p,
+                confirm_weight: 1,
             });
         }
     }
@@ -1231,5 +1618,37 @@ mod tests {
             [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0],
         );
         assert!(delta > 0.1 && delta <= 1.5, "delta={delta}");
+    }
+
+    #[test]
+    fn in_field_manual_edit_captures_face_to_phase_and_synthesizes_template() {
+        let voice = "我的输入的记录里面，经常性的会出现 face one, face two。";
+        let edited = "像这样的东西我第一次说了，我的输入的记录里面，经常性的会出现 phase 1, phase \
+                      2。然后继续。";
+        let diffs = extract_in_field_manual_edits(voice, edited);
+        assert!(
+            diffs
+                .iter()
+                .any(|(o, n)| o.eq_ignore_ascii_case("face one") && n == "phase 1"),
+            "diffs={diffs:?}"
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|(o, n)| o.eq_ignore_ascii_case("face two") && n == "phase 2"),
+            "diffs={diffs:?}"
+        );
+        assert_eq!(
+            synthesize_numeral_slot_template("face one", "phase 1"),
+            Some(("face <n>".to_string(), "phase <n>".to_string()))
+        );
+        assert_eq!(
+            synthesize_numeral_slot_template("Face六", "Phase 6"),
+            Some(("face <n>".to_string(), "Phase <n>".to_string()))
+        );
+        assert_eq!(
+            synthesize_numeral_slot_template("Hugging Face", "Hugging Face"),
+            None
+        );
     }
 }

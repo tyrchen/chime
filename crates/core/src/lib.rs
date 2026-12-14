@@ -270,11 +270,19 @@ struct InputSession {
     pending_route_a_gen: Option<u64>,
     #[cfg(feature = "neural-mlx")]
     pending_tier2_gen: Option<u64>,
+    /// Last flushed ASCII word in inline-English mode for 2-token `<word> <num>` phrase capture
+    /// (e.g. typing `phase 1`, `phase 2`, `RFC 121`).
+    en_prev_word: Option<String>,
+    /// Trailing ASCII digit buffer following `en_prev_word` (`"1"`, `"2"`, `"121"`).
+    en_digit_buffer: String,
     /// Most recent finalized voice dictation commit `(text, epoch_secs)` for passive keyboard
     /// retype correction learning and unified rolling context.
     last_voice_commit: Option<(String, u64)>,
     /// Row ID of the most recent `voice_debug_log` entry for linking cross-modal repairs.
     last_voice_log_id: i64,
+    /// Deduplication fingerprints `(voice_log_id, slip_norm, canonical)` already captured by
+    /// in-field AX/IMK manual edit observation so 2-second polls never double-count the same edit.
+    observed_voice_edits: Vec<(i64, String, String)>,
 }
 
 impl InputSession {
@@ -305,6 +313,8 @@ impl InputSession {
             en_token_tainted: false,
             en_last_autocorrect: None,
             en_suppressed_words: Vec::new(),
+            en_prev_word: None,
+            en_digit_buffer: String::new(),
             decode_cache: IncrementalDecodeCache::default(),
             generation_id: 0,
             #[cfg(feature = "neural-mlx")]
@@ -319,6 +329,7 @@ impl InputSession {
             pending_tier2_gen: None,
             last_voice_commit: None,
             last_voice_log_id: 0,
+            observed_voice_edits: Vec::new(),
         }
     }
 
@@ -326,6 +337,8 @@ impl InputSession {
         self.en_word_buffer.clear();
         self.en_token_tainted = false;
         self.en_last_autocorrect = None;
+        self.en_prev_word = None;
+        self.en_digit_buffer.clear();
     }
 
     fn pop_left_context_chars(&mut self, count: usize) {
@@ -1249,7 +1262,12 @@ impl ChimeEngine {
             }
         }
         if !surrounding_left.is_empty() {
-            let _ = self.ingest_live_context_text_for_app(surrounding_left, &app_id);
+            let combined = if surrounding_right.is_empty() {
+                surrounding_left.to_string()
+            } else {
+                format!("{surrounding_left}{surrounding_right}")
+            };
+            let _ = self.ingest_live_context_text_for_app(&combined, &app_id);
         }
     }
 
@@ -1267,6 +1285,13 @@ impl ChimeEngine {
     }
 
     /// App-scoped variant of [`Self::ingest_live_context_text`].
+    ///
+    /// Also runs the zero-prompt Post-Voice In-Field Manual Edit Observer (`clade:RFC-121`): if
+    /// the user manually edited a recently committed voice utterance in-place (e.g. changing
+    /// `"face one, face two"` to `"phase 1, phase 2"` using English typing or arrow keys), the
+    /// exact diff is recorded as `user_manual_edit`, promoted immediately to
+    /// `personal_confusion_map` (`confirm_count = 2` + automatic `<word> <n>` template), and
+    /// pushed into the same-session live entity bus.
     pub fn ingest_live_context_text_for_app(
         &mut self,
         raw_text: &str,
@@ -1276,7 +1301,12 @@ impl ChimeEngine {
         if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
             return 0;
         }
-        let extracted = voice_bridge::extract_surrounding_entities(&self.lexicon, trimmed, 20);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.observe_in_field_manual_edits(trimmed, app_bundle_id, now_secs);
+
+        let extracted = voice_bridge::extract_surrounding_entities(&self.lexicon, trimmed, 24);
         let mut count = 0usize;
         for surface in extracted {
             if self.promote_live_entity_scoped(&surface, app_bundle_id, false) {
@@ -1284,6 +1314,91 @@ impl ChimeEngine {
             }
         }
         count
+    }
+
+    /// Detects in-place manual user edits of a recently committed voice utterance (`<= 90 s`)
+    /// directly from live `AXValue` / `IMKTextInput` text snapshots, capturing English retypes,
+    /// cursor back-edits, and multi-word phrase fixes (`face one -> phase 1`, `F C -> RFC`)
+    /// immediately on the first correction.
+    fn observe_in_field_manual_edits(
+        &mut self,
+        observed_field: &str,
+        app_bundle_id: &str,
+        now_secs: u64,
+    ) {
+        let mut candidates: Vec<(usize, i64, String, String)> = Vec::new();
+        for (idx, sess) in self.sessions.iter().enumerate() {
+            if !app_bundle_id.is_empty()
+                && !sess.app_bundle_id.is_empty()
+                && sess.app_bundle_id != app_bundle_id
+            {
+                continue;
+            }
+            let Some((voice_text, voice_ts)) = sess.last_voice_commit.as_ref() else {
+                continue;
+            };
+            if now_secs > 0 && now_secs.saturating_sub(*voice_ts) > 90 {
+                continue;
+            }
+            for (old_span, new_span) in
+                chime_lexicon::extract_in_field_manual_edits(voice_text, observed_field)
+            {
+                let slip_norm = chime_lexicon::normalize_confusion_slip(&old_span);
+                let already_seen = sess.observed_voice_edits.iter().any(|(vid, s, c)| {
+                    *vid == sess.last_voice_log_id && s == &slip_norm && c == &new_span
+                });
+                if !already_seen {
+                    candidates.push((idx, sess.last_voice_log_id, old_span, new_span));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let now_ms = now_secs.saturating_mul(1000);
+        for (sess_idx, voice_log_id, old_span, new_span) in candidates {
+            let slip_norm = chime_lexicon::normalize_confusion_slip(&old_span);
+            if let Some(sess) = self.sessions.get_mut(sess_idx) {
+                sess.observed_voice_edits
+                    .push((voice_log_id, slip_norm, new_span.clone()));
+                if sess.observed_voice_edits.len() > 32 {
+                    let drop_n = sess.observed_voice_edits.len() - 32;
+                    sess.observed_voice_edits.drain(..drop_n);
+                }
+            }
+            self.user_store.record_timeline_event(
+                now_ms,
+                "user_manual_edit",
+                app_bundle_id,
+                &new_span,
+                &old_span,
+                &new_span,
+                voice_log_id,
+            );
+            // Gold-standard explicit user edit: confirm_count = 2 so the very next utterance
+            // immediately benefits without forcing a second manual fix.
+            let _ = self.user_store.upsert_personal_confusion(
+                &old_span,
+                &new_span,
+                app_bundle_id,
+                "user_manual_edit",
+                now_secs,
+                2,
+            );
+            if let Some((tpl_slip, tpl_canon)) =
+                chime_lexicon::synthesize_numeral_slot_template(&old_span, &new_span)
+            {
+                let _ = self.user_store.upsert_personal_confusion(
+                    &tpl_slip,
+                    &tpl_canon,
+                    app_bundle_id,
+                    "user_manual_edit_template",
+                    now_secs,
+                    2,
+                );
+            }
+            let _ = self.promote_live_entity(&new_span);
+        }
     }
 
     /// Clears all RAM-only live screen/clipboard entities immediately.
@@ -3587,6 +3702,7 @@ impl ChimeEngine {
         // 2. Navigation / special keys clear token tracking and stale left_context.
         if ch == 0 {
             if event.virtual_key() == VirtualKey::Return {
+                self.flush_inline_english_numeral_phrase(idx, now_epoch_secs);
                 let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
                 let was_tainted =
                     std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
@@ -3652,24 +3768,62 @@ impl ChimeEngine {
         //    cross-modal personal English entity learning (non-secure, untainted tokens only).
         if matches!(ch, b' ' | b',' | b'.' | b'!' | b'?' | b';' | b':') {
             self.sessions[idx].en_last_autocorrect = None;
+            self.flush_inline_english_numeral_phrase(idx, now_epoch_secs);
             let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
             let was_tainted = std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
             if !was_tainted
                 && let Some(auto_resp) =
                     self.try_autocorrect_inline_english(idx, &typed_word, char::from(ch))
             {
+                if ch == b' ' {
+                    self.sessions[idx].en_prev_word = Some(typed_word);
+                } else {
+                    self.sessions[idx].en_prev_word = None;
+                }
                 return auto_resp;
             }
             if !was_tainted && !typed_word.is_empty() {
                 self.learn_inline_english_word(idx, &typed_word, now_epoch_secs);
+                if ch == b' ' {
+                    // Check 2-word spoken-numeral phrase (`phase one`, `phase two`).
+                    if let Some(prev) = self.sessions[idx].en_prev_word.take() {
+                        let pair = format!("{prev} {typed_word}");
+                        if chime_lexicon::decompose_word_numeral_phrase(&pair).is_some() {
+                            self.record_inline_english_phrase(idx, &pair, now_epoch_secs);
+                        }
+                    }
+                    self.sessions[idx].en_prev_word = Some(typed_word);
+                } else if let Some(prev) = self.sessions[idx].en_prev_word.take() {
+                    let pair = format!("{prev} {typed_word}");
+                    if chime_lexicon::decompose_word_numeral_phrase(&pair).is_some() {
+                        self.record_inline_english_phrase(idx, &pair, now_epoch_secs);
+                    }
+                }
+            } else if ch != b' ' {
+                self.sessions[idx].en_prev_word = None;
             }
             self.sessions[idx].record_emitted_text(&char::from(ch).to_string());
             return base_unhandled;
         }
 
-        // 5. Digits, underscores, slashes, hyphens, apostrophes (`don't`) taint the current token.
+        // 5. Digits following a recent English word (`phase 1`, `phase 2`, `RFC 121`) accumulate
+        //    into `en_digit_buffer` so `<word> <num>` phrases enter `input_timeline` & live memory.
+        if ch.is_ascii_digit()
+            && self.sessions[idx].en_prev_word.is_some()
+            && self.sessions[idx].en_word_buffer.is_empty()
+            && self.sessions[idx].en_digit_buffer.len() < 4
+        {
+            self.sessions[idx].en_digit_buffer.push(char::from(ch));
+            self.sessions[idx].en_token_tainted = true;
+            self.sessions[idx].record_emitted_text(&char::from(ch).to_string());
+            return base_unhandled;
+        }
+
+        // 6. Other digits, underscores, slashes, hyphens, apostrophes (`don't`) taint the token.
         self.sessions[idx].en_last_autocorrect = None;
         self.sessions[idx].en_word_buffer.clear();
+        self.sessions[idx].en_prev_word = None;
+        self.sessions[idx].en_digit_buffer.clear();
         self.sessions[idx].en_token_tainted = true;
         if self.config.pangu_spacing
             && ch.is_ascii_digit()
@@ -3693,6 +3847,87 @@ impl ChimeEngine {
         base_unhandled
     }
 
+    fn flush_inline_english_numeral_phrase(&mut self, idx: usize, now_epoch_secs: u64) {
+        if self.sessions[idx].en_digit_buffer.is_empty() {
+            return;
+        }
+        let digits = std::mem::take(&mut self.sessions[idx].en_digit_buffer);
+        if let Some(prev) = self.sessions[idx].en_prev_word.take() {
+            let phrase = format!("{prev} {digits}");
+            self.record_inline_english_phrase(idx, &phrase, now_epoch_secs);
+        }
+    }
+
+    fn record_inline_english_phrase(&mut self, idx: usize, phrase: &str, now_epoch_secs: u64) {
+        let trimmed = phrase.trim();
+        if trimmed.len() < 3
+            || trimmed.len() > 28
+            || sanitize::is_sensitive_or_secret_text(trimmed)
+            || chime_lexicon::contains_sensitive_or_noise_pattern(trimmed)
+        {
+            return;
+        }
+        let app_id = self.sessions[idx].app_bundle_id.clone();
+        let now_ms = now_epoch_secs.saturating_mul(1000);
+        self.user_store
+            .record_timeline_event(now_ms, "keyboard_en", &app_id, trimmed, "", "", 0);
+        let _ = self.promote_live_entity(trimmed);
+
+        // If the user just typed `phase 1` / `phase 2` within 60s of a voice commit containing a
+        // phonetic slip (`face one` / `Face Two` / `Face六`), record & generalize immediately!
+        if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()
+            && now_epoch_secs.saturating_sub(voice_ts) <= 60
+            && let Some((canon_stem, canon_num)) =
+                chime_lexicon::decompose_word_numeral_phrase(trimmed)
+        {
+            let words: Vec<&str> = voice_text
+                .split(|c: char| !c.is_ascii_alphanumeric() && !is_cjk_hanzi(c))
+                .filter(|w| !w.is_empty())
+                .collect();
+            for win in words.windows(2) {
+                let candidate = format!("{} {}", win[0], win[1]);
+                if let Some((slip_stem, slip_num)) =
+                    chime_lexicon::decompose_word_numeral_phrase(&candidate)
+                    && slip_num == canon_num
+                    && !slip_stem.eq_ignore_ascii_case(&canon_stem)
+                    && chime_lexicon::acoustic_plausibility(&slip_stem, &canon_stem) >= 0.55
+                {
+                    let last_voice_log_id = self.sessions[idx].last_voice_log_id;
+                    self.user_store.record_timeline_event(
+                        now_ms,
+                        "user_manual_edit",
+                        &app_id,
+                        trimmed,
+                        &candidate,
+                        trimmed,
+                        last_voice_log_id,
+                    );
+                    let _ = self.user_store.upsert_personal_confusion(
+                        &candidate,
+                        trimmed,
+                        &app_id,
+                        "user_manual_edit",
+                        now_epoch_secs,
+                        2,
+                    );
+                    if let Some((tpl_slip, tpl_canon)) =
+                        chime_lexicon::synthesize_numeral_slot_template(&candidate, trimmed)
+                    {
+                        let _ = self.user_store.upsert_personal_confusion(
+                            &tpl_slip,
+                            &tpl_canon,
+                            &app_id,
+                            "user_manual_edit_template",
+                            now_epoch_secs,
+                            2,
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     /// Learns high-information technical/proper English words typed in inline English mode
     /// (`Synapse`, `Capsid`, `Fluor`, `Cilia`, `ligand`, `Kubernetes`, `Chronos`) into persistent
     /// `user_store` and RAM-only `live_context_entities`, and detects post-voice English phonetic
@@ -3711,6 +3946,15 @@ impl ChimeEngine {
         let app_id = self.sessions[idx].app_bundle_id.clone();
         self.user_store
             .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
+        self.user_store.record_timeline_event(
+            now_epoch_secs.saturating_mul(1000),
+            "keyboard_en",
+            &app_id,
+            trimmed,
+            "",
+            "",
+            0,
+        );
         let _ = self.promote_live_entity(trimmed);
 
         if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()

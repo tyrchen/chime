@@ -19,8 +19,8 @@ use chime_decoder::{DecodeContext, LatticeDecoder};
 use chime_lexicon::{
     DailyEvolutionReport, Lexicon, PersonalConfusionEntry, PersonalRerankerWeights,
     RerankerTrainingPair, UserStore, contains_sensitive_or_noise_pattern,
-    evaluate_personal_reranker_pairs, is_safe_confusion_pair, normalize_confusion_slip,
-    train_personal_reranker,
+    evaluate_personal_reranker_pairs, is_safe_confusion_pair, is_template_confusion_slip,
+    normalize_confusion_slip, train_personal_reranker,
 };
 
 use crate::{
@@ -99,7 +99,8 @@ const VOICE_CANARY_SENTENCES: &[&str] = &[
     "Let us check the time and schedule a meeting.",
     "This is a very lightweight social application.",
     "Please run Rust AI tools on Apple Silicon.",
-    "The thirty seventh item is 37.",
+    "我们可以把模型权重放到 Hugging Face 上面。",
+    "最后就是这个 App 是不是需要加上 Face ID。",
     "这是第37个需要检查的测试用例。",
     "今天下午三点半开会讨论新方案。",
     "我们要保证100%离线运行和本地隐私安全。",
@@ -110,8 +111,6 @@ const VOICE_CANARY_SENTENCES: &[&str] = &[
     "所有模型更新都必须先通过影子验收门控。",
     "用户可以随时一键回滚到昨天的稳定快照。",
     "这段文字包含英文 API 和中文说明。",
-    "Open the file and review every single line.",
-    "We need zero regression on general benchmarks.",
     "Good morning, how is the project going today?",
     "Keep the interface clean, calm, and fast.",
     "Everything stays strictly private on your Mac.",
@@ -124,6 +123,7 @@ const VOICE_CANARY_SENTENCES: &[&str] = &[
     "支持单条删除或禁用任意学习到的映射。",
     "中英文混排时保持自然流畅的阅读节奏。",
     "The local neural engine runs with low latency.",
+    "We need zero regression on general benchmarks.",
     "Thank you for testing the latest desktop build.",
 ];
 
@@ -329,10 +329,14 @@ fn run_general_canary_gate(
     }
 
     // 2. 30 general prose & technical anti-hijack canary sentences: challenger direct-repair
-    //    confusion entries must NEVER modify clean ordinary English/Chinese/numeric prose.
+    //    confusion entries must NEVER modify clean ordinary English/Chinese/numeric prose
+    //    (including `Hugging Face` and `Face ID`).
     let active_direct: Vec<&PersonalConfusionEntry> = challenger_confusions
         .iter()
         .filter(|e| {
+            if is_template_confusion_slip(&e.slip_norm) {
+                return e.enabled && e.confirm_count >= 2;
+            }
             let common_in_dict = if e.slip_norm.is_ascii() {
                 !e.slip_norm.contains(' ')
                     && lexicon
@@ -360,7 +364,19 @@ fn run_general_canary_gate(
     for &sentence in VOICE_CANARY_SENTENCES {
         let lower = sentence.to_ascii_lowercase();
         let corrupted = active_direct.iter().any(|e| {
-            if e.slip_norm.is_ascii() {
+            if is_template_confusion_slip(&e.slip_norm) {
+                // Template `<stem> <n>` only triggers when `<stem>` is followed by a numeral.
+                let Some(stem) = e.slip_norm.strip_suffix(" <n>") else {
+                    return false;
+                };
+                lower
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|w| {
+                        w[0] == stem && chime_lexicon::parse_numeral_slot_token(w[1]).is_some()
+                    })
+            } else if e.slip_norm.is_ascii() {
                 lower.contains(&e.slip_norm)
             } else {
                 sentence.contains(&e.slip_norm)
@@ -486,8 +502,11 @@ pub fn run_nightly_evolution(
     let mut failure_breakdown: HashMap<String, usize> = HashMap::new();
     for edit in &mined {
         let cat = match edit.source.as_str() {
-            "cross_modal_voice_keyboard" | "voice_repair" => "acoustic_proper_noun",
-            "keyboard_repair" => "over_rewrite",
+            "user_manual_edit" | "user_manual_edit_template" => "user_manual_edit",
+            "cross_modal_voice_keyboard" | "voice_repair" | "voice_repair_template" => {
+                "acoustic_proper_noun"
+            }
+            "keyboard_repair" | "keyboard_repair_template" => "over_rewrite",
             "negative_feedback" => "keyboard_ranking",
             _ => "homophone_selection",
         };
@@ -504,12 +523,13 @@ pub fn run_nightly_evolution(
             continue;
         }
         let slip_norm = normalize_confusion_slip(&edit.slip);
+        let delta = edit.confirm_weight.max(1);
         if let Some(existing) = challenger_confusions
             .iter_mut()
             .find(|e| e.slip_norm == slip_norm)
         {
             if existing.canonical == edit.canonical {
-                existing.confirm_count = existing.confirm_count.saturating_add(1);
+                existing.confirm_count = existing.confirm_count.saturating_add(delta);
                 existing.confidence = (0.55 + 0.15 * (existing.confirm_count as f32)).min(0.99);
                 confusion_confirmed += 1;
             }
@@ -519,8 +539,8 @@ pub fn run_nightly_evolution(
                 slip_raw: edit.slip.clone(),
                 canonical: edit.canonical.clone(),
                 context_tags: edit.app_bundle_id.clone(),
-                confirm_count: 1,
-                confidence: 0.70,
+                confirm_count: delta,
+                confidence: (0.55 + 0.15 * (delta as f32)).min(0.99),
                 source: edit.source.clone(),
                 last_seen_secs: edit.timestamp_secs.max(now_secs),
                 enabled: true,
@@ -533,11 +553,13 @@ pub fn run_nightly_evolution(
     }
 
     // 3. Stage 0-C: Optional resident `Qwen3-1.7B` semantic review + deterministic fallback.
-    let recent_events = user_store.timeline_events_since(seven_days_ago_ms, 500);
+    let recent_events = user_store.timeline_events_since(seven_days_ago_ms, 800);
     let mut sanitized_sentences: Vec<String> = Vec::new();
     let mut seen_sent: HashSet<String> = HashSet::new();
     for ev in recent_events.iter().rev() {
         if ev.modality != "keyboard"
+            && ev.modality != "keyboard_en"
+            && ev.modality != "user_manual_edit"
             && ev.modality != "keyboard_repair"
             && ev.modality != "voice_repair"
         {
@@ -689,7 +711,7 @@ pub fn run_nightly_evolution(
                 &edit.app_bundle_id,
                 &edit.source,
                 edit.timestamp_secs.max(now_secs),
-                1,
+                edit.confirm_weight.max(1),
             );
         }
         if reranker_trained {
@@ -847,5 +869,47 @@ mod tests {
                 .any(|e| e.slip_norm == "f c" && e.canonical == "RFC")
         );
         assert_eq!(store.recent_evolution_reports(5).len(), 1);
+    }
+
+    #[test]
+    fn in_field_manual_edit_learns_face_phase_template_immediately_and_passes_canary() {
+        let mut engine = crate::ChimeEngine::new(crate::config::ChimeConfig::default());
+        let sid = engine.create_session("com.mitchellh.ghostty");
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1_700_000_000, |d| d.as_secs());
+        engine.record_voice_commit(
+            sid,
+            "我的输入的记录里面，经常性的会出现 face one, face two。",
+            now_secs,
+        );
+        // Simulate off-main-thread AX / IMK surrounding text observing the user's English edit.
+        let _ = engine.ingest_live_context_text_for_app(
+            "我的输入的记录里面，经常性的会出现 phase 1, phase 2。",
+            "com.mitchellh.ghostty",
+        );
+
+        let confs = engine.personal_confusions();
+        assert!(
+            confs.iter().any(|c| c.slip_norm == "face <n>"
+                && c.canonical == "phase <n>"
+                && c.confirm_count >= 2),
+            "expected synthesized template `face <n> -> phase <n>` in {confs:?}"
+        );
+        let prompt = engine.voice_bias_prompt(sid, now_secs);
+        assert!(
+            prompt.contains("face <n>=>phase <n>=>"),
+            "expected template in next voice prompt: {prompt}"
+        );
+        // Nightly evolution must pass 60/60 canary (never corrupting Hugging Face / Face ID).
+        let rep = engine.run_nightly_evolution(&NightlyEvolutionOptions {
+            force: true,
+            dry_run: true,
+            enable_lora: false,
+            enable_resident_llm_review: false,
+            now_secs,
+        });
+        assert!(rep.canary_passed, "rep={rep:?}");
+        assert_eq!(rep.canary_score, "60/60");
     }
 }

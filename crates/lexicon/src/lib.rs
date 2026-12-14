@@ -26,8 +26,10 @@ pub use crate::{
         NIGHTLY_EVOLUTION_INTERVAL_SECS, PERSONALIZATION_SCHEMA_VERSION, PersonalConfusionEntry,
         PersonalRerankerWeights, RERANKER_FEATURE_DIM, RerankerTrainingPair, TimelineEventRecord,
         acoustic_plausibility, compute_surface_features, contains_sensitive_or_noise_pattern,
-        evaluate_personal_reranker_pairs, extract_minimal_diff_span, is_safe_confusion_pair,
-        mine_implicit_edits, normalize_confusion_slip, train_personal_reranker,
+        decompose_word_numeral_phrase, evaluate_personal_reranker_pairs,
+        extract_in_field_manual_edits, extract_minimal_diff_span, is_safe_confusion_pair,
+        is_template_confusion_slip, mine_implicit_edits, normalize_confusion_slip,
+        parse_numeral_slot_token, synthesize_numeral_slot_template, train_personal_reranker,
     },
     importers::{
         ImportStats, import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml,

@@ -2389,7 +2389,7 @@ impl UserStore {
                 &edit.app_bundle_id,
                 &edit.source,
                 ts,
-                1,
+                edit.confirm_weight,
             ) {
                 added += 1;
             }
