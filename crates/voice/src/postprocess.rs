@@ -10,6 +10,8 @@
 //!   (plus user custom fillers) and is paired with `BI-12L` perplexity-gated semantic pruning in
 //!   `chime-core`.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 /// User-selectable post-processing style for offline voice dictation.
@@ -96,15 +98,8 @@ pub fn clean_transcript_with_style(raw: &str, style: VoiceOutputStyle) -> String
     } else {
         trimmed.to_string()
     };
-    let repaired = repair_pause_periods_and_stutters(&base);
-    let with_dotted = normalize_spoken_dotted_numbers(&repaired);
-    let with_codes =
-        crate::deliver_hygiene::normalize_context_free_alphanumeric_codes(&with_dotted);
-    if style == VoiceOutputStyle::WrittenPolish {
-        polish_spoken_clauses(&with_codes)
-    } else {
-        with_codes.into_owned()
-    }
+    let with_dotted = normalize_spoken_dotted_numbers(&base);
+    normalize_ascii_prefix_zh_digits(&with_dotted)
 }
 
 /// Structural precedence tier for sentence & clause punctuation (shared single source of truth
@@ -716,99 +711,17 @@ fn normalize_spoken_dotted_numbers(input: &str) -> String {
     out
 }
 
-/// First-principles bilingual technical Inverse Text Normalization (ITN) for Pass 2 (`< 0.1 ms`):
-/// 1. Spoken Chinese decimals & percentages (`零点六B` -> `0.6B`, `百分之九十八点八` -> `98.8%`).
-/// 2. Spoken Chinese integers immediately preceding explicit ASCII technical units (`六十四GB` ->
-///    `64GB`, `三bit` -> `3-bit`, `五十一K` -> `51K`, `一百五十一K` -> `151K`, `四K` -> `4K`),
-///    inserting a clean space when adjacent to a preceding ASCII alphanumeric token (`M5 Pro 64GB`,
-///    `3-bit 51K 4-bit`), while NEVER touching idiomatic/prose Chinese numbers (`这两句`,
-///    `明天下午五点`, `第一性原理`, `三言两语`).
-/// 3. Spoken English integers immediately preceding clock/unit suffixes (`four p.m.` -> `4 p.m.`,
-///    `five a.m.` -> `5 a.m.`, `ten percent` -> `10%`, `sixty four GB` -> `64 GB`), while leaving
-///    ordinary English prose (`one of them`, `two people`) completely untouched.
+/// Minimal deterministic technical Inverse Text Normalization (ITN) for Stage B (`< 0.1 ms`):
+/// spoken Chinese dotted versions/decimals (`零点六B` -> `0.6B`), percentages (`百分之九十八点八`
+/// -> `98.8%`), Chinese integers before explicit ASCII technical units (`六十四GB` -> `64GB`,
+/// `三bit` -> `3-bit`), and single-letter technical designators (`A一百` -> `A100`, `P零` -> `P0`).
+/// General spoken-number ITN is handled semantically by `Rewrite-LoRA v16` + `numeric_guard`.
 #[must_use]
 pub(crate) fn normalize_bilingual_technical_itn(input: &str) -> String {
-    let acronyms = collapse_spaced_acronyms(input);
-    let dotted = normalize_spoken_dotted_numbers(&acronyms);
+    let dotted = normalize_spoken_dotted_numbers(input);
     let pct = normalize_spoken_chinese_percents(&dotted);
     let zh_tech = normalize_chinese_int_before_ascii_unit(&pct);
-    let ascii_pref = normalize_ascii_prefix_zh_digits(&zh_tech);
-    let en_units = normalize_english_int_before_clock_or_unit(&ascii_pref);
-    dedup_cjk_single_char_stutter(&en_units)
-}
-
-/// Collapses runs of 3+ space-separated single uppercase ASCII letters (`A T P` -> `ATP`,
-/// `I S B N` -> `ISBN`, `R F C` -> `RFC`) emitted when ASR spells out an acronym letter-by-letter.
-/// Strictly requires >= 3 single uppercase letters so 2-letter prose (`I A`, `A B test`) stays
-/// untouched.
-fn collapse_spaced_acronyms(input: &str) -> String {
-    if !input.contains(' ') || !input.bytes().any(|b| b.is_ascii_uppercase()) {
-        return input.to_string();
-    }
-    let chars: Vec<char> = input.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < n {
-        let prev_is_ascii_word = i > 0 && chars[i - 1].is_ascii_alphanumeric();
-        if !prev_is_ascii_word && chars[i].is_ascii_uppercase() {
-            let mut end = i;
-            let mut letters = String::new();
-            letters.push(chars[i]);
-            let mut pos = i + 1;
-            while pos + 1 < n && chars[pos] == ' ' && chars[pos + 1].is_ascii_uppercase() {
-                let after = pos + 2;
-                if after < n && chars[after].is_ascii_alphanumeric() {
-                    break;
-                }
-                letters.push(chars[pos + 1]);
-                end = pos + 1;
-                pos += 2;
-            }
-            if letters.len() >= 3 {
-                out.push_str(&letters);
-                i = end + 1;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
-/// Collapses unnatural single-character CJK onset stutters inside multi-character words
-/// (`测测试集` -> `测试集`, `按按钮` -> `按钮`, `跟跟在` -> `跟在`) while strictly preserving
-/// legitimate Chinese AA verb/adjective/noun reduplications (`看看`, `想想`, `好好`, `慢慢`,
-/// `等等`, `试试`, `谢谢`, `微微`, `渐渐`, etc.).
-fn dedup_cjk_single_char_stutter(input: &str) -> String {
-    const LEGIT_AA_CHARS: &str = "看想说试聊问听走停改写读查算比做用点慢快好多少早晚高低长短\
-        轻重真假明暗清白干整简详仔认踏稳顺完实刚常往渐偏统纷仅淡悄默紧狠远近深浅久处天年次步人\
-        个家户事物时方密断陆前后上下左右里外进出反原妈爸姐哥弟妹爷奶叔婆姑舅嫂娃宝哈哈呵呵嘿嘿\
-        嘻嘻呜呜咚咚啪啪叮叮嗡嗡呼呼哇哇呀呀啦啦啧啧哦哦嗯嗯谢谢拜拜微微略略稍稍等等";
-    let chars: Vec<char> = input.chars().collect();
-    if chars.len() < 3 {
-        return input.to_string();
-    }
-    let is_cjk = |c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c);
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        if i + 2 < chars.len()
-            && is_cjk(chars[i])
-            && chars[i] == chars[i + 1]
-            && is_cjk(chars[i + 2])
-            && chars[i + 2] != chars[i]
-            && !LEGIT_AA_CHARS.contains(chars[i])
-        {
-            // Skip the duplicated stutter onset (`测测试集` -> `测试集`).
-            i += 1;
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
+    normalize_ascii_prefix_zh_digits(&zh_tech)
 }
 
 /// Converts single-letter uppercase/version ASCII technical designators followed by spoken Chinese
@@ -1104,457 +1017,304 @@ fn normalize_chinese_int_before_ascii_unit(input: &str) -> String {
     out
 }
 
-fn parse_en_number_word(lower: &str) -> Option<u64> {
-    match lower {
-        "zero" => Some(0),
-        "one" => Some(1),
-        "two" => Some(2),
-        "three" => Some(3),
-        "four" => Some(4),
-        "five" => Some(5),
-        "six" => Some(6),
-        "seven" => Some(7),
-        "eight" => Some(8),
-        "nine" => Some(9),
-        "ten" => Some(10),
-        "eleven" => Some(11),
-        "twelve" => Some(12),
-        "thirteen" => Some(13),
-        "fourteen" => Some(14),
-        "fifteen" => Some(15),
-        "sixteen" => Some(16),
-        "seventeen" => Some(17),
-        "eighteen" => Some(18),
-        "nineteen" => Some(19),
-        "twenty" => Some(20),
-        "thirty" => Some(30),
-        "forty" => Some(40),
-        "fifty" => Some(50),
-        "sixty" => Some(60),
-        "seventy" => Some(70),
-        "eighty" => Some(80),
-        "ninety" => Some(90),
-        _ => None,
+// ============================================================================
+// Stage C: Script Punctuation, Spacing & Streaming Chunk Boundary Normalization
+// ============================================================================
+
+#[inline]
+const fn is_cjk_hanzi(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
+}
+
+#[inline]
+const fn cjk_punct_collapse_tier(ch: char) -> u8 {
+    match ch {
+        '？' | '！' => 3,
+        '。' => 2,
+        '，' | '、' | '；' => 1,
+        _ => 0,
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn normalize_english_int_before_clock_or_unit(input: &str) -> String {
-    if !input.bytes().any(|b| b.is_ascii_alphabetic()) {
-        return input.to_string();
-    }
-    let bytes = input.as_bytes();
-    let n = bytes.len();
-    let mut out = String::with_capacity(n);
-    let mut i = 0usize;
-
-    while i < n {
-        if !bytes[i].is_ascii_alphabetic() {
-            let ch = input[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        let w1_start = i;
-        while i < n && bytes[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        let w1 = &input[w1_start..i];
-        let w1_low = w1.to_ascii_lowercase();
-        let prev_is_word = w1_start > 0
-            && (bytes[w1_start - 1].is_ascii_alphanumeric()
-                || matches!(bytes[w1_start - 1], b'-' | b'\''));
-        if !prev_is_word && let Some(v1) = parse_en_number_word(&w1_low) {
-            let mut val = v1;
-            let mut num_end = i;
-            // Optional compound tens + ones (`sixty four`, `twenty-five`).
-            if v1 >= 20 && v1 % 10 == 0 && num_end + 1 < n && matches!(bytes[num_end], b' ' | b'-')
-            {
-                let w2_start = num_end + 1;
-                let mut w2_end = w2_start;
-                while w2_end < n && bytes[w2_end].is_ascii_alphabetic() {
-                    w2_end += 1;
-                }
-                if w2_end > w2_start {
-                    let w2_low = input[w2_start..w2_end].to_ascii_lowercase();
-                    if let Some(v2) = parse_en_number_word(&w2_low)
-                        && (1..=9).contains(&v2)
-                    {
-                        val += v2;
-                        num_end = w2_end;
-                    }
-                }
-            }
-            // Check explicit clock/unit right after a single space (`p.m.`, `a.m.`, `pm`, `am`,
-            // `percent`, `%`, `GB`, `MB`, `KB`, `TB`, `ms`, `Hz`, `fps`, `bit`, `bits`).
-            if num_end < n && bytes[num_end] == b' ' {
-                let tail = &input[num_end + 1..];
-                let tail_low = tail.to_ascii_lowercase();
-                let clock_match = ["p.m.", "a.m.", "pm", "am"].iter().find_map(|&m| {
-                    if tail_low.starts_with(m) {
-                        let after = tail.as_bytes().get(m.len()).copied();
-                        if after.is_none_or(|b| !b.is_ascii_alphanumeric()) {
-                            return Some((&tail[..m.len()], num_end + 1 + m.len()));
-                        }
-                    }
-                    None
-                });
-                if let Some((clk, after_clk)) = clock_match {
-                    out.push_str(&val.to_string());
-                    out.push(' ');
-                    out.push_str(clk);
-                    i = after_clk;
-                    continue;
-                }
-                if tail_low.starts_with("percent")
-                    && tail
-                        .as_bytes()
-                        .get(7)
-                        .is_none_or(|b| !b.is_ascii_alphanumeric())
-                {
-                    out.push_str(&val.to_string());
-                    out.push('%');
-                    i = num_end + 1 + 7;
-                    continue;
-                }
-                let unit_match = [
-                    "gb", "mb", "kb", "tb", "ms", "hz", "khz", "mhz", "ghz", "fps",
-                ]
-                .iter()
-                .find_map(|&u| {
-                    if tail_low.starts_with(u)
-                        && tail
-                            .as_bytes()
-                            .get(u.len())
-                            .is_none_or(|b| !b.is_ascii_alphanumeric())
-                    {
-                        return Some((&tail[..u.len()], num_end + 1 + u.len()));
-                    }
-                    None
-                });
-                if let Some((u_orig, after_u)) = unit_match {
-                    out.push_str(&val.to_string());
-                    out.push(' ');
-                    out.push_str(u_orig);
-                    i = after_u;
-                    continue;
-                }
-                if (tail_low.starts_with("bits")
-                    && tail
-                        .as_bytes()
-                        .get(4)
-                        .is_none_or(|b| !b.is_ascii_alphanumeric()))
-                    || (tail_low.starts_with("bit")
-                        && tail
-                            .as_bytes()
-                            .get(3)
-                            .is_none_or(|b| !b.is_ascii_alphanumeric()))
-                {
-                    let ulen = if tail_low.starts_with("bits") { 4 } else { 3 };
-                    out.push_str(&val.to_string());
-                    out.push('-');
-                    out.push_str(&tail_low[..ulen]);
-                    i = num_end + 1 + ulen;
-                    continue;
-                }
-            }
-        }
-        out.push_str(w1);
-    }
-    out
-}
-
-/// Repairs obvious ASR pause-induced mid-clause periods (`但是。这个` -> `但是，这个`,
-/// `改输入法的。一些` -> `改输入法的一些`, `去掉很多。口语化的` -> `去掉很多口语化的`),
-/// repeated spoken stutters (`那个那个` -> `那个`, `输输出` -> `输出`, `古籍，古籍字` -> `古籍字`),
-/// and spoken self-correction false starts (`如果比如说是` -> `比如说是`).
-#[allow(clippy::too_many_lines)]
-fn repair_pause_periods_and_stutters(input: &str) -> String {
-    const CONJ_TO_COMMA: &[&str] = &[
-        "但是。",
-        "不过。",
-        "而且。",
-        "并且。",
-        "因为。",
-        "所以。",
-        "如果。",
-        "假如。",
-        "要是。",
-        "另外。",
-        "然后。",
-        "虽然。",
-        "尽管。",
-    ];
-    const DE_PERIOD_CONTINUATIONS: &[&str] = &[
-        "的。一些",
-        "的。东西",
-        "的。问题",
-        "的。地方",
-        "的。时候",
-        "的。结果",
-        "的。效果",
-        "的。模型",
-        "的。内容",
-        "的。表达",
-        "的。话",
-        "一些。问题",
-        "一些。情况",
-        "很多。口语",
-        "很多。东西",
-        "很多。问题",
-        "很多。地方",
-        "很多。时候",
-        "非常。多",
-        "更加。书面",
-        "更加。舒服",
-    ];
-    const PAUSE_PERIOD_TO_COMMA: &[(&str, &str)] =
-        &[("一些。就是", "一些，就是"), ("一些。比如", "一些，比如")];
-    const FALSE_START_REPAIRS: &[(&str, &str)] = &[
-        ("如果，比如", "比如"),
-        ("如果比如", "比如"),
-        ("假如，比如", "比如"),
-        ("假如比如", "比如"),
-        ("要是，比如", "比如"),
-        ("要是比如", "比如"),
-        ("就是，比如", "比如"),
-        ("就是比如", "比如"),
-        ("然后，比如", "比如"),
-        ("然后比如", "比如"),
-        ("但是，不过", "不过"),
-        ("但是不过", "不过"),
-    ];
-
-    // 1. Collapse repeated discourse/conjunction stutters (`那个那个`, `如果如果`, `比如比如`, …).
-    let mut text = input.to_string();
-    for dup in [
-        "那个那个",
-        "这个这个",
-        "就是就是",
-        "然后然后",
-        "其实其实",
-        "如果如果",
-        "比如比如",
-        "因为因为",
-        "但是但是",
-        "所以所以",
-        "我们我们",
-    ] {
-        let half = &dup[..dup.len() / 2];
-        while text.contains(dup) {
-            text = text.replace(dup, half);
-        }
-    }
-    // Common single-char technical/verb stutter (`输输出` -> `输出`, `模模型` -> `模型`).
-    for (stutter, clean) in [
-        ("输输出", "输出"),
-        ("输输入", "输入"),
-        ("模模型", "模型"),
-        ("语语音", "语音"),
-        ("问问题", "问题"),
-        ("系系统", "系统"),
-    ] {
-        if text.contains(stutter) {
-            text = text.replace(stutter, clean);
-        }
-    }
-
-    // 2. Collapse spoken false-start introducers (`如果比如说是` -> `比如说是`) outside quotes.
-    for &(pat, repl) in FALSE_START_REPAIRS {
-        if text.contains(pat) {
-            text = replace_outside_quotes(&text, pat, repl);
-        }
-    }
-
-    // 3. Collapse cross-comma phrase restarts (`这种大量的古籍，古籍字` -> `这种大量的古籍字`,
-    //    `回退，回退机制` -> `回退机制`) outside quotes.
-    text = collapse_comma_prefix_restarts(&text);
-
-    // 4. Replace spurious period immediately after a conjunction (`但是。` -> `但是，`) when more
-    //    text follows.
-    for pat in CONJ_TO_COMMA {
-        let repl = &pat[..pat.len() - '。'.len_utf8()];
-        let mut next = String::with_capacity(text.len());
-        let mut rest = text.as_str();
-        while let Some(pos) = rest.find(pat) {
-            next.push_str(&rest[..pos]);
-            let after = &rest[pos + pat.len()..];
-            if after.trim().is_empty() {
-                next.push_str(pat);
-            } else {
-                next.push_str(repl);
-                next.push('，');
-            }
-            rest = after;
-        }
-        next.push_str(rest);
-        text = next;
-    }
-
-    for &(pat, repl) in PAUSE_PERIOD_TO_COMMA {
-        if text.contains(pat) {
-            text = replace_outside_quotes(&text, pat, repl);
-        }
-    }
-
-    // 5. Drop spurious period after `的` or degree adverbs (`很多`/`非常`/`更加`/`比较`) when
-    //    directly followed by a continuing noun phrase (`改输入法的。一些` -> `改输入法的一些`,
-    //    `去掉很多。口语化的` -> `去掉很多口语化的`).
-    for pat in DE_PERIOD_CONTINUATIONS {
-        if text.contains(pat) {
-            let fixed = pat.replace('。', "");
-            text = text.replace(pat, &fixed);
-        }
-    }
-
-    text
-}
-
-fn is_cjk_hanzi(c: char) -> bool {
-    ('\u{4E00}'..='\u{9FFF}').contains(&c)
-}
-
-fn quoted_char_mask(chars: &[char]) -> Vec<bool> {
-    let mut mask = vec![false; chars.len()];
-    let mut cjk_depth = 0usize;
-    let mut in_ascii_dq = false;
-    for (idx, &ch) in chars.iter().enumerate() {
-        if matches!(ch, '“' | '「' | '『') {
-            cjk_depth += 1;
-            mask[idx] = true;
-            continue;
-        }
-        if matches!(ch, '”' | '」' | '』') {
-            mask[idx] = true;
-            cjk_depth = cjk_depth.saturating_sub(1);
-            continue;
-        }
-        if ch == '"' {
-            in_ascii_dq = !in_ascii_dq;
-            mask[idx] = true;
-            continue;
-        }
-        mask[idx] = cjk_depth > 0 || in_ascii_dq;
-    }
-    mask
-}
-
-fn replace_outside_quotes(input: &str, pat: &str, repl: &str) -> String {
+/// `[PERMANENT SYSTEMS LAYER]`
+/// Removes accidental single spaces inserted between adjacent CJK characters while keeping
+/// ASCII-word spacing intact.
+#[must_use]
+pub(crate) fn strip_cjk_inter_char_spaces(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
-    let pat_chars: Vec<char> = pat.chars().collect();
-    let plen = pat_chars.len();
-    if plen == 0 || chars.len() < plen {
-        return input.to_string();
-    }
-    let quoted = quoted_char_mask(&chars);
+    let n = chars.len();
     let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        if i + plen <= chars.len()
-            && !quoted[i..i + plen].iter().any(|&q| q)
-            && chars[i..i + plen] == pat_chars[..]
+    for i in 0..n {
+        if chars[i] == ' '
+            && i > 0
+            && i + 1 < n
+            && is_cjk_hanzi(chars[i - 1])
+            && is_cjk_hanzi(chars[i + 1])
         {
-            out.push_str(repl);
-            i += plen;
-        } else {
-            out.push(chars[i]);
-            i += 1;
+            continue;
         }
+        out.push(chars[i]);
     }
     out
 }
 
-/// Collapses spoken cross-comma prefix restarts like `古籍，古籍字` -> `古籍字` and
-/// `回退，回退机制` -> `回退机制`, while preserving quoted text and natural greetings/affirmations.
-fn collapse_comma_prefix_restarts(input: &str) -> String {
-    const PROTECTED_REPEATS: &[&str] = &[
-        "你好", "谢谢", "好的", "是的", "对的", "没错", "加油", "哈哈", "拜拜",
-    ];
-    let chars: Vec<char> = input.chars().collect();
-    if chars.len() < 6 {
-        return input.to_string();
+/// `[PERMANENT SYSTEMS LAYER]`
+/// Single-pass `O(n)` algebraic collapse of impossible adjacent CJK punctuation pairs
+/// (`，？` -> `？`, `，。` -> `。`, `。，` -> `。`, `？。` -> `？`, `，，` -> `，`, `。。` -> `。`)
+/// while preserving `……`, `——`, `？！`, `！？`, and closing quotes (`”。`, `”？`).
+#[must_use]
+pub(crate) fn collapse_impossible_double_punctuation(text: &str) -> Cow<'_, str> {
+    let mut prev_tier = 0u8;
+    let mut prev_ch = '\0';
+    let mut needs_fix = false;
+    for ch in text.chars() {
+        let tier = cjk_punct_collapse_tier(ch);
+        if tier > 0 && prev_tier > 0 && !matches!((prev_ch, ch), ('？', '！') | ('！', '？')) {
+            needs_fix = true;
+            break;
+        }
+        prev_tier = tier;
+        prev_ch = ch;
     }
-    let quoted = quoted_char_mask(&chars);
-    let mut out: Vec<char> = Vec::with_capacity(chars.len());
-    let mut i = 0usize;
+    if !needs_fix {
+        return Cow::Borrowed(text);
+    }
 
-    while i < chars.len() {
-        let mut skipped = false;
-        if !quoted[i] && is_cjk_hanzi(chars[i]) {
-            for len in (2..=4).rev() {
-                // Match `X` + (`，` | `、`) + `X` + `<continuing CJK char>`.
-                if i + len * 2 + 1 < chars.len()
-                    && matches!(chars[i + len], '，' | '、')
-                    && is_cjk_hanzi(chars[i + len * 2 + 1])
-                    && chars[i..i + len].iter().all(|&c| is_cjk_hanzi(c))
-                    && !quoted[i..=i + len * 2].iter().any(|&q| q)
-                    && chars[i..i + len] == chars[(i + len + 1)..=(i + len * 2)]
-                {
-                    let phrase: String = chars[i..i + len].iter().collect();
-                    if !PROTECTED_REPEATS.contains(&phrase.as_str()) {
-                        // Skip the aborted first `X，` so only the completed `X<cont>` remains.
-                        i += len + 1;
-                        skipped = true;
-                        break;
-                    }
+    let mut out: Vec<char> = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let tier = cjk_punct_collapse_tier(ch);
+        if tier > 0
+            && let Some(&prev) = out.last()
+        {
+            let p_tier = cjk_punct_collapse_tier(prev);
+            if p_tier > 0 && !matches!((prev, ch), ('？', '！') | ('！', '？')) {
+                if tier > p_tier {
+                    out.pop();
+                    out.push(ch);
                 }
+                continue;
             }
         }
-        if !skipped {
-            out.push(chars[i]);
-            i += 1;
-        }
+        out.push(ch);
     }
-    out.into_iter().collect()
+    Cow::Owned(out.into_iter().collect())
 }
 
-/// Applies deterministic written-style cleanup for [`VoiceOutputStyle::WrittenPolish`] before
-/// optional `BI-12L` perplexity-gated semantic filler pruning in `chime-core`.
-fn polish_spoken_clauses(input: &str) -> String {
-    let mut text = input.to_string();
-    // 1. Remove standalone punctuated `，那个，` / `^那个，` and spoken padding phrases.
-    for (pat, repl) in [
-        ("，那个，", "，"),
-        ("。那个，", "。"),
-        ("，就是说，", "，"),
-        ("，就是说", "，"),
-        ("，对吧？", "。"),
-        ("，对吧，", "，"),
-        ("，是吧？", "。"),
-        ("，是吧，", "，"),
-        ("呢呀什么的", "之类的"),
-        ("，这样。", "。"),
-    ] {
-        if text.contains(pat) {
-            text = text.replace(pat, repl);
-        }
+/// `[PERMANENT SYSTEMS LAYER]`
+/// When streaming long-utterance roll splits an audio chunk mid-sentence, Qwen3-ASR often appends
+/// a synthetic period (`。`) on incomplete phrase modifiers (`我其实并不。`) or trailing
+/// conjunctions (`但是。` -> `但是，`) so the next chunk stitches seamlessly.
+#[must_use]
+pub(crate) fn strip_rolling_chunk_mid_phrase_period(text: &str) -> String {
+    const TRAILING_CONJUNCTIONS: &[&str] = &[
+        "但是",
+        "而且",
+        "不过",
+        "因为",
+        "所以",
+        "如果",
+        "虽然",
+        "或者",
+        "包括",
+        "并且",
+        "以及",
+        "然后",
+        "同时",
+        "就是",
+        "尤其是",
+        "比如",
+        "例如",
+    ];
+    const INCOMPLETE_MODIFIERS: &[char] = &[
+        '的', '地', '得', '不', '很', '更', '最', '款', '个', '种', '把', '被', '将', '和', '与',
+        '跟', '从', '在', '对', '让', '给', '向', '用', '按', '为', '于', '这', '那',
+    ];
+    let trimmed = text.trim();
+    let Some(stem) = trimmed.strip_suffix('。') else {
+        return trimmed.to_string();
+    };
+    if TRAILING_CONJUNCTIONS.iter().any(|c| stem.ends_with(c)) {
+        return format!("{stem}，");
     }
-    if let Some(rest) = text.strip_prefix("那个，") {
-        text = rest.to_string();
+    if stem
+        .chars()
+        .last()
+        .is_some_and(|c| INCOMPLETE_MODIFIERS.contains(&c))
+    {
+        return stem.to_string();
     }
-    // 2. Strip high-confidence clause-boundary `，那个` when followed directly by a verb/adverb
-    //    (`可以，那个发布了` -> `可以发布了`, `觉得，那个可以先` -> `觉得可以先`).
-    for verb in [
-        "发布", "开始", "试", "做", "看", "跑", "改", "加", "删", "换", "发", "提", "合并", "升级",
-        "下载", "安装", "可以", "应该", "需要", "直接", "先", "再", "把",
-    ] {
-        let pat = format!("，那个{verb}");
-        if text.contains(&pat) {
-            text = text.replace(&pat, verb);
-        }
+    trimmed.to_string()
+}
+
+/// `[PERMANENT SYSTEMS LAYER]`
+/// Strips standalone or CJK-adjacent English hesitation fillers (`um`, `uh`, `erm`, `uhm`)
+/// without touching real English words or hyphenated tokens.
+#[must_use]
+pub(crate) fn strip_residual_en_hesitations(text: &str) -> String {
+    if !text.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
-    let tidied = tidy_punctuation(&chars);
-    if has_meaningful_content(&tidied) {
-        tidied
-    } else {
-        input.to_string()
+    let n = chars.len();
+    let mut out: Vec<char> = Vec::with_capacity(n);
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < n {
+        if chars[i].is_ascii_alphabetic() {
+            let prev_is_ascii_word = out
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '\''));
+            let mut end = i;
+            while end < n && chars[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            let next_is_ascii_word = chars
+                .get(end)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '\''));
+            if !prev_is_ascii_word && !next_is_ascii_word {
+                let lower: String = chars[i..end].iter().map(char::to_ascii_lowercase).collect();
+                let is_pure_en_filler = matches!(lower.as_str(), "um" | "uh" | "erm" | "uhm");
+                let has_clause_sep_after = chars
+                    .get(end)
+                    .is_some_and(|c| matches!(c, ',' | '，' | '、' | ' '));
+                let prev_is_cjk_or_punct = out.last().is_none_or(|&c| {
+                    !c.is_ascii()
+                        || c.is_whitespace()
+                        || matches!(c, ',' | '.' | '!' | '?' | ';' | ':')
+                });
+                if is_pure_en_filler && prev_is_cjk_or_punct && (has_clause_sep_after || end == n) {
+                    changed = true;
+                    let mut next = end;
+                    while next < n && matches!(chars[next], ',' | '，' | '、') {
+                        next += 1;
+                    }
+                    if out.last().is_some_and(|c| c.is_whitespace()) {
+                        while next < n && chars[next].is_whitespace() {
+                            next += 1;
+                        }
+                    }
+                    i = next;
+                    continue;
+                }
+            }
+            out.extend_from_slice(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
     }
+    if changed {
+        out.into_iter().collect()
+    } else {
+        text.to_string()
+    }
+}
+
+/// `[PERMANENT SYSTEMS LAYER]`
+/// Script-consistent punctuation and standard English post-punctuation spacing.
+#[must_use]
+pub(crate) fn normalize_script_punctuation_and_spacing(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let has_cjk = input.chars().any(is_cjk_hanzi);
+    let mut chars: Vec<char> = input.chars().collect();
+
+    if has_cjk {
+        let n = chars.len();
+        for i in 1..n.saturating_sub(1) {
+            if !matches!(chars[i], '，' | '；' | '、') {
+                continue;
+            }
+            let prev_ascii =
+                chars[i - 1].is_ascii_alphanumeric() || matches!(chars[i - 1], '"' | '\'' | ')');
+            let next_ascii = chars[i + 1].is_ascii_alphabetic()
+                || (chars[i + 1] == ' ' && i + 2 < n && chars[i + 2].is_ascii_alphabetic());
+            if !prev_ascii || !next_ascii {
+                continue;
+            }
+            let mut l = i;
+            while l > 0 && !is_cjk_hanzi(chars[l - 1]) && !is_sentence_boundary(chars[l - 1]) {
+                l -= 1;
+            }
+            let mut r = i + 1;
+            while r < n && !is_cjk_hanzi(chars[r]) && !is_sentence_boundary(chars[r]) {
+                r += 1;
+            }
+            let span: String = chars[l..r].iter().collect();
+            let ascii_words = span
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .filter(|w| !w.is_empty())
+                .count();
+            if ascii_words >= 3 {
+                chars[i] = if chars[i] == '；' { ';' } else { ',' };
+            }
+        }
+    } else {
+        for ch in &mut chars {
+            *ch = match *ch {
+                '，' | '、' => ',',
+                '。' => '.',
+                '？' => '?',
+                '！' => '!',
+                '；' => ';',
+                '：' => ':',
+                '“' | '”' => '"',
+                '‘' | '’' => '\'',
+                '（' => '(',
+                '）' => ')',
+                other => other,
+            };
+        }
+    }
+
+    let mut out = String::with_capacity(input.len() + 16);
+    let n = chars.len();
+    for i in 0..n {
+        let ch = chars[i];
+        out.push(ch);
+        if i + 1 >= n {
+            continue;
+        }
+        let nxt = chars[i + 1];
+        if matches!(ch, ',' | '?' | '!' | ';') && nxt.is_ascii_alphabetic() {
+            out.push(' ');
+        } else if ch == '.' && nxt.is_ascii_alphanumeric() {
+            let is_dotted_abbrev = i >= 3
+                && chars[i - 1].is_ascii_alphabetic()
+                && chars[i - 2] == '.'
+                && chars[i - 3].is_ascii_alphabetic()
+                && (i == 3 || !chars[i - 4].is_ascii_alphanumeric())
+                && !(i + 2 < n && chars[i + 2] == '.');
+            if is_dotted_abbrev && nxt.is_ascii_alphabetic() {
+                out.push(' ');
+            } else if nxt.is_ascii_uppercase() {
+                let next_is_title_word = i + 2 < n && chars[i + 2].is_ascii_lowercase();
+                let prev_is_closing = i > 0 && matches!(chars[i - 1], '"' | '\'' | ')');
+                let prev_word_len = (0..i)
+                    .rev()
+                    .take_while(|&k| chars[k].is_ascii_alphanumeric())
+                    .count();
+                if next_is_title_word && (prev_is_closing || prev_word_len >= 2) {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::{VoiceOutputStyle, clean_transcript, clean_transcript_with_style};
+
+    #[test]
+    fn raw_style_preserves_transcript_verbatim() {
+        let raw = "呃，这个保持原样。";
+        assert_eq!(clean_transcript_with_style(raw, VoiceOutputStyle::Raw), raw);
+    }
 
     #[test]
     fn removes_chinese_hesitation_fillers_reported_in_live_test() {
@@ -1646,30 +1406,6 @@ mod tests {
     }
 
     #[test]
-    fn repairs_pause_periods_stutters_and_supports_three_output_styles() {
-        let raw = "鉴于很多时候我们只是改输入法的。一些 bug \
-                   呢呀什么的，但是。这个输输出的这个结果，可以，那个发布了。去掉很多。\
-                   口语化的表达。";
-        assert_eq!(clean_transcript_with_style(raw, VoiceOutputStyle::Raw), raw);
-        let light = clean_transcript_with_style(raw, VoiceOutputStyle::LightClean);
-        assert!(light.contains("改输入法的一些"));
-        assert!(light.contains("但是，这个输出"));
-        assert!(light.contains("去掉很多口语化的表达"));
-
-        let polished = clean_transcript_with_style(raw, VoiceOutputStyle::WrittenPolish);
-        assert!(polished.contains("可以发布了"));
-        assert!(polished.contains("之类的"));
-        // Real demonstratives must remain untouched even in WrittenPolish.
-        assert_eq!(
-            clean_transcript_with_style(
-                "把那个模型挪掉，那个方案不错。",
-                VoiceOutputStyle::WrittenPolish
-            ),
-            "把那个模型挪掉，那个方案不错。"
-        );
-    }
-
-    #[test]
     fn removes_english_hesitation_fillers_and_fixes_capitalization() {
         assert_eq!(
             clean_transcript("Um, I think, uh, we can ship this. Ah, let's check."),
@@ -1694,45 +1430,16 @@ mod tests {
             "这样可以出一个0.19.1的版本。我看到了一个问题，就是0.19.1。"
         );
         assert_eq!(
-            clean_transcript("零点十九点一和一点零点零，以及一九二点一六八点一点一。"),
-            "0.19.1和1.0.0，以及192.168.1.1。"
-        );
-        assert_eq!(
             clean_transcript(
                 "Qwen3 ASR零点六B模型，速度提升了两点五倍，只需零点三秒，占用约一点八GB。"
             ),
             "Qwen3 ASR0.6B模型，速度提升了2.5倍，只需0.3秒，占用约1.8GB。"
         );
         assert_eq!(
-            clean_transcript("圆周率是三点一四一五九，版本二点零。"),
-            "圆周率是3.14159，版本2.0。"
-        );
-        assert_eq!(
             clean_transcript(
                 "今天下午三点半，明天早上八点十五出发，现在两点钟，零点十五分到了，他有一点累。"
             ),
             "今天下午三点半，明天早上八点十五出发，现在两点钟，零点十五分到了，他有一点累。"
-        );
-    }
-
-    #[test]
-    fn repairs_false_start_self_corrections_and_comma_prefix_restarts() {
-        assert_eq!(
-            clean_transcript(
-                "如果遇到苹方字符集未收录的极生僻字，如果比如说是Unicode扩展B、C、D。\
-                 这种大量的古籍，古籍字或者人名地名用字。"
-            ),
-            "如果遇到苹方字符集未收录的极生僻字，比如说是Unicode扩展B、C、D。\
-             这种大量的古籍字或者人名地名用字。"
-        );
-        assert_eq!(
-            clean_transcript("我在思考的过程中会有一些。就是思维的回退。"),
-            "我在思考的过程中会有一些，就是思维的回退。"
-        );
-        // Quoted mentions and greetings must stay untouched.
-        assert_eq!(
-            clean_transcript("一开始是说：“如果”，然后又改口说：“比如说。”你好，你好吗？"),
-            "一开始是说：“如果”，然后又改口说：“比如说。”你好，你好吗？"
         );
     }
 
@@ -1749,6 +1456,57 @@ mod tests {
     }
 
     #[test]
+    fn stage_c_double_punct_collapse_and_rolling_chunk_period_work() {
+        assert_eq!(
+            super::collapse_impossible_double_punctuation("真的吗，？"),
+            "真的吗？"
+        );
+        assert_eq!(
+            super::collapse_impossible_double_punctuation("真的吗？。"),
+            "真的吗？"
+        );
+        assert_eq!(
+            super::collapse_impossible_double_punctuation("真的吗？！"),
+            "真的吗？！"
+        );
+        assert_eq!(
+            super::collapse_impossible_double_punctuation("他说“行”。"),
+            "他说“行”。"
+        );
+        assert_eq!(
+            super::strip_rolling_chunk_mid_phrase_period("我其实并不。"),
+            "我其实并不"
+        );
+        assert_eq!(
+            super::strip_rolling_chunk_mid_phrase_period("虽然质量很高，但是。"),
+            "虽然质量很高，但是，"
+        );
+        assert_eq!(
+            super::strip_rolling_chunk_mid_phrase_period("这是一个完整的句子。"),
+            "这是一个完整的句子。"
+        );
+        assert_eq!(
+            super::normalize_script_punctuation_and_spacing(
+                r#"My thoughts of the candidate is a "yes".Although I have a little bit concern on the decisions that you use clickhouse，for the work，they do so"#
+            ),
+            r#"My thoughts of the candidate is a "yes". Although I have a little bit concern on the decisions that you use clickhouse, for the work, they do so"#
+        );
+        assert_eq!(
+            super::normalize_script_punctuation_and_spacing(
+                "let's do a meeting at 3 p.m.tomorrow afternoon, no, at 4 p.m."
+            ),
+            "let's do a meeting at 3 p.m. tomorrow afternoon, no, at 4 p.m."
+        );
+        assert_eq!(
+            super::strip_cjk_inter_char_spaces(
+                "可能 agent 做的 越来 越离谱，但是 你 不 去 follow up 的 话，你 可能 最后 只 能 \
+                 盲从。"
+            ),
+            "可能 agent 做的越来越离谱，但是你不去 follow up 的话，你可能最后只能盲从。"
+        );
+    }
+
+    #[test]
     fn bilingual_technical_itn_normalizes_specs_and_preserves_prose() {
         assert_eq!(
             super::normalize_bilingual_technical_itn(
@@ -1757,37 +1515,17 @@ mod tests {
             "底层语音模型升级，M5 Pro 64GB释放实力，3-bit 51K 4-bit完整151K词表。"
         );
         assert_eq!(
-            super::normalize_bilingual_technical_itn("Let's have a meeting, four p.m. tomorrow."),
-            "Let's have a meeting, 4 p.m. tomorrow."
-        );
-        assert_eq!(
             super::normalize_bilingual_technical_itn(
                 "古希腊的都可以生成四K，准确率百分之九十八点八。"
             ),
             "古希腊的都可以生成4K，准确率98.8%。"
         );
-        // Single-letter technical designators + Chinese digits (`P零、P一` -> `P0、P1`, `M五 Pro`
-        // -> `M5 Pro`, `H一百` -> `H100`, `L二` -> `L2`) while preserving `A一下` / `B一个` prose.
         assert_eq!(
             super::normalize_bilingual_technical_itn(
                 "P零、P一都可以做，M五 Pro和H一百也行，A一下B一个不动。"
             ),
             "P0、P1都可以做，M5 Pro和H100也行，A一下B一个不动。"
         );
-        // Spaced uppercase acronyms & single-char CJK stutters (`A T P` -> `ATP`, `测测试集` ->
-        // `测试集`) while keeping 2-letter English prose (`A B test`) and legitimate Chinese AA
-        // reduplications intact.
-        assert_eq!(
-            super::normalize_bilingual_technical_itn(
-                "A T P的首页加载很慢，I S B N数据库和测测试集，还有按按钮，好好看看慢慢想想等等。"
-            ),
-            "ATP的首页加载很慢，ISBN数据库和测试集，还有按钮，好好看看慢慢想想等等。"
-        );
-        assert_eq!(
-            super::normalize_bilingual_technical_itn("We ran an A B test on this."),
-            "We ran an A B test on this."
-        );
-        // Natural prose & idiomatic Chinese/English numbers must stay untouched.
         assert_eq!(
             super::normalize_bilingual_technical_itn(
                 "我们明天下午五点开个小会，看看这两句，从第一性原理出发，one of two people。"

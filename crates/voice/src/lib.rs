@@ -11,7 +11,6 @@
 
 #![forbid(unsafe_code)]
 
-mod deliver_hygiene;
 mod edit_tagger;
 mod error;
 mod hotword_trie;
@@ -55,8 +54,9 @@ pub use crate::{
     },
 };
 
-/// Canonical cross-platform offline voice transcript polishing pipeline (`postprocess` +
-/// `deliver_hygiene` + optional CJK/Latin spacing), shared identically by macOS and iOS.
+/// Canonical cross-platform offline voice transcript polishing pipeline (Stage C: filler cleanup,
+/// algebraic double-punctuation collapse, and optional script punctuation/spacing normalization),
+/// shared identically by macOS and iOS.
 #[must_use]
 pub fn polish_voice_transcript(raw: &str, style: VoiceOutputStyle, pangu_spacing: bool) -> String {
     let trimmed = raw.trim();
@@ -64,10 +64,10 @@ pub fn polish_voice_transcript(raw: &str, style: VoiceOutputStyle, pangu_spacing
         return trimmed.to_string();
     }
     let cleaned = postprocess::clean_transcript_with_style(trimmed, style);
-    let hygiened = deliver_hygiene::clean_deliver_residual_artifacts(&cleaned);
+    let collapsed = postprocess::collapse_impossible_double_punctuation(&cleaned);
     if pangu_spacing {
-        edit_tagger::normalize_script_punctuation_and_spacing(&hygiened)
+        postprocess::normalize_script_punctuation_and_spacing(&collapsed)
     } else {
-        hygiened
+        collapsed.into_owned()
     }
 }

@@ -22,17 +22,17 @@ use chime_lexicon::CompiledDict;
 
 use crate::{
     VoiceError, VoiceOutputStyle,
-    deliver_hygiene::{clean_deliver_residual_artifacts, strip_rolling_chunk_mid_phrase_period},
-    edit_tagger::{
-        BidirEditTagger, EditTagDecision, normalize_script_punctuation_and_spacing,
-        strip_cjk_inter_char_spaces,
-    },
+    edit_tagger::{BidirEditTagger, EditTagDecision},
     mel::{SAMPLE_RATE, compress_long_silences, find_low_energy_split, has_speech_energy},
     model::{PreviewCancel, Qwen3AsrEngine, StreamCache},
     phonetic_rag::{
         PackDictRag, PersonalConfusionGraph, PhoneticMemoryIndex, parse_confusions_control_line,
     },
-    postprocess::clean_transcript_with_style,
+    postprocess::{
+        clean_transcript_with_style, collapse_impossible_double_punctuation,
+        normalize_script_punctuation_and_spacing, strip_cjk_inter_char_spaces,
+        strip_residual_en_hesitations, strip_rolling_chunk_mid_phrase_period,
+    },
     protocol::{
         HostMsg, InboundHostFrame, VoiceDebugTrace, VoiceLmRescueRpcResponse, WorkerMsg,
         read_host_frame, write_json_frame,
@@ -118,7 +118,6 @@ fn record_pass2_decision(guard_reason: &str, replace_prev: bool, noop: bool) -> 
 }
 
 fn snapshot_pass2_decisions() -> serde_json::Value {
-    let sc = crate::deliver_hygiene::scaffold_trigger_snapshot();
     serde_json::json!({
         "keep": PASS2_DECISIONS.keep.load(Ordering::Relaxed),
         "repair": PASS2_DECISIONS.repair.load(Ordering::Relaxed),
@@ -129,16 +128,6 @@ fn snapshot_pass2_decisions() -> serde_json::Value {
         "truncated_preflight": PASS2_DECISIONS.truncated_preflight.load(Ordering::Relaxed),
         "fallback_light_clean": PASS2_DECISIONS.fallback_light_clean.load(Ordering::Relaxed),
         "other": PASS2_DECISIONS.other.load(Ordering::Relaxed),
-        "scaffolds": {
-            "total_calls": sc.total_calls,
-            "alnum_codes": sc.alnum_codes,
-            "spoken_hyphen": sc.spoken_hyphen,
-            "filler_pairs": sc.filler_pairs,
-            "asymmetric_fillers": sc.asymmetric_fillers,
-            "ascii_fillers": sc.ascii_fillers,
-            "dangling_conj": sc.dangling_conj,
-            "double_punct": sc.double_punct,
-        }
     })
 }
 /// Target frame period between incremental streaming preview decodes on short utterances (`< 6 s`,
@@ -791,72 +780,8 @@ fn repair_doubled_letter_english_typos(
     out
 }
 
-/// Strips standalone or CJK-adjacent English hesitation fillers (`um`, `uh`, `erm`, `uhm`, e.g.
-/// flight-recorder #750 `"然后um, ranging service"`) left behind by `EditTagger` without ever
-/// touching real English words or hyphenated tokens.
-fn strip_residual_en_hesitations(text: &str) -> String {
-    if !text.bytes().any(|b| b.is_ascii_alphabetic()) {
-        return text.to_string();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    let mut out: Vec<char> = Vec::with_capacity(n);
-    let mut i = 0usize;
-    let mut changed = false;
-
-    while i < n {
-        if chars[i].is_ascii_alphabetic() {
-            let prev_is_ascii_word = out
-                .last()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '\''));
-            let mut end = i;
-            while end < n && chars[end].is_ascii_alphabetic() {
-                end += 1;
-            }
-            let next_is_ascii_word = chars
-                .get(end)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '\''));
-            if !prev_is_ascii_word && !next_is_ascii_word {
-                let lower: String = chars[i..end].iter().map(char::to_ascii_lowercase).collect();
-                let is_pure_en_filler = matches!(lower.as_str(), "um" | "uh" | "erm" | "uhm");
-                let has_clause_sep_after = chars
-                    .get(end)
-                    .is_some_and(|c| matches!(c, ',' | '，' | '、' | ' '));
-                let prev_is_cjk_or_punct = out.last().is_none_or(|&c| {
-                    !c.is_ascii()
-                        || c.is_whitespace()
-                        || matches!(c, ',' | '.' | '!' | '?' | ';' | ':')
-                });
-                if is_pure_en_filler && prev_is_cjk_or_punct && (has_clause_sep_after || end == n) {
-                    changed = true;
-                    let mut next = end;
-                    while next < n && matches!(chars[next], ',' | '，' | '、') {
-                        next += 1;
-                    }
-                    if out.last().is_some_and(|c| c.is_whitespace()) {
-                        while next < n && chars[next].is_whitespace() {
-                            next += 1;
-                        }
-                    }
-                    i = next;
-                    continue;
-                }
-            }
-            out.extend_from_slice(&chars[i..end]);
-            i = end;
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    if changed {
-        out.into_iter().collect()
-    } else {
-        text.to_string()
-    }
-}
-
-/// Production deterministic post-Pass-2 voice text finalizer shared by the live voice worker and
+/// Production deterministic Stage B (entity/confusion/technical ITN) + Stage C (script
+/// punctuation & spacing) voice finalizer shared identically by the live worker and
 /// `chime replay-gate` (`clade:PM-33`).
 #[must_use]
 pub fn finalize_voice_deterministic(
@@ -867,8 +792,10 @@ pub fn finalize_voice_deterministic(
     rag_hits: &[String],
     raw: &str,
 ) -> String {
+    // Stage C pre-clean: strip accidental CJK inter-char spaces & residual English hesitations.
     let no_cjk_spaces = strip_cjk_inter_char_spaces(raw);
     let no_en_fillers = strip_residual_en_hesitations(&no_cjk_spaces);
+    // Stage B deterministic entity, personal-confusion & technical ITN layer.
     let pack_fixed = pack_rag.apply_exact_phonetic_repairs(&no_en_fillers);
     let dropped_syl_fixed = phonetic_memory.apply_dropped_syllable_entity_repairs(&pack_fixed);
     let en_oov_fixed =
@@ -880,7 +807,9 @@ pub fn finalize_voice_deterministic(
         None => confusion_fixed,
     };
     let itn_fixed = crate::postprocess::normalize_bilingual_technical_itn(&spell_fixed);
-    normalize_script_punctuation_and_spacing(&itn_fixed)
+    // Stage C final script punctuation & spacing normalization.
+    let collapsed = collapse_impossible_double_punctuation(&itn_fixed);
+    normalize_script_punctuation_and_spacing(&collapsed)
 }
 
 fn finalize_pass2_text(utt: &ActiveUtterance, rag_hits: &[String], raw: &str) -> String {
@@ -943,32 +872,7 @@ fn has_unified_polish_backend() -> bool {
     discover_rewrite_model_dir().is_some_and(|d| dir_supports_unified_polish(&d))
 }
 
-fn has_min_repair_content_chars(draft: &str) -> bool {
-    draft
-        .chars()
-        .filter(|c| {
-            !c.is_whitespace()
-                && !matches!(
-                    c,
-                    ',' | '.'
-                        | '!'
-                        | '?'
-                        | ';'
-                        | ':'
-                        | '，'
-                        | '。'
-                        | '！'
-                        | '？'
-                        | '；'
-                        | '：'
-                        | '、'
-                )
-        })
-        .count()
-        > 5
-}
-
-/// Runs Stage 2B Unified Speculative `Qwen3-1.7B` Voice Polish (`POLISH:` / `REPLACE:` / `CANCEL`)
+/// Runs Stage B Unified Speculative `Qwen3-1.7B` Voice Polish (`POLISH:` / `REPLACE:` / `CANCEL`)
 /// strictly via the single resident `Chime --rewrite-worker` Unix socket (`clade:RFC-64` M4.1).
 /// Never cold-loads a duplicate 1.7B model inside `--voice-worker`.
 fn run_unified_polish_if_supported(
@@ -993,42 +897,6 @@ fn run_unified_polish_if_supported(
         (Some(text), true) => Some(chime_rewrite::VoiceRepairDecision::ReplacePrev(text)),
         (Some(text), false) => Some(chime_rewrite::VoiceRepairDecision::Edit(text)),
         (None, _) => Some(chime_rewrite::VoiceRepairDecision::Keep),
-    }
-}
-
-/// Runs the DES-372 unified 1-token `KEEP` / `EDIT:` / `REPLACE:` self-repair gate strictly via
-/// the single resident `Chime --rewrite-worker` Unix socket (`clade:RFC-64` M4.1).
-fn run_semantic_repair_gate_if_supported(
-    draft: &str,
-    prev_commit: Option<&str>,
-    rag_hits: &[String],
-) -> Option<chime_rewrite::VoiceRepairDecision> {
-    let has_prev = prev_commit.is_some_and(|p| !p.trim().is_empty());
-    if !has_prev && !has_min_repair_content_chars(draft) {
-        return None;
-    }
-    let remote = chime_rewrite::try_remote_voice_repair_gate(draft, prev_commit, rag_hits)?;
-    if !remote.supported {
-        return None;
-    }
-    if remote.cancel {
-        return Some(chime_rewrite::VoiceRepairDecision::Cancel);
-    }
-    match (remote.repaired, remote.replace_prev) {
-        (Some(text), true) => Some(chime_rewrite::VoiceRepairDecision::ReplacePrev(text)),
-        (Some(text), false) => Some(chime_rewrite::VoiceRepairDecision::Edit(text)),
-        (None, _) => None,
-    }
-}
-
-fn run_semantic_repair_slow_channel(draft: &str, rag_hits: &[String]) -> Option<String> {
-    let decision = run_semantic_repair_gate_if_supported(draft, None, rag_hits)?;
-    match decision {
-        chime_rewrite::VoiceRepairDecision::Edit(t)
-        | chime_rewrite::VoiceRepairDecision::ReplacePrev(t) => Some(t),
-        chime_rewrite::VoiceRepairDecision::Keep | chime_rewrite::VoiceRepairDecision::Cancel => {
-            None
-        }
     }
 }
 
@@ -1236,44 +1104,6 @@ fn build_semantic_repair_outcome(
         guard_reason,
         post_guard_text: body,
     }
-}
-
-/// First-principles integrity guard on `BidirEditTagger` outputs: rejects token-level tagger
-/// corruptions that break valid words or sentence boundaries (such as mid-word commas `不，对`,
-/// sliced connectors `然后` -> `然，`, or dropped sentence-end periods fusing EN+ZH clauses like
-/// `open library。你可以` -> `open library你可以`) by falling back to the lossless `LightClean`
-/// transcript derived directly from `draft`.
-fn guard_edit_tagger_integrity(draft: &str, edited: &str) -> String {
-    const BROKEN_SPLITS: &[&str] = &["不，对", "不，是", "可，以", "应，该", "没，有", "因，为"];
-    let introduced_broken_split = BROKEN_SPLITS
-        .iter()
-        .any(|pat| edited.contains(pat) && !draft.contains(pat));
-    let sliced_ranhou =
-        draft.contains("然后") && edited.contains("然，") && !draft.contains("然，");
-    let dropped_en_sentence_boundary = has_en_sentence_boundary(draft)
-        && !has_en_sentence_boundary(edited)
-        && draft.chars().filter(|&c| c == '。').count()
-            > edited.chars().filter(|&c| c == '。').count();
-    if introduced_broken_split || sliced_ranhou || dropped_en_sentence_boundary {
-        return clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
-    }
-    edited.to_string()
-}
-
-fn has_en_sentence_boundary(s: &str) -> bool {
-    let chars: Vec<char> = s.chars().collect();
-    for i in 1..chars.len().saturating_sub(1) {
-        if chars[i] == '。' && chars[i - 1].is_ascii_alphanumeric() {
-            let next = chars[i + 1];
-            if ('\u{4E00}'..='\u{9FFF}').contains(&next)
-                || next.is_ascii_alphabetic()
-                || next == ' '
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Splits `text` into `(completed_sentences, trailing_fragment)`, treating `。/？/！/?/!` and
@@ -1738,14 +1568,14 @@ fn try_unified_polish_pass2(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+/// Lightweight fallback Pass-2 path when the optional 6-layer `BidirEditTagger` is installed
+/// without the primary `Qwen3-1.7B` Unified Polish backend.
 fn try_edit_tagger_pass2(
     tagger: &BidirEditTagger,
     utt: &ActiveUtterance,
     draft: &str,
     rag_hits: &[String],
     allow_rewrite: bool,
-    allow_semantic_gate: bool,
 ) -> Option<DeliverPass2Outcome> {
     let t_tag = Instant::now();
     let prev_opt = (!utt.prev_commit.trim().is_empty()).then_some(utt.prev_commit.as_str());
@@ -1754,154 +1584,46 @@ fn try_edit_tagger_pass2(
         .ok()?;
     let pass2_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
     match decision {
-        EditTagDecision::Append(edited) => {
-            // Feed raw `draft` (plus `prev_opt` when `allow_rewrite` is active) into the unified
-            // 1-token `KEEP`/`EDIT:`/`REPLACE:` self-repair gate; `KEEP` commits `EditTagger v3`'s
-            // exact verified `edited`.
-            let gate_prev = allow_rewrite.then_some(prev_opt).flatten();
-            if allow_semantic_gate
-                && let Some(gate_dec) =
-                    run_semantic_repair_gate_if_supported(draft, gate_prev, rag_hits)
-            {
-                let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
-                match gate_dec {
-                    chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev)
-                        if gate_prev.is_some_and(|prev| {
-                            is_safe_replace_prev(prev, draft, &repaired_prev)
-                        }) =>
-                    {
-                        return Some(build_semantic_repair_outcome(
-                            utt,
-                            rag_hits,
-                            repaired_prev,
-                            true,
-                            total_ms,
-                            "SEMANTIC_REPAIR_REPLACE_PREV",
-                            "semantic_repair_gate_replace_prev",
-                        ));
-                    }
-                    chime_rewrite::VoiceRepairDecision::Edit(repaired)
-                        if is_safe_semantic_repair_edit(draft, &repaired) =>
-                    {
-                        return Some(build_semantic_repair_outcome(
-                            utt,
-                            rag_hits,
-                            repaired,
-                            false,
-                            total_ms,
-                            "SEMANTIC_REPAIR_GATE",
-                            "semantic_repair_gate_edit",
-                        ));
-                    }
-                    chime_rewrite::VoiceRepairDecision::Cancel if should_allow_noop(draft) => {
-                        return Some(DeliverPass2Outcome {
-                            text: String::new(),
-                            replace_prev: false,
-                            noop: true,
-                            rag_hits: rag_hits.to_vec(),
-                            pass2_raw: "[SEMANTIC_REPAIR_GATE][CANCEL]".to_string(),
-                            pass2_ms: total_ms,
-                            noop_guarded: false,
-                            guard_reason: "semantic_repair_gate_cancel",
-                            post_guard_text: String::new(),
-                        });
-                    }
-                    chime_rewrite::VoiceRepairDecision::Edit(_)
-                    | chime_rewrite::VoiceRepairDecision::ReplacePrev(_)
-                    | chime_rewrite::VoiceRepairDecision::Cancel
-                    | chime_rewrite::VoiceRepairDecision::Keep => {}
-                }
-            }
-            // Protect real short utterances (e.g. `#460` `"五十。"`) if the tagger ever marks
-            // every atom `DEL` without an explicit spoken cancel cue.
-            if edited.trim().is_empty() && !should_allow_noop(draft) {
-                let fallback = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
-                let final_text = finalize_pass2_text(utt, rag_hits, &fallback);
-                return Some(DeliverPass2Outcome {
-                    text: final_text,
-                    replace_prev: false,
-                    noop: false,
-                    rag_hits: rag_hits.to_vec(),
-                    pass2_raw: "[EDIT_TAG][EMPTY_GUARDED]".to_string(),
-                    pass2_ms,
-                    noop_guarded: true,
-                    guard_reason: "edit_tagger_empty_guarded",
-                    post_guard_text: fallback,
-                });
-            }
-            let guarded_edited = guard_edit_tagger_integrity(draft, &edited);
-            let final_text = finalize_pass2_text(utt, rag_hits, &guarded_edited);
+        EditTagDecision::Append(edited)
+        | EditTagDecision::SemanticRepair {
+            fast_fallback: edited,
+            ..
+        } => {
+            let (body, noop_guarded, guard_reason) =
+                if edited.trim().is_empty() && !should_allow_noop(draft) {
+                    (
+                        clean_transcript_with_style(draft, VoiceOutputStyle::LightClean),
+                        true,
+                        "edit_tagger_empty_guarded",
+                    )
+                } else {
+                    (edited, false, "bidir_edit_tagger")
+                };
+            let final_text = finalize_pass2_text(utt, rag_hits, &body);
             Some(DeliverPass2Outcome {
                 text: final_text,
                 replace_prev: false,
                 noop: false,
                 rag_hits: rag_hits.to_vec(),
-                pass2_raw: format!("[EDIT_TAG]{guarded_edited}"),
+                pass2_raw: format!("[EDIT_TAG]{body}"),
                 pass2_ms,
-                noop_guarded: false,
-                guard_reason: "bidir_edit_tagger",
-                post_guard_text: guarded_edited,
+                noop_guarded,
+                guard_reason,
+                post_guard_text: body,
             })
         }
+        EditTagDecision::AbortNoop if should_allow_noop(draft) => Some(DeliverPass2Outcome {
+            text: String::new(),
+            replace_prev: false,
+            noop: true,
+            rag_hits: rag_hits.to_vec(),
+            pass2_raw: "[EDIT_TAG][NOOP]".to_string(),
+            pass2_ms,
+            noop_guarded: false,
+            guard_reason: "bidir_edit_tagger_noop",
+            post_guard_text: String::new(),
+        }),
         EditTagDecision::AbortNoop => {
-            if should_allow_noop(draft) {
-                return Some(DeliverPass2Outcome {
-                    text: String::new(),
-                    replace_prev: false,
-                    noop: true,
-                    rag_hits: rag_hits.to_vec(),
-                    pass2_raw: "[EDIT_TAG][NOOP]".to_string(),
-                    pass2_ms,
-                    noop_guarded: false,
-                    guard_reason: "bidir_edit_tagger_noop",
-                    post_guard_text: String::new(),
-                });
-            }
-            let gate_prev = allow_rewrite.then_some(prev_opt).flatten();
-            if let Some(gate_dec) =
-                run_semantic_repair_gate_if_supported(draft, gate_prev, rag_hits)
-            {
-                let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
-                match gate_dec {
-                    chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev) => {
-                        return Some(build_semantic_repair_outcome(
-                            utt,
-                            rag_hits,
-                            repaired_prev,
-                            true,
-                            total_ms,
-                            "SEMANTIC_REPAIR_REPLACE_PREV",
-                            "semantic_repair_gate_noop_replace_prev",
-                        ));
-                    }
-                    chime_rewrite::VoiceRepairDecision::Edit(repaired) => {
-                        return Some(build_semantic_repair_outcome(
-                            utt,
-                            rag_hits,
-                            repaired,
-                            false,
-                            total_ms,
-                            "SEMANTIC_REPAIR_GATE_RESCUE",
-                            "semantic_repair_gate_noop_rescue",
-                        ));
-                    }
-                    chime_rewrite::VoiceRepairDecision::Cancel if should_allow_noop(draft) => {
-                        return Some(DeliverPass2Outcome {
-                            text: String::new(),
-                            replace_prev: false,
-                            noop: true,
-                            rag_hits: rag_hits.to_vec(),
-                            pass2_raw: "[SEMANTIC_REPAIR_GATE][CANCEL]".to_string(),
-                            pass2_ms: total_ms,
-                            noop_guarded: false,
-                            guard_reason: "semantic_repair_gate_noop_cancel",
-                            post_guard_text: String::new(),
-                        });
-                    }
-                    chime_rewrite::VoiceRepairDecision::Cancel
-                    | chime_rewrite::VoiceRepairDecision::Keep => {}
-                }
-            }
             let fallback = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
             let final_text = finalize_pass2_text(utt, rag_hits, &fallback);
             Some(DeliverPass2Outcome {
@@ -1916,55 +1638,7 @@ fn try_edit_tagger_pass2(
                 post_guard_text: fallback,
             })
         }
-        EditTagDecision::RewritePrev => {
-            if let Some(chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev)) =
-                run_semantic_repair_gate_if_supported(draft, prev_opt, rag_hits)
-            {
-                let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
-                return Some(build_semantic_repair_outcome(
-                    utt,
-                    rag_hits,
-                    repaired_prev,
-                    true,
-                    total_ms,
-                    "SEMANTIC_REPAIR_REPLACE_PREV",
-                    "semantic_repair_gate_rewrite_prev",
-                ));
-            }
-            None
-        }
-        EditTagDecision::SemanticRepair {
-            fast_fallback,
-            score_milli,
-        } => {
-            if let Some(repaired) = run_semantic_repair_slow_channel(draft, rag_hits) {
-                let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let final_text = finalize_pass2_text(utt, rag_hits, &repaired);
-                return Some(DeliverPass2Outcome {
-                    text: final_text,
-                    replace_prev: false,
-                    noop: false,
-                    rag_hits: rag_hits.to_vec(),
-                    pass2_raw: format!("[SEMANTIC_REPAIR p={score_milli}m]{repaired}"),
-                    pass2_ms: total_ms,
-                    noop_guarded: false,
-                    guard_reason: "semantic_repair_slow_path",
-                    post_guard_text: repaired,
-                });
-            }
-            let final_text = finalize_pass2_text(utt, rag_hits, &fast_fallback);
-            Some(DeliverPass2Outcome {
-                text: final_text,
-                replace_prev: false,
-                noop: false,
-                rag_hits: rag_hits.to_vec(),
-                pass2_raw: format!("[EDIT_TAG][REPAIR_FALLBACK p={score_milli}m]{fast_fallback}"),
-                pass2_ms,
-                noop_guarded: false,
-                guard_reason: "semantic_repair_fallback_fast",
-                post_guard_text: fast_fallback,
-            })
-        }
+        EditTagDecision::RewritePrev => None,
     }
 }
 
@@ -2002,10 +1676,8 @@ fn execute_deliver_pass2(
 ) -> DeliverPass2Outcome {
     let rag_hits = retrieve_pass2_rag_hits(utt, draft);
 
-    // Stage 2B Unified Speculative `Qwen3-1.7B` Polish (`Rewrite-LoRA v12+`) is the primary Pass 2
-    // neural authority whenever available — independent of whether the deprecated 6-layer
-    // `BidirEditTagger` is installed.
-    let tried_unified_rpc = allow_semantic_gate && has_unified_polish_backend();
+    // Stage B primary neural authority: Unified Speculative `Qwen3-1.7B` Polish (`Rewrite-LoRA
+    // v16`).
     if allow_semantic_gate
         && let Some(outcome) = try_unified_polish_pass2(
             eng,
@@ -2021,18 +1693,8 @@ fn execute_deliver_pass2(
         return outcome;
     }
 
-    // If `--rewrite-worker` already timed out or was unavailable during unified polish, never
-    // stall a second full RPC timeout on the exact same socket inside `try_edit_tagger_pass2`!
-    let fallback_semantic_gate = allow_semantic_gate && !tried_unified_rpc;
     if let Some(tagger) = edit_tagger
-        && let Some(outcome) = try_edit_tagger_pass2(
-            tagger,
-            utt,
-            draft,
-            &rag_hits,
-            allow_rewrite,
-            fallback_semantic_gate,
-        )
+        && let Some(outcome) = try_edit_tagger_pass2(tagger, utt, draft, &rag_hits, allow_rewrite)
     {
         return outcome;
     }
@@ -2133,7 +1795,7 @@ fn execute_deliver_pass2(
     };
 
     let text = raw_guarded.map_or_else(String::new, |guarded| {
-        finalize_pass2_text(utt, &rag_hits, &clean_deliver_residual_artifacts(&guarded))
+        finalize_pass2_text(utt, &rag_hits, &guarded)
     });
 
     DeliverPass2Outcome {
@@ -2430,13 +2092,13 @@ pub fn deliver_single_utterance(
             } else {
                 repair_doubled_char_hallucination(draft, body)
             };
-            clean_deliver_residual_artifacts(&safe_body)
+            collapse_impossible_double_punctuation(&safe_body).into_owned()
         }
         DeliverAction::Noop if should_allow_noop(draft) => String::new(),
-        DeliverAction::Noop => clean_deliver_residual_artifacts(&clean_transcript_with_style(
-            draft,
-            VoiceOutputStyle::LightClean,
-        )),
+        DeliverAction::Noop => {
+            let cleaned = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
+            collapse_impossible_double_punctuation(&cleaned).into_owned()
+        }
     }
 }
 
@@ -3528,14 +3190,6 @@ mod tests {
             "而写一个 postmodern。"
         ));
 
-        // Residual hesitation clusters and obvious weak-pause conjunction periods are cleaned.
-        assert_eq!(
-            clean_deliver_residual_artifacts(
-                "我觉得一个是，嗯，就是不必要的文字，就像瘦金体。或者写了很多。但是。没召回。"
-            ),
-            "我觉得一个是，就是不必要的文字，就像瘦金体，或者写了很多，但是，没召回。"
-        );
-
         // Live flight-recorder regression guards (#4, #5, #6, #8, #9):
         // 1. Anti-truncation guard catches Pass 2 dropping 80% of #8 and 60% of #5.
         assert!(is_severe_append_truncation(
@@ -3609,26 +3263,6 @@ mod tests {
              那两个字是骨头的骨和架构的架。",
             "但是如果你看这个骨架的话，它已经没有那种神韵了。"
         ));
-
-        // Live flight-recorder #77: spoken hyphen crate name + asymmetric mid-phrase `,呃<CJK>`.
-        assert_eq!(
-            clean_deliver_residual_artifacts("大家可以看一下Decision杠R S是不是，呃需要更新。"),
-            "大家可以看一下decision-rs是不是需要更新。"
-        );
-        assert_eq!(
-            clean_deliver_residual_artifacts(
-                "把index横杠tts杠R S和colab杠ctl都跑一遍，Qwen3杠ASR也要测。"
-            ),
-            "把index-tts-rs和colab-ctl都跑一遍，Qwen3-ASR也要测。"
-        );
-        // Natural Chinese with `杠` or standalone `，嗯。` or clause-starter `，呃然后` must stay
-        // safe.
-        assert_eq!(
-            clean_deliver_residual_artifacts(
-                "别抬杠了，这个API杠杆率很高，嗯。行吧，呃然后我们继续。"
-            ),
-            "别抬杠了，这个API杠杆率很高，嗯。行吧，然后我们继续。"
-        );
 
         // 2. Anti-false-`[REWRITE]` guard rejects #9 (`body == prev`) & #6 (comment about `prev`),
         //    while allowing genuine homophone/slot rewrites (`F1 -> Fn`).
@@ -3709,32 +3343,9 @@ mod tests {
             "跟原有的形态已经大相径庭了。"
         );
 
-        // 4. Context-free alphanumeric hardware/version code scaffold (#38, #30, #27, #26).
+        // 4. Stage C impossible adjacent CJK punctuation collapse (`，？` -> `？`, `，。` -> `。`).
         assert_eq!(
-            clean_deliver_residual_artifacts("G四 H一百 A一百都怎么样，价格如何？"),
-            "G4 H100 A100都怎么样，价格如何？"
-        );
-        assert_eq!(
-            clean_deliver_residual_artifacts("把Wave九从A一百迁移到G四，再去Lasso三里看看Qwen三。"),
-            "把Wave 9从A100迁移到G4，再去Lasso 3里看看Qwen3。"
-        );
-        // Live flight-recorder #89: case-insensitive + optional space (`wave十二` -> `Wave 12`)
-        // while staying boundary-safe (`microwave一` untouched).
-        assert_eq!(
-            clean_deliver_residual_artifacts("现在看看wave十二和qwen 三，不要碰microwave一下。"),
-            "现在看看Wave 12和Qwen3，不要碰microwave一下。"
-        );
-        // Never touch Chinese numerals without an ASCII code prefix or `A一个` classifiers.
-        assert_eq!(
-            clean_deliver_residual_artifacts("一百个人排第四名，A一个一个排查，一秒抓出真凶。"),
-            "一百个人排第四名，A一个一个排查，一秒抓出真凶。"
-        );
-
-        // Live flight-recorder #96: impossible adjacent CJK punctuation pairs (`，？` -> `？`,
-        // `，。` -> `。`, `？。` -> `？`) must collapse cleanly while preserving `……`, `——`,
-        // `？！`.
-        assert_eq!(
-            clean_deliver_residual_artifacts(
+            collapse_impossible_double_punctuation(
                 "问君能有几多愁，？恰似一江春水向东流，。你说真的？！对……——好的。"
             ),
             "问君能有几多愁？恰似一江春水向东流。你说真的？！对……——好的。"
