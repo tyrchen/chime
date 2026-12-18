@@ -88,6 +88,7 @@ struct ChimeSettingsView: View {
     @State private var evolutionStatus: ChimeEvolutionStatusDTO = ChimeEngineBridge.shared.fetchEvolutionStatus()
     @State private var isRunningEvolution = false
     @State private var evolutionMessage: String?
+    @State private var diagnosticsCopied = false
     @State private var newConfusionSlip = ""
     @State private var newConfusionCanonical = ""
     @State private var micStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
@@ -246,6 +247,20 @@ struct ChimeSettingsView: View {
                     Text(updater.statusMessage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                Divider()
+                HStack(spacing: 10) {
+                    Text(diagnosticsCopied ? "已复制脱敏诊断信息（不含输入内容）" : "遇到特定软件兼容或识别问题？")
+                        .font(.caption)
+                        .foregroundStyle(diagnosticsCopied ? .green : .secondary)
+                    Spacer()
+                    Button("复制诊断信息") {
+                        _ = ChimeDiagnostics.shared.copyDiagnosticsToPasteboard()
+                        diagnosticsCopied = true
+                    }
+                    Button("反馈问题 (GitHub)") {
+                        ChimeDiagnostics.shared.openFeedbackPage()
+                    }
                 }
             }
         }

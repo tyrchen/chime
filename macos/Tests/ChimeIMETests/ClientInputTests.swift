@@ -502,4 +502,153 @@ final class ClientInputTests: XCTestCase {
         XCTAssertEqual(e4.dropUtf16, 0)
         XCTAssertEqual(e4.insertSuffix, "")
     }
+
+    func testSurroundingRangeClampsStrictDocumentBoundsNeverProbesPastEOF() {
+        // 1. Empty Apple Notes document `{0, 0}`, `length = 0`: MUST NOT probe `{0, 16}` past EOF!
+        let emptyDoc = ChimeSurroundingRange.compute(
+            selection: NSRange(location: 0, length: 0),
+            documentLength: 0
+        )
+        XCTAssertEqual(
+            emptyDoc,
+            ChimeSurroundingRange(leftRange: nil, rightRange: nil, clearLeftContext: true)
+        )
+
+        // 2. Cursor at end of document `{10, 0}`, `length = 10`: reads only in-bounds left `{0, 10}`, nil right!
+        let atEOF = ChimeSurroundingRange.compute(
+            selection: NSRange(location: 10, length: 0),
+            documentLength: 10
+        )
+        XCTAssertEqual(
+            atEOF,
+            ChimeSurroundingRange(
+                leftRange: NSRange(location: 0, length: 10),
+                rightRange: nil,
+                clearLeftContext: false
+            )
+        )
+
+        // 3. Cursor mid-document `{120, 2}`, `length = 128`: clamps left to 96 and right to remaining 6!
+        let midDoc = ChimeSurroundingRange.compute(
+            selection: NSRange(location: 120, length: 2),
+            documentLength: 128
+        )
+        XCTAssertEqual(
+            midDoc,
+            ChimeSurroundingRange(
+                leftRange: NSRange(location: 24, length: 96),
+                rightRange: NSRange(location: 122, length: 6),
+                clearLeftContext: false
+            )
+        )
+
+        // 4. Client with unknown `length()` (`nil` / `NSNotFound`): never guesses right range past EOF.
+        let unknownLen = ChimeSurroundingRange.compute(
+            selection: NSRange(location: 12, length: 0),
+            documentLength: nil
+        )
+        XCTAssertEqual(
+            unknownLen,
+            ChimeSurroundingRange(
+                leftRange: NSRange(location: 0, length: 12),
+                rightRange: nil,
+                clearLeftContext: false
+            )
+        )
+
+        // 5. Invalid selection `{NSNotFound, 0}` returns nil safely.
+        XCTAssertNil(
+            ChimeSurroundingRange.compute(
+                selection: NSRange(location: NSNotFound, length: 0),
+                documentLength: 50
+            )
+        )
+
+        // 6. Malformed `selection.length == NSNotFound` never overflows `NSMaxRange`.
+        let malformedLen = ChimeSurroundingRange.compute(
+            selection: NSRange(location: 5, length: NSNotFound),
+            documentLength: 20
+        )
+        XCTAssertEqual(
+            malformedLen,
+            ChimeSurroundingRange(
+                leftRange: NSRange(location: 0, length: 5),
+                rightRange: NSRange(location: 5, length: 15),
+                clearLeftContext: false
+            )
+        )
+    }
+
+    func testKeyInputAsciiFallbackHandlesEmptyOrNonAsciiCharactersFromSandboxedClients() {
+        // Plain ASCII characters pass directly.
+        XCTAssertEqual(
+            ChimeKeyInput.resolveAsciiByte(
+                characters: "n",
+                charactersIgnoringModifiers: "n",
+                keyCode: 0x2D,
+                flags: []
+            ),
+            UInt8(ascii: "n")
+        )
+
+        // Empty or non-ASCII `characters` falls back to `charactersIgnoringModifiers` (respecting Shift).
+        XCTAssertEqual(
+            ChimeKeyInput.resolveAsciiByte(
+                characters: "",
+                charactersIgnoringModifiers: "a",
+                keyCode: 0x00,
+                flags: [.shift]
+            ),
+            UInt8(ascii: "A")
+        )
+
+        // Both empty/non-ASCII falls back to US-QWERTY virtual keyCode (`0x2D` -> `'n'`).
+        XCTAssertEqual(
+            ChimeKeyInput.resolveAsciiByte(
+                characters: "π",
+                charactersIgnoringModifiers: "π",
+                keyCode: 0x2D,
+                flags: []
+            ),
+            UInt8(ascii: "n")
+        )
+
+        // Option/Command modified dead-key events never fabricate plain ASCII letters.
+        XCTAssertEqual(
+            ChimeKeyInput.resolveAsciiByte(
+                characters: "π",
+                charactersIgnoringModifiers: "p",
+                keyCode: 0x23,
+                flags: [.option]
+            ),
+            0
+        )
+    }
+
+    func testMarkedTextPayloadBuildsAttributedStringForPreeditAndEmptyStringForClear() {
+        let empty = ClientMarkUpdate.buildMarkedPayload(for: "")
+        XCTAssertEqual(empty as? String, "")
+
+        let marked = ClientMarkUpdate.buildMarkedPayload(for: "nihao")
+        let attr = marked as? NSAttributedString
+        XCTAssertNotNil(attr)
+        XCTAssertEqual(attr?.string, "nihao")
+        XCTAssertEqual(
+            attr?.attribute(.underlineStyle, at: 0, effectiveRange: nil) as? Int,
+            NSUnderlineStyle.single.rawValue
+        )
+        XCTAssertEqual(
+            attr?.attribute(.markedClauseSegment, at: 0, effectiveRange: nil) as? Int,
+            0
+        )
+    }
+
+    func testFeedbackURLIncludesSanitizedDiagnosticsAndTargetRepo() {
+        let url = ChimeDiagnostics.buildFeedbackURL(diagnosticSummary: "Chime: v0.41.1\nActive App: com.apple.Notes")
+        XCTAssertNotNil(url)
+        XCTAssertTrue(url?.absoluteString.hasPrefix("https://github.com/tyrchen/chime/issues/new?") == true)
+        let comps = url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        let body = comps?.queryItems?.first(where: { $0.name == "body" })?.value ?? ""
+        XCTAssertTrue(body.contains("com.apple.Notes"))
+    }
 }

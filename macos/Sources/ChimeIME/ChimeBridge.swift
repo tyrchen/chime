@@ -703,7 +703,7 @@ public final class ChimeEngineBridge {
 
     public nonisolated static func overrideAsciiKeyboardLayout(for client: Any?) {
         guard let textClient = client as? IMKTextInput else { return }
-        textClient.overrideKeyboard(withKeyboardNamed: preferredAsciiKeyboardLayoutID())
+        ChimeSafeIMK.safeOverrideKeyboard(of: textClient, layoutId: preferredAsciiKeyboardLayoutID())
     }
 
     public func syncMenuBarEnBadge() {
@@ -754,22 +754,28 @@ public final class ChimeEngineBridge {
     /// the start of the active marked preedit (so multi-line wrapping & Electron editors stay rock
     /// solid) and rejecting degenerate `(0, 0)` or out-of-bounds heights.
     public nonisolated static func queryValidatedCaretRect(from client: IMKTextInput) -> NSRect? {
+        let docLen = ChimeSafeIMK.safeDocumentLength(of: client)
         var indices: [Int] = []
-        let marked = client.markedRange()
+        let marked = ChimeSafeIMK.safeMarkedRange(of: client)
         if marked.location != NSNotFound && marked.length > 0 {
-            indices.append(marked.location)
+            let clamped = docLen.map { min(marked.location, $0) } ?? marked.location
+            indices.append(clamped)
         }
-        let sel = client.selectedRange()
+        let sel = ChimeSafeIMK.safeSelectedRange(of: client)
         if sel.location != NSNotFound {
-            indices.append(sel.location)
+            let clamped = docLen.map { min(sel.location, $0) } ?? sel.location
+            if !indices.contains(clamped) {
+                indices.append(clamped)
+            }
         }
         if !indices.contains(0) {
             indices.append(0)
         }
 
         for idx in indices {
-            var lineRect = NSRect.zero
-            client.attributes(forCharacterIndex: idx, lineHeightRectangle: &lineRect)
+            guard let lineRect = ChimeSafeIMK.safeLineRect(of: client, characterIndex: idx) else {
+                continue
+            }
             let ok = MainActor.assumeIsolated {
                 Self.isPlausibleCaretRect(lineRect)
             }
@@ -1049,10 +1055,11 @@ public final class ChimeEngineBridge {
         if hadMarkedPreedit(for: controllerKey),
            let client = slots[controllerKey]?.lastClientObject as? IMKTextInput
         {
-            client.setMarkedText(
+            ChimeSafeIMK.safeSetMarkedText(
                 "",
                 selectionRange: NSRange(location: 0, length: 0),
-                replacementRange: NSRange(location: NSNotFound, length: 0)
+                replacementRange: NSRange(location: NSNotFound, length: 0),
+                into: client
             )
         }
         setHadMarkedPreedit(for: controllerKey, value: false)
@@ -1272,7 +1279,8 @@ public final class ChimeEngineBridge {
             slots[controllerKey] = existing
             return
         }
-        let bundleId = (client as? IMKTextInput)?.bundleIdentifier() ?? ""
+        let bundleId = (client as? IMKTextInput).map(ChimeSafeIMK.safeBundleIdentifier(of:)) ?? ""
+        ChimeDiagnostics.shared.noteActiveClient(bundleId: bundleId)
         activate(controllerKey: controllerKey, appBundleId: bundleId, client: client)
     }
 
@@ -1354,9 +1362,10 @@ public final class ChimeEngineBridge {
         return hadMarked
     }
 
-    public func commitComposition(controllerKey: ObjectIdentifier) {
+    @discardableResult
+    public func commitComposition(controllerKey: ObjectIdentifier) -> ChimeResponse? {
         setInInlineEnglishWord(controllerKey: controllerKey, value: false)
-        guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return }
+        guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return nil }
         let rawPtr = chime_commit_composition(handle, slot.sessionId)
         let resp = decodeAndFree(rawPtr)
         if resp.candidates.isEmpty && resp.ghost_text.isEmpty {
@@ -1364,6 +1373,7 @@ public final class ChimeEngineBridge {
         } else {
             CandidatePanel.shared.update(response: resp, caretRect: slot.lastCaretRect)
         }
+        return resp
     }
 
     public func syncSurroundingContext(
@@ -1618,9 +1628,10 @@ public final class ChimeEngineBridge {
             return
         }
         if !resp.committed_text.isEmpty {
-            client.insertText(
+            ChimeSafeIMK.safeInsertText(
                 resp.committed_text,
-                replacementRange: NSRange(location: NSNotFound, length: 0)
+                replacementRange: NSRange(location: NSNotFound, length: 0),
+                into: client
             )
         }
         nextMarkUpdate(controllerKey: controllerKey, resp: resp).apply(to: client)

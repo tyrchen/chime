@@ -8,15 +8,16 @@ import InputMethodKit
 public final class ChimeInputController: IMKInputController {
     override public init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
-        ChimeEngineBridge.overrideAsciiKeyboardLayout(for: inputClient)
     }
 
     override public func activateServer(_ sender: Any!) {
         super.activateServer(sender)
-        ChimeEngineBridge.overrideAsciiKeyboardLayout(for: sender)
+        let resolvedClient = (sender as? IMKTextInput) ?? self.client()
+        ChimeEngineBridge.overrideAsciiKeyboardLayout(for: resolvedClient)
         let key = ObjectIdentifier(self)
-        let clientObj = sender as AnyObject?
-        let bundleId = (sender as? IMKTextInput)?.bundleIdentifier() ?? ""
+        let clientObj = (resolvedClient as AnyObject?) ?? (sender as AnyObject?)
+        let bundleId = resolvedClient.map(ChimeSafeIMK.safeBundleIdentifier(of:)) ?? ""
+        ChimeDiagnostics.shared.noteActiveClient(bundleId: bundleId)
         nonisolated(unsafe) let unsafeClient = clientObj
         MainActor.assumeIsolated {
             ChimeEngineBridge.shared.activate(
@@ -145,6 +146,24 @@ public final class ChimeInputController: IMKInputController {
         reloadItem.target = self
         menu.addItem(reloadItem)
 
+        menu.addItem(NSMenuItem.separator())
+
+        let feedbackItem = NSMenuItem(
+            title: "反馈问题 (GitHub)…",
+            action: #selector(openFeedbackIssue(_:)),
+            keyEquivalent: ""
+        )
+        feedbackItem.target = self
+        menu.addItem(feedbackItem)
+
+        let diagItem = NSMenuItem(
+            title: "复制诊断信息（用于排查兼容问题）",
+            action: #selector(copyDiagnosticInfo(_:)),
+            keyEquivalent: ""
+        )
+        diagItem.target = self
+        menu.addItem(diagItem)
+
         return menu
     }
 
@@ -227,12 +246,30 @@ public final class ChimeInputController: IMKInputController {
         }
     }
 
+    @objc public func openFeedbackIssue(_ sender: Any?) {
+        MainActor.assumeIsolated {
+            ChimeDiagnostics.shared.openFeedbackPage()
+        }
+    }
+
+    @objc public func copyDiagnosticInfo(_ sender: Any?) {
+        let key = ObjectIdentifier(self)
+        MainActor.assumeIsolated {
+            _ = ChimeDiagnostics.shared.copyDiagnosticsToPasteboard()
+            let caret = ChimeEngineBridge.shared.caretRect(for: key)
+            StatusToastPanel.shared.show(badge: "已复制诊断信息", caretRect: caret)
+        }
+    }
+
     override public func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-        guard let event, let input = ChimeKeyInput(event), let client = sender as? IMKTextInput else {
+        guard let event,
+              let input = ChimeKeyInput(event),
+              let client = (sender as? IMKTextInput) ?? self.client()
+        else {
             return false
         }
         let key = ObjectIdentifier(self)
-        nonisolated(unsafe) let unsafeClientObj = sender as AnyObject
+        nonisolated(unsafe) let unsafeClientObj = client as AnyObject
         let type = input.type
         let keyCode = input.keyCode
         let flags = input.flags
@@ -271,10 +308,11 @@ public final class ChimeInputController: IMKInputController {
                 return ChimeEngineBridge.shared.clearActiveCompositionForShortcut(controllerKey: key)
             }
             if needsClearMarked {
-                client.setMarkedText(
+                ChimeSafeIMK.safeSetMarkedText(
                     "",
                     selectionRange: NSRange(location: 0, length: 0),
-                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                    replacementRange: NSRange(location: NSNotFound, length: 0),
+                    into: client
                 )
             }
             return false
@@ -302,27 +340,9 @@ public final class ChimeInputController: IMKInputController {
             }
         }
 
-        let observedSurrounding: (left: String, right: String)? = {
-            guard shouldQueryLeftContext else {
-                return nil
-            }
-            let sel = client.selectedRange()
-            guard sel.location != NSNotFound else {
-                return nil
-            }
-            let rightRange = NSRange(location: NSMaxRange(sel), length: 16)
-            let rightText = client.attributedSubstring(from: rightRange)?.string ?? ""
-            if sel.location == 0 {
-                // Explicitly clear stale `left_context` at start of field/line.
-                return ("", rightText)
-            }
-            let takeLen = min(sel.location, 96)
-            let range = NSRange(location: sel.location - takeLen, length: takeLen)
-            if let attr = client.attributedSubstring(from: range) {
-                return (attr.string, rightText)
-            }
-            return nil
-        }()
+        let observedSurrounding: (left: String, right: String)? = shouldQueryLeftContext
+            ? ChimeSafeIMK.safeReadSurroundingContext(of: client)
+            : nil
 
         var isModeToggleToast = false
         var isPunctToggleToast = false
@@ -389,7 +409,7 @@ public final class ChimeInputController: IMKInputController {
         // In non-standard views that do not expose `selectedRange()`, never attempt backward
         // inline replacement (let the native keystroke pass through cleanly instead of doubling).
         if resp.replace_prev_chars > 0 {
-            let curSel = client.selectedRange()
+            let curSel = ChimeSafeIMK.safeSelectedRange(of: client)
             if curSel.location == NSNotFound || curSel.location < resp.replace_prev_chars {
                 MainActor.assumeIsolated {
                     ChimeEngineBridge.shared.reset(controllerKey: key)
@@ -437,9 +457,22 @@ public final class ChimeInputController: IMKInputController {
 
     override public func commitComposition(_ sender: Any!) {
         let key = ObjectIdentifier(self)
-        MainActor.assumeIsolated {
+        let resolvedClient = (sender as? IMKTextInput) ?? self.client()
+        let resp: ChimeResponse? = MainActor.assumeIsolated {
             ChimeEngineBridge.shared.commitComposition(controllerKey: key)
         }
+        guard let resp, let client = resolvedClient else { return }
+        if !resp.committed_text.isEmpty {
+            ChimeSafeIMK.safeInsertText(
+                resp.committed_text,
+                replacementRange: NSRange(location: NSNotFound, length: 0),
+                into: client
+            )
+        }
+        let update = MainActor.assumeIsolated {
+            ChimeEngineBridge.shared.nextMarkUpdate(controllerKey: key, resp: resp)
+        }
+        update.apply(to: client, controller: self)
     }
 
     @discardableResult
@@ -451,16 +484,29 @@ public final class ChimeInputController: IMKInputController {
     ) -> NSRect? {
         if !resp.committed_text.isEmpty {
             if resp.replace_prev_chars > 0 {
-                let sel = client.selectedRange()
-                let repRange = NSRange(
-                    location: sel.location - resp.replace_prev_chars,
-                    length: resp.replace_prev_chars
-                )
-                client.insertText(resp.committed_text, replacementRange: repRange)
+                let sel = ChimeSafeIMK.safeSelectedRange(of: client)
+                if sel.location != NSNotFound && sel.location >= resp.replace_prev_chars {
+                    let repRange = NSRange(
+                        location: sel.location - resp.replace_prev_chars,
+                        length: resp.replace_prev_chars
+                    )
+                    ChimeSafeIMK.safeInsertText(
+                        resp.committed_text,
+                        replacementRange: repRange,
+                        into: client
+                    )
+                } else {
+                    ChimeSafeIMK.safeInsertText(
+                        resp.committed_text,
+                        replacementRange: NSRange(location: NSNotFound, length: 0),
+                        into: client
+                    )
+                }
             } else {
-                client.insertText(
+                ChimeSafeIMK.safeInsertText(
                     resp.committed_text,
-                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                    replacementRange: NSRange(location: NSNotFound, length: 0),
+                    into: client
                 )
             }
         }
@@ -468,7 +514,7 @@ public final class ChimeInputController: IMKInputController {
         let update = MainActor.assumeIsolated {
             ChimeEngineBridge.shared.nextMarkUpdate(controllerKey: controllerKey, resp: resp)
         }
-        update.apply(to: client)
+        update.apply(to: client, controller: self)
 
         // Reuse the locked candidate-panel caret anchor mid-composition instead of making 3
         // synchronous cross-process IMK caret XPC round-trips on every single letter, while still
