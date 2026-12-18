@@ -74,7 +74,8 @@ fn test_corner_quotes_do_not_page_and_commit_the_highlighted_candidate() {
             let _ = engine.process_key(sid, key(b, 0), 100);
         }
         let next = engine.process_key(sid, key(b']', 0x1E), 100);
-        assert_eq!(next.page_index, 1);
+        assert!(next.grid_expanded);
+        assert_eq!(next.highlighted_index, 5);
         assert_eq!(next.committed_text, "");
         let prev = engine.process_key(sid, key(b'[', 0x21), 100);
         assert_eq!(prev.page_index, 0);
@@ -95,6 +96,53 @@ fn test_corner_quotes_do_not_page_and_commit_the_highlighted_candidate() {
         assert_eq!(resp.preedit_text, "");
         assert_eq!(resp.candidates, [] as [chime_decoder::Candidate; 0]);
     }
+}
+
+#[test]
+fn test_paging_keys_auto_expand_grid_in_horizontal_layout_only() {
+    let mut engine = ChimeEngine::default();
+    let sid = engine.create_session("md.obsidian");
+    for b in *b"shi" {
+        let _ = engine.process_key(sid, key(b, 0), 100);
+    }
+
+    // `=` (next page) auto-expands the 5x5 grid in horizontal layout and advances one compact page.
+    let expanded = engine.process_key(sid, key(b'=', 0x18), 100);
+    assert!(expanded.grid_expanded);
+    assert_eq!(expanded.highlighted_index, 5);
+    assert!(expanded.candidates.len() > 5);
+
+    // Once expanded, paging moves by full grid pages (25).
+    let grid_page = engine.process_key(sid, key(b'=', 0x18), 100);
+    assert!(grid_page.grid_expanded);
+    assert_eq!(grid_page.page_index, 1);
+    assert_eq!(grid_page.highlighted_index, 0);
+
+    // Escape collapses back to the compact bar without cancelling composition.
+    let collapsed = engine.process_key(sid, key(0, 0x35), 100);
+    assert!(!collapsed.grid_expanded);
+    assert_ne!(collapsed.preedit_text, "");
+
+    // PageDown & PageUp also auto-expand in horizontal layout.
+    let page_down = engine.process_key(sid, key(0, 0x79), 100);
+    assert!(page_down.grid_expanded);
+    let _ = engine.process_key(sid, key(0, 0x35), 100);
+    let page_up = engine.process_key(sid, key(0, 0x74), 100);
+    assert!(page_up.grid_expanded);
+
+    // Vertical layout keeps paging vertically without forcing 5x5 horizontal grid expansion.
+    let mut vcfg = engine.config().clone();
+    vcfg.candidate_layout = CandidateLayout::Vertical;
+    engine
+        .update_config(vcfg)
+        .unwrap_or_else(|_| std::process::abort());
+    let vsid = engine.create_session("md.obsidian");
+    for b in *b"shi" {
+        let _ = engine.process_key(vsid, key(b, 0), 100);
+    }
+    let vpaged = engine.process_key(vsid, key(b'=', 0x18), 100);
+    assert!(!vpaged.grid_expanded);
+    assert_eq!(vpaged.page_index, 1);
 }
 
 #[test]
@@ -404,13 +452,18 @@ fn test_should_support_sogou_doubao_usability_settings_pangu_numbers_shift_and_p
     let colon_resp = engine.process_key(sid, key(b':', 0x29), 300);
     assert_eq!(colon_resp.committed_text, ":");
 
-    // 6. Bracket paging (`]`) and `;` 2nd-candidate quick selection + `clear_user_habits`
+    // 6. Bracket paging (`]`) auto-expands the 5x5 grid; Escape collapses back to compact bar, then
+    //    `;` 2nd-candidate quick selection + `clear_user_habits`
     for b in *b"shi" {
         let _ = engine.process_key(sid, key(b, 0), 300);
     }
     let paged = engine.process_key(sid, key(b']', 0x1E), 300);
-    assert_eq!(paged.page_index, 1);
-    let second_on_p2 = paged.candidates[1].text.clone();
+    assert!(paged.grid_expanded);
+    assert_eq!(paged.highlighted_index, 5);
+    let collapsed = engine.process_key(sid, key(0, 0x35), 300);
+    assert!(!collapsed.grid_expanded);
+    assert_eq!(collapsed.page_index, 1);
+    let second_on_p2 = collapsed.candidates[1].text.clone();
     let quick_sel = engine.process_key(sid, key(b';', 0x29), 300);
     assert!(quick_sel.committed_text.ends_with(&second_on_p2));
 
@@ -1248,4 +1301,182 @@ fn candidate_tones_demote_and_edit_preedit_raw_work_cleanly() {
     let demoted = engine.demote_candidate_global(sid, 0, 202);
     assert!(!demoted.toast_override.is_empty());
     assert!(!demoted.candidates.is_empty());
+}
+
+#[cfg(feature = "neural-mlx")]
+#[test]
+fn issue100_63_31_route_a_merge_protects_personal_names_and_user_dict_jianpin() {
+    use chime_decoder::{Candidate, MatchKind};
+    use chime_lexicon::{CompiledDict, CompiledDictBuilder, Lexicon};
+    use chime_neural::NeuralBeamCandidate;
+
+    let mut cfg = ChimeConfig::default();
+    cfg.scheme = ShuangpinScheme::Xiaohe;
+    let mut engine = ChimeEngine::new(cfg);
+
+    // Mount a user custom dictionary containing `张聚夫` and `肖军伟`.
+    let mut user_lex = Lexicon::new();
+    user_lex.insert_pinyin_word("张聚夫", "zhang ju fu", -2.5, false);
+    user_lex.insert_pinyin_word("肖军伟", "xiao jun wei", -2.5, false);
+    let user_bytes = CompiledDictBuilder::from_lexicon(&user_lex).build_bytes();
+    let user_dict = CompiledDict::from_bytes(user_bytes).expect("valid compiled user dict");
+    engine.lexicon_mut().mount_user_compiled_dict(user_dict);
+
+    let now = 1_710_000_000;
+    // 1. Xiaohe high-habit + negative-feedback name (`vhjufu -> 张聚夫`) must beat `BI-12L`'s
+    //    higher LM-probability homophone (`长居府`, `长句复`) even with a 6-nat LM gap.
+    for i in 0..16 {
+        engine
+            .user_store
+            .record_commit("vhjufu", "张聚夫", "com.tencent.xinWeChat", now + i);
+    }
+    engine
+        .user_store
+        .record_negative_feedback("vhjufu", "长居府", "张聚夫");
+    let stage1 = vec![
+        Candidate {
+            text: "张聚夫".into(),
+            score: -2.5,
+            kind: MatchKind::Exact,
+            consumed_bytes: 6,
+        },
+        Candidate {
+            text: "长".into(),
+            score: -3.0,
+            kind: MatchKind::Exact,
+            consumed_bytes: 2,
+        },
+    ];
+    let ncands = vec![
+        NeuralBeamCandidate {
+            text: "长居府".into(),
+            score: -7.5,
+            lm_log_prob: -7.5,
+            channel_cost: 0.0,
+            consumed_bytes: 6,
+            is_exact: true,
+        },
+        NeuralBeamCandidate {
+            text: "长句复".into(),
+            score: -8.0,
+            lm_log_prob: -8.0,
+            channel_cost: 0.0,
+            consumed_bytes: 6,
+            is_exact: true,
+        },
+        NeuralBeamCandidate {
+            text: "张聚夫".into(),
+            score: -14.0,
+            lm_log_prob: -14.0,
+            channel_cost: 0.0,
+            consumed_bytes: 6,
+            is_exact: true,
+        },
+    ];
+    let merged = engine.merge_route_a_candidates(
+        "com.tencent.xinWeChat",
+        "",
+        "vhjufu",
+        now + 100,
+        &stage1,
+        ncands,
+    );
+    assert_eq!(
+        merged[0].text,
+        "张聚夫",
+        "personal name must stay #1 after Route A merge: {:?}",
+        merged.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 2. Custom-dict Jianpin (`xjw -> 肖军伟`, GitHub #31) omitted from `ncands` must be promoted
+    //    out of Stage-1 rather than banished to `tail_base` / `overflow`.
+    let stage1_jp = vec![
+        Candidate {
+            text: "肖军伟".into(),
+            score: -4.0,
+            kind: MatchKind::Abbreviation,
+            consumed_bytes: 3,
+        },
+        Candidate {
+            text: "小".into(),
+            score: -2.0,
+            kind: MatchKind::Exact,
+            consumed_bytes: 1,
+        },
+    ];
+    let ncands_jp = vec![NeuralBeamCandidate {
+        text: "新纪元".into(),
+        score: -9.0,
+        lm_log_prob: -7.5,
+        channel_cost: -1.5,
+        consumed_bytes: 3,
+        is_exact: false,
+    }];
+    let merged_jp = engine.merge_route_a_candidates(
+        "com.tencent.xinWeChat",
+        "",
+        "xjw",
+        now + 100,
+        &stage1_jp,
+        ncands_jp,
+    );
+    assert_eq!(
+        merged_jp[0].text,
+        "肖军伟",
+        "custom-dict Jianpin must stay #1 even when Route A omits it: {:?}",
+        merged_jp.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 3. Short 2-char exact homophone (`mgnq -> 蒙牛`) must stay ahead of single-char partials.
+    let stage1_mn = vec![
+        Candidate {
+            text: "蒙牛".into(),
+            score: -4.0,
+            kind: MatchKind::Exact,
+            consumed_bytes: 4,
+        },
+        Candidate {
+            text: "蒙".into(),
+            score: -2.0,
+            kind: MatchKind::Exact,
+            consumed_bytes: 2,
+        },
+        Candidate {
+            text: "梦".into(),
+            score: -2.1,
+            kind: MatchKind::Exact,
+            consumed_bytes: 2,
+        },
+    ];
+    let ncands_mn = vec![
+        NeuralBeamCandidate {
+            text: "猛牛".into(),
+            score: -7.0,
+            lm_log_prob: -7.0,
+            channel_cost: 0.0,
+            consumed_bytes: 4,
+            is_exact: true,
+        },
+        NeuralBeamCandidate {
+            text: "蒙牛".into(),
+            score: -9.8,
+            lm_log_prob: -9.8,
+            channel_cost: 0.0,
+            consumed_bytes: 4,
+            is_exact: true,
+        },
+    ];
+    let merged_mn = engine.merge_route_a_candidates(
+        "com.apple.Notes",
+        "",
+        "mgnq",
+        now + 100,
+        &stage1_mn,
+        ncands_mn,
+    );
+    let top3: Vec<&str> = merged_mn.iter().take(3).map(|c| c.text.as_str()).collect();
+    assert!(
+        top3.contains(&"蒙牛"),
+        "exact 2-char homophone `蒙牛` must remain visible ahead of partials: {top3:?}"
+    );
 }

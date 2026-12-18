@@ -309,6 +309,7 @@ private final class VoicePCMSink: @unchecked Sendable {
     private let lock = NSLock()
     private var targetHandle: OpaquePointer?
     private var preRoll: [Float] = []
+    private var receivedFrameCount: UInt64 = 0
     private let resampler = StatefulMonoResampler(targetRate: ChimeVoiceController.sampleRate)
 
     init(handle: OpaquePointer?) {
@@ -318,13 +319,33 @@ private final class VoicePCMSink: @unchecked Sendable {
         }
     }
 
+    var hasReceivedAudio: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return receivedFrameCount > 0
+    }
+
+    var currentTargetHandle: OpaquePointer? {
+        lock.lock()
+        defer { lock.unlock() }
+        return targetHandle
+    }
+
+    func resetResampler() {
+        lock.lock()
+        defer { lock.unlock() }
+        resampler.reset()
+    }
+
     func consume(_ buffer: AVAudioPCMBuffer) {
         let rate = buffer.format.sampleRate
         guard rate.isFinite, rate > 0, buffer.frameLength > 0 else { return }
         let mono = VoiceAudioResampler.extractMonoFloat(buffer)
+        guard !mono.isEmpty else { return }
 
         lock.lock()
         defer { lock.unlock() }
+        receivedFrameCount &+= UInt64(mono.count)
         let resampled = resampler.resample(mono, sourceRate: rate)
         guard !resampled.isEmpty else { return }
         if let handle = targetHandle {
@@ -370,28 +391,39 @@ private final class VoicePCMSink: @unchecked Sendable {
 
 private enum VoiceCaptureError: LocalizedError {
     case noInputDevice
+    case formatNotReady
     case objcException(String)
 
     var errorDescription: String? {
         switch self {
         case .noInputDevice: "没有可用的麦克风输入设备"
+        case .formatNotReady: "麦克风音频格式切换中，未能完成初始化"
         case .objcException(let reason): reason
         }
     }
 }
 
-/// Owns a fresh `AVAudioEngine` per recording so AirPods / USB mic switches are picked up cleanly,
-/// with Objective-C `@try/@catch` guards so hardware audio faults never crash the IME daemon.
+/// Owns a fresh `AVAudioEngine` per recording so AirPods / Bluetooth HFP headsets (e.g. Shokz) /
+/// USB mic switches are picked up cleanly, with Objective-C `@try/@catch` guards and live
+/// `.AVAudioEngineConfigurationChange` auto-recovery (GitHub #102).
 ///
 /// All CoreAudio HAL spin-up (`AVAudioEngine.prepare()` / `start()` / `stop()`) runs on a
 /// dedicated `.userInteractive` serial queue so pressing `Fn` never stalls `@MainActor` for
 /// 300-650 ms before the HUD appears.
 private final class VoiceAudioCapture: @unchecked Sendable {
+    private static let maxStartRetries = 3
+    private static let retryDelayMs = 120
+    private static let maxConfigRestarts = 4
+    private static let zeroAudioWatchdogMs = 750
+
     private let audioQueue = DispatchQueue(label: "app.tyrchen.chime.voice.audio", qos: .userInteractive)
     private let stateLock = NSLock()
     private var generation: UInt64 = 0
     private var engine: AVAudioEngine?
     private var activeSink: VoicePCMSink?
+    private var configObserver: NSObjectProtocol?
+    private var configRestartCount = 0
+    private var zeroAudioRecoveryAttempted = false
 
     /// Starts microphone capture asynchronously on hotkey-down into an in-memory pre-roll buffer so
     /// CoreAudio spin-up overlaps with the hold threshold with zero `@MainActor` stall.
@@ -399,12 +431,12 @@ private final class VoiceAudioCapture: @unchecked Sendable {
         let gen = nextGeneration()
         audioQueue.async { [self] in
             guard currentGeneration() == gen else { return }
-            // Idempotent: if an un-promoted pre-roll engine is already running, reuse it instead
-            // of tearing down and rebuilding CoreAudio HAL (~200 ms stall).
-            if engine != nil, activeSink != nil {
+            // Idempotent: only reuse an active pre-roll engine if it is genuinely running
+            // (Bluetooth A2DP -> HFP negotiation can stop a pre-roll engine asynchronously).
+            if let eng = engine, eng.isRunning, activeSink != nil {
                 return
             }
-            try? startEngineOnQueue(handle: nil, gen: gen)
+            try? startEngineOnQueueWithRetry(handle: nil, gen: gen, reuseSink: nil)
         }
     }
 
@@ -419,12 +451,20 @@ private final class VoiceAudioCapture: @unchecked Sendable {
         audioQueue.async { [self] in
             guard currentGeneration() == gen else { return }
             guard let ptr = OpaquePointer(bitPattern: rawAddr) else { return }
-            if engine != nil, let sink = activeSink {
+            if let eng = engine, eng.isRunning, let sink = activeSink {
                 sink.promote(to: ptr)
+                scheduleZeroAudioWatchdog(gen: gen, expectedEngine: eng)
                 return
             }
+            // If a pre-roll sink buffered samples before CoreAudio halted the engine during a
+            // Bluetooth HFP switch, promote and preserve that sink across the fresh engine start.
+            let preservedSink = activeSink
+            preservedSink?.promote(to: ptr)
             do {
-                try startEngineOnQueue(handle: ptr, gen: gen)
+                try startEngineOnQueueWithRetry(handle: ptr, gen: gen, reuseSink: preservedSink)
+                if let eng = engine {
+                    scheduleZeroAudioWatchdog(gen: gen, expectedEngine: eng)
+                }
             } catch {
                 onError(error.localizedDescription)
             }
@@ -434,7 +474,7 @@ private final class VoiceAudioCapture: @unchecked Sendable {
     func stop() {
         _ = nextGeneration()
         audioQueue.async { [self] in
-            stopOnQueue()
+            stopOnQueue(preserveSink: false)
         }
     }
 
@@ -451,28 +491,78 @@ private final class VoiceAudioCapture: @unchecked Sendable {
         return generation
     }
 
-    private func startEngineOnQueue(handle: OpaquePointer?, gen: UInt64) throws {
-        stopOnQueue()
+    /// Retries transient CoreAudio / Bluetooth HFP negotiation failures (0 Hz bus format or HAL
+    /// route reconfiguration during A2DP -> SCO handoff) before surfacing an error (GitHub #102).
+    private func startEngineOnQueueWithRetry(
+        handle: OpaquePointer?,
+        gen: UInt64,
+        reuseSink: VoicePCMSink?
+    ) throws {
+        var lastError: Error?
+        for attempt in 0..<Self.maxStartRetries {
+            guard currentGeneration() == gen else { return }
+            do {
+                try startEngineOnQueueOnce(handle: handle, gen: gen, reuseSink: reuseSink)
+                return
+            } catch {
+                lastError = error
+                if attempt + 1 < Self.maxStartRetries {
+                    voiceLog.warning(
+                        "AVAudioEngine start attempt \(attempt + 1, privacy: .public) failed (\(error.localizedDescription, privacy: .public)); retrying after BT/HAL settle"
+                    )
+                    Thread.sleep(forTimeInterval: Double(Self.retryDelayMs) / 1000.0)
+                }
+            }
+        }
+        if let lastError {
+            throw lastError
+        }
+    }
+
+    private func startEngineOnQueueOnce(
+        handle: OpaquePointer?,
+        gen: UInt64,
+        reuseSink: VoicePCMSink?
+    ) throws {
+        stopOnQueue(preserveSink: reuseSink != nil)
         guard currentGeneration() == gen else { return }
         guard AVCaptureDevice.default(for: .audio) != nil else {
             throw VoiceCaptureError.noInputDevice
         }
 
         let engine = AVAudioEngine()
-        let sink = VoicePCMSink(handle: handle)
+        let sink = reuseSink ?? VoicePCMSink(handle: handle)
+        if reuseSink != nil {
+            sink.resetResampler()
+        }
         var startError: Error?
         var objcErr: NSError?
 
         let ok = chime_objc_try({
             let input = engine.inputNode
             let hwFormat = input.inputFormat(forBus: 0)
-            guard hwFormat.sampleRate.isFinite, hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-                startError = VoiceCaptureError.noInputDevice
+            let outFormat = input.outputFormat(forBus: 0)
+            let activeFormat = (outFormat.sampleRate.isFinite && outFormat.sampleRate > 0 && outFormat.channelCount > 0)
+                ? outFormat
+                : hwFormat
+            guard activeFormat.sampleRate.isFinite,
+                  activeFormat.sampleRate > 0,
+                  activeFormat.channelCount > 0 else {
+                startError = VoiceCaptureError.formatNotReady
                 return
             }
-            // Passing `format: nil` adopts the live hardware bus format and prevents CoreAudio
-            // sample-rate / channel-count mismatch `NSException`s on Bluetooth & multi-channel mics.
-            input.installTap(onBus: 0, bufferSize: 1024, format: nil, block: VoicePCMSink.makeTapBlock(sink))
+            // Prefer `format: nil` to adopt the live hardware output bus format, falling back to
+            // an explicit Float32 PCM format matching `activeFormat` when an external Bluetooth/USB
+            // device advertises `.otherFormat` (GitHub #102).
+            let tapFormat: AVAudioFormat? = (activeFormat.commonFormat == .otherFormat)
+                ? AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: activeFormat.sampleRate,
+                    channels: activeFormat.channelCount,
+                    interleaved: false
+                )
+                : nil
+            input.installTap(onBus: 0, bufferSize: 1024, format: tapFormat, block: VoicePCMSink.makeTapBlock(sink))
             engine.prepare()
             do {
                 try engine.start()
@@ -494,7 +584,9 @@ private final class VoiceAudioCapture: @unchecked Sendable {
             throw startError
         }
         if currentGeneration() != gen {
-            sink.invalidate()
+            if reuseSink == nil {
+                sink.invalidate()
+            }
             _ = chime_objc_try({
                 engine.stop()
                 engine.inputNode.removeTap(onBus: 0)
@@ -503,11 +595,76 @@ private final class VoiceAudioCapture: @unchecked Sendable {
         }
         self.engine = engine
         self.activeSink = sink
+        self.configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self, weak engine] _ in
+            guard let self, let engine else { return }
+            self.audioQueue.async { [weak self, weak engine] in
+                guard let self, let engine else { return }
+                self.handleConfigurationChangeOnQueue(gen: gen, changedEngine: engine)
+            }
+        }
     }
 
-    private func stopOnQueue() {
-        activeSink?.invalidate()
-        activeSink = nil
+    /// Seamlessly recovers capture when macOS CoreAudio reconfigures the audio graph mid-recording
+    /// (most commonly Bluetooth headsets like Shokz / AirPods switching from A2DP to HFP/SCO).
+    private func handleConfigurationChangeOnQueue(gen: UInt64, changedEngine: AVAudioEngine) {
+        guard currentGeneration() == gen, self.engine === changedEngine else { return }
+        guard configRestartCount < Self.maxConfigRestarts else {
+            voiceLog.error("AVAudioEngine configuration changed too many times; giving up restart")
+            return
+        }
+        configRestartCount += 1
+        let sink = self.activeSink
+        let handle = sink?.currentTargetHandle
+        voiceLog.info(
+            "AVAudioEngine configuration changed (attempt \(self.configRestartCount, privacy: .public)); rebuilding capture for live Bluetooth/HAL route"
+        )
+        do {
+            try startEngineOnQueueWithRetry(handle: handle, gen: gen, reuseSink: sink)
+        } catch {
+            voiceLog.error("AVAudioEngine recovery after route change failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Rebuilds the engine once if no PCM frames arrive within 750 ms of promotion (recovers a
+    /// silently wedged Bluetooth HFP tap after initial SCO link bring-up, GitHub #102).
+    private func scheduleZeroAudioWatchdog(gen: UInt64, expectedEngine: AVAudioEngine) {
+        audioQueue.asyncAfter(deadline: .now() + .milliseconds(Self.zeroAudioWatchdogMs)) { [weak self, weak expectedEngine] in
+            guard let self, let expectedEngine else { return }
+            guard self.currentGeneration() == gen,
+                  self.engine === expectedEngine,
+                  !self.zeroAudioRecoveryAttempted,
+                  let sink = self.activeSink,
+                  !sink.hasReceivedAudio else {
+                return
+            }
+            self.zeroAudioRecoveryAttempted = true
+            let handle = sink.currentTargetHandle
+            voiceLog.warning(
+                "Voice capture received 0 PCM frames after \(Self.zeroAudioWatchdogMs, privacy: .public)ms; rebuilding AVAudioEngine for external mic"
+            )
+            do {
+                try self.startEngineOnQueueWithRetry(handle: handle, gen: gen, reuseSink: sink)
+            } catch {
+                voiceLog.error("Zero-audio recovery rebuild failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    private func stopOnQueue(preserveSink: Bool) {
+        if let observer = configObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configObserver = nil
+        }
+        if !preserveSink {
+            activeSink?.invalidate()
+            activeSink = nil
+            configRestartCount = 0
+            zeroAudioRecoveryAttempted = false
+        }
         guard let engine else { return }
         _ = chime_objc_try({
             engine.stop()

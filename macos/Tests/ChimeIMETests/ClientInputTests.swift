@@ -651,4 +651,52 @@ final class ClientInputTests: XCTestCase {
         let body = comps?.queryItems?.first(where: { $0.name == "body" })?.value ?? ""
         XCTAssertTrue(body.contains("com.apple.Notes"))
     }
+
+    func testModifierToggleSupportsControlKeysAndRejectsChords() {
+        let leftCtrlFlags = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.control.rawValue | 0x0001)
+        let rightCtrlFlags = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.control.rawValue | 0x2000)
+
+        // 1. `both_control`: clean Left Control tap toggles.
+        var state = ChimeModifierToggleState()
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "both_control", keyCode: 0x3B, flags: leftCtrlFlags, now: 10.0))
+        XCTAssertTrue(state.processFlagsChanged(toggleRule: "both_control", keyCode: 0x3B, flags: [], now: 10.12))
+
+        // 2. `left_control`: ignores Right Control, accepts Left Control.
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "left_control", keyCode: 0x3E, flags: rightCtrlFlags, now: 11.0))
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "left_control", keyCode: 0x3E, flags: [], now: 11.10))
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "left_control", keyCode: 0x3B, flags: leftCtrlFlags, now: 12.0))
+        XCTAssertTrue(state.processFlagsChanged(toggleRule: "left_control", keyCode: 0x3B, flags: [], now: 12.10))
+
+        // 3. `right_control`: accepts Right Control, ignores Left Control.
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "right_control", keyCode: 0x3B, flags: leftCtrlFlags, now: 13.0))
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "right_control", keyCode: 0x3B, flags: [], now: 13.10))
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "right_control", keyCode: 0x3E, flags: rightCtrlFlags, now: 14.0))
+        XCTAssertTrue(state.processFlagsChanged(toggleRule: "right_control", keyCode: 0x3E, flags: [], now: 14.10))
+
+        // 4. `Ctrl + C` / key activity during Control hold must NOT trigger toggle.
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "both_control", keyCode: 0x3B, flags: leftCtrlFlags, now: 15.0))
+        state.noteNonModifierActivity()
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "both_control", keyCode: 0x3B, flags: [], now: 15.10))
+
+        // 5. `Ctrl + Shift` modifier chord must NOT trigger toggle.
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "both_control", keyCode: 0x3B, flags: leftCtrlFlags, now: 16.0))
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "both_control", keyCode: 0x38, flags: [.control, .shift], now: 16.05))
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "both_control", keyCode: 0x3B, flags: [], now: 16.12))
+
+        // 6. Long Control hold (>= 0.35 s) must NOT trigger toggle.
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "both_control", keyCode: 0x3B, flags: leftCtrlFlags, now: 17.0))
+        XCTAssertFalse(state.processFlagsChanged(toggleRule: "both_control", keyCode: 0x3B, flags: [], now: 17.50))
+    }
+
+    func testVoiceAudioResamplerHandlesBluetoothHfpNarrowbandAndWidebandRates() {
+        // 8 kHz Bluetooth HFP SCO narrowband -> 16 kHz upsample
+        let src8k = (0..<160).map { sin(Float($0) * 0.2) }
+        let outFrom8k = VoiceAudioResampler.resampleMono(src8k, sourceRate: 8_000, targetRate: 16_000)
+        XCTAssertEqual(outFrom8k.count, 320)
+
+        // 24 kHz Bluetooth mSBC / wideband -> 16 kHz downsample
+        let src24k = (0..<240).map { sin(Float($0) * 0.1) }
+        let outFrom24k = VoiceAudioResampler.resampleMono(src24k, sourceRate: 24_000, targetRate: 16_000)
+        XCTAssertEqual(outFrom24k.count, 160)
+    }
 }

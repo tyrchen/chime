@@ -131,16 +131,21 @@ fn snapshot_pass2_decisions() -> serde_json::Value {
     })
 }
 /// Target frame period between incremental streaming preview decodes on short utterances (`< 6 s`,
-/// ~7.5 FPS smooth live text; lock-free `PreviewCancel` aborts immediately on `Fn` key-up).
-const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(130);
-/// Target frame period between previews on medium utterances (`6 s .. 12 s`, ~6 FPS).
-const STREAM_PREVIEW_INTERVAL_MEDIUM: Duration = Duration::from_millis(170);
-/// Target frame period between previews on long utterances (`>= 12 s`, ~4.5 FPS).
-const STREAM_PREVIEW_INTERVAL_LONG: Duration = Duration::from_millis(220);
+/// ~7 FPS smooth live text; lock-free `PreviewCancel` aborts immediately on `Fn` key-up).
+const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(140);
+/// Target frame period between previews on medium utterances (`6 s .. 12 s`).
+const STREAM_PREVIEW_INTERVAL_MEDIUM: Duration = Duration::from_millis(220);
+/// Target frame period between previews on long utterances (`12 s .. 20 s`).
+const STREAM_PREVIEW_INTERVAL_LONG: Duration = Duration::from_millis(360);
+/// Target frame period between previews on very long utterances (`>= 20 s`) to avoid saturating
+/// GPU KV prefill over stabilized tokens (GitHub #101).
+const STREAM_PREVIEW_INTERVAL_VERY_LONG: Duration = Duration::from_millis(520);
 
 /// Returns the adaptive target preview frame period for the current active PCM buffer length.
 const fn effective_preview_interval(active_pcm_samples: usize) -> Duration {
-    if active_pcm_samples >= SAMPLE_RATE * 12 {
+    if active_pcm_samples >= SAMPLE_RATE * 20 {
+        STREAM_PREVIEW_INTERVAL_VERY_LONG
+    } else if active_pcm_samples >= SAMPLE_RATE * 12 {
         STREAM_PREVIEW_INTERVAL_LONG
     } else if active_pcm_samples >= SAMPLE_RATE * 6 {
         STREAM_PREVIEW_INTERVAL_MEDIUM
@@ -148,8 +153,82 @@ const fn effective_preview_interval(active_pcm_samples: usize) -> Duration {
         STREAM_PREVIEW_INTERVAL
     }
 }
-/// Minimum newly captured audio (`0.12 s`) before triggering another live preview decode.
+
+/// Minimum newly captured audio (`0.12 s`) before triggering another live preview decode on short
+/// utterances.
 const STREAM_MIN_NEW_SAMPLES: usize = (SAMPLE_RATE * 12) / 100;
+
+/// Scales the minimum new-audio delta with utterance length so long utterances do not re-prefill
+/// the entire stabilized text prefix for tiny 120 ms slices (GitHub #101).
+const fn effective_min_new_samples(active_pcm_samples: usize) -> usize {
+    if active_pcm_samples >= SAMPLE_RATE * 12 {
+        (SAMPLE_RATE * 32) / 100
+    } else if active_pcm_samples >= SAMPLE_RATE * 6 {
+        (SAMPLE_RATE * 20) / 100
+    } else {
+        STREAM_MIN_NEW_SAMPLES
+    }
+}
+
+/// Minimum trailing silence (`0.25 s`) before a final settling preview is allowed to park GPU
+/// streaming previews until new speech resumes (GitHub #101).
+const STREAM_SILENCE_SETTLE_SAMPLES: usize = (SAMPLE_RATE * 25) / 100;
+/// Minimum new speech duration (`0.04 s`) past the settled speech boundary to wake previews back
+/// up after a silence pause.
+const STREAM_SPEECH_WAKE_SAMPLES: usize = (SAMPLE_RATE * 4) / 100;
+
+/// Computes the post-preview idle breather targeting `<= 50%` GPU duty cycle on heavy long-speech
+/// previews while keeping short `< 45 ms` previews responsive (GitHub #101).
+fn preview_gpu_cooldown(preview_elapsed: Duration) -> Duration {
+    preview_elapsed.clamp(Duration::from_millis(45), Duration::from_millis(480))
+}
+
+/// Decides whether streaming preview should run given the current active audio length, trailing
+/// silence, and previous preview speech boundary (`GitHub #101`).
+///
+/// Returns `(should_run, mark_settled_at_speech_end)`:
+/// - On the first preview (`last_preview_samples == 0`), requires overall `has_any_speech`.
+/// - During active speech (`speech_end` advanced), runs normally.
+/// - Once speech stops (`trailing_silence >= 0.25 s`), allows at most ONE final settling preview so
+///   the trailing syllable and punctuation stabilize, then parks previews at 0% GPU until new
+///   speech resumes.
+fn should_trigger_streaming_preview(
+    active_pcm_len: usize,
+    trailing_silence_samples: usize,
+    last_preview_samples: usize,
+    last_preview_speech_end: usize,
+    silence_settled_speech_end: Option<usize>,
+    has_any_speech: bool,
+) -> (bool, Option<usize>) {
+    if !has_any_speech {
+        return (false, None);
+    }
+    let speech_end = active_pcm_len.saturating_sub(trailing_silence_samples);
+    if last_preview_samples == 0 {
+        let settled = (trailing_silence_samples >= STREAM_SILENCE_SETTLE_SAMPLES && speech_end > 0)
+            .then_some(speech_end);
+        return (true, settled);
+    }
+    // Already settled in trailing silence: stay parked at 0% GPU until genuine new speech arrives.
+    if let Some(settled_end) = silence_settled_speech_end {
+        if speech_end <= settled_end.saturating_add(STREAM_SPEECH_WAKE_SAMPLES) {
+            return (false, None);
+        }
+        return (true, None);
+    }
+    // New speech arrived since the previous preview.
+    if speech_end > last_preview_speech_end.saturating_add(STREAM_SPEECH_WAKE_SAMPLES) {
+        let settled = (trailing_silence_samples >= STREAM_SILENCE_SETTLE_SAMPLES && speech_end > 0)
+            .then_some(speech_end);
+        return (true, settled);
+    }
+    // User just stopped speaking: fire ONE final settling preview after `>= 250 ms` of trailing
+    // silence so the last syllable has clean acoustic context, then park.
+    if trailing_silence_samples >= STREAM_SILENCE_SETTLE_SAMPLES && speech_end > 0 {
+        return (true, Some(speech_end));
+    }
+    (false, None)
+}
 /// Minimum captured audio (`0.22 s`) before firing the very first preview (guarded by
 /// `has_speech_energy` and Wave 5+ `0/10` silence-echo training).
 const FIRST_PREVIEW_MIN_SAMPLES: usize = (SAMPLE_RATE * 22) / 100;
@@ -1181,6 +1260,9 @@ fn stitch_polished_segments(prefix: &str, tail: &str) -> String {
 struct PrepolishState {
     cache: HashMap<String, String>,
     inflight: HashSet<String>,
+    /// Sentences whose background pre-polish failed or returned an unsafe edit; cached here so
+    /// subsequent streaming previews never spin in a retry loop (GitHub #101).
+    failed: HashSet<String>,
 }
 
 const PREPOLISH_INFLIGHT_WAIT: Duration = Duration::from_millis(450);
@@ -1829,7 +1911,9 @@ struct ActiveUtterance {
     active_pcm: Vec<f32>,
     trailing_silence_samples: usize,
     last_preview_samples: usize,
-    last_preview_at: Instant,
+    last_preview_speech_end: usize,
+    silence_settled_speech_end: Option<usize>,
+    next_preview_not_before: Instant,
     last_emitted: String,
     last_emitted_replace: bool,
     prev_preview_completed: Vec<String>,
@@ -1877,9 +1961,9 @@ impl ActiveUtterance {
             active_pcm: Vec::with_capacity(SAMPLE_RATE * 10),
             trailing_silence_samples: 0,
             last_preview_samples: 0,
-            last_preview_at: Instant::now()
-                .checked_sub(STREAM_PREVIEW_INTERVAL)
-                .unwrap_or_else(Instant::now),
+            last_preview_speech_end: 0,
+            silence_settled_speech_end: None,
+            next_preview_not_before: Instant::now(),
             last_emitted: String::new(),
             last_emitted_replace: false,
             prev_preview_completed: Vec::new(),
@@ -1947,7 +2031,11 @@ impl ActiveUtterance {
                 continue;
             }
             let reserved = self.prepolish.0.lock().is_ok_and(|mut st| {
-                if st.cache.contains_key(sent) || st.cache.len() >= 16 || st.inflight.len() >= 2 {
+                if st.cache.contains_key(sent)
+                    || st.failed.contains(sent)
+                    || st.cache.len() >= 16
+                    || st.inflight.len() >= 2
+                {
                     return false;
                 }
                 st.inflight.insert(sent.clone())
@@ -1988,6 +2076,8 @@ impl ActiveUtterance {
                     if let Ok(mut st) = prepolish_ref.0.lock() {
                         if let Some(polished) = polished_opt {
                             st.cache.insert(sent_owned.clone(), polished);
+                        } else if st.failed.len() < 64 {
+                            st.failed.insert(sent_owned.clone());
                         }
                         st.inflight.remove(&sent_owned);
                         prepolish_ref.1.notify_all();
@@ -2332,6 +2422,9 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
                         utt.active_pcm.drain(..excess);
                         utt.trailing_silence_samples = utt.active_pcm.len();
                         utt.last_preview_samples = 0;
+                        utt.last_preview_speech_end = 0;
+                        utt.silence_settled_speech_end = None;
+                        utt.next_preview_not_before = Instant::now();
                         utt.vad_cache.reset();
                     }
 
@@ -2476,33 +2569,58 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
                                 utt.trailing_silence_samples.min(utt.active_pcm.len());
                         }
                         utt.last_preview_samples = 0;
+                        utt.last_preview_speech_end = 0;
+                        utt.silence_settled_speech_end = None;
+                        utt.next_preview_not_before = Instant::now();
                         utt.last_emitted.clear();
                         utt.last_emitted_replace = false;
                         utt.prev_preview_completed.clear();
                         if let Ok(mut st) = utt.prepolish.0.lock() {
                             st.cache.clear();
                             st.inflight.clear();
+                            st.failed.clear();
                             utt.prepolish.1.notify_all();
                         }
                         utt.stream_cache.reset();
                         utt.vad_cache.reset();
                     }
 
-                    // Emit incremental streaming preview when live_preview is enabled and no
-                    // control frame (`Init`/`Flush`/`Cancel`) arrived yet.
+                    // Emit incremental streaming preview when live_preview is enabled, no control
+                    // frame (`Init`/`Flush`/`Cancel`) arrived yet, and new speech (or one final
+                    // trailing-silence settling pass) is present (GitHub #101).
                     let min_required_samples = if utt.last_preview_samples == 0 {
                         FIRST_PREVIEW_MIN_SAMPLES
                     } else {
-                        utt.last_preview_samples + STREAM_MIN_NEW_SAMPLES
+                        utt.last_preview_samples + effective_min_new_samples(utt.active_pcm.len())
                     };
                     let preview_interval = effective_preview_interval(utt.active_pcm.len());
-                    if pending_frame.is_none()
+                    let now_tick = Instant::now();
+                    let ready_for_preview = pending_frame.is_none()
                         && utt.live_preview
                         && utt.active_pcm.len() >= min_required_samples
-                        && utt.last_preview_at.elapsed() >= preview_interval
-                        && has_speech_energy(&utt.active_pcm)
-                    {
+                        && now_tick >= utt.next_preview_not_before;
+                    let (run_preview, next_settled_end) = if ready_for_preview {
+                        let any_speech =
+                            utt.last_preview_samples > 0 || has_speech_energy(&utt.active_pcm);
+                        should_trigger_streaming_preview(
+                            utt.active_pcm.len(),
+                            utt.trailing_silence_samples,
+                            utt.last_preview_samples,
+                            utt.last_preview_speech_end,
+                            utt.silence_settled_speech_end,
+                            any_speech,
+                        )
+                    } else {
+                        (false, None)
+                    };
+                    if run_preview {
+                        let cur_speech_end = utt
+                            .active_pcm
+                            .len()
+                            .saturating_sub(utt.trailing_silence_samples);
                         utt.last_preview_samples = utt.active_pcm.len();
+                        utt.last_preview_speech_end = cur_speech_end;
+                        utt.silence_settled_speech_end = next_settled_end;
                         let approx_secs = utt.active_pcm.len().div_ceil(SAMPLE_RATE);
                         let preview_budget = (approx_secs * 10 + 12).clamp(24, 160);
                         let has_pass2_neural =
@@ -2541,14 +2659,16 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
                             false,
                             Some(cancel),
                         );
-                        // Stamp target cadence from preview start (with a tiny 35 ms floor after
-                        // completion) so live text streams smoothly at ~5–7 FPS while
-                        // `PreviewCancel` guarantees instant lock-free preemption on `Fn` key-up
-                        // `Flush`.
-                        let min_next_stamp = Instant::now()
-                            .checked_sub(preview_interval.saturating_sub(Duration::from_millis(35)))
-                            .unwrap_or(preview_started_at);
-                        utt.last_preview_at = preview_started_at.max(min_next_stamp);
+                        // Pace the next preview by BOTH the adaptive utterance interval AND a
+                        // `<= 50%` GPU duty-cycle cooldown so long-speech previews never pin Metal
+                        // continuously while `PreviewCancel` still preempts instantaneously on
+                        // `Fn` key-up `Flush` (GitHub #101).
+                        let finished_at = Instant::now();
+                        let cooldown = preview_gpu_cooldown(
+                            finished_at.saturating_duration_since(preview_started_at),
+                        );
+                        utt.next_preview_not_before =
+                            (preview_started_at + preview_interval).max(finished_at + cooldown);
                         match preview_res {
                             Ok(None) => {
                                 // Aborted cleanly because `Flush`/`Cancel` arrived mid-preview;
@@ -3451,6 +3571,90 @@ mod tests {
             effective_preview_interval(SAMPLE_RATE * 15),
             STREAM_PREVIEW_INTERVAL_LONG
         );
+        assert_eq!(
+            effective_preview_interval(SAMPLE_RATE * 24),
+            STREAM_PREVIEW_INTERVAL_VERY_LONG
+        );
+        assert!(
+            effective_min_new_samples(SAMPLE_RATE * 15)
+                > effective_min_new_samples(SAMPLE_RATE * 2)
+        );
+        assert_eq!(
+            preview_gpu_cooldown(Duration::from_millis(20)),
+            Duration::from_millis(45)
+        );
+        assert_eq!(
+            preview_gpu_cooldown(Duration::from_millis(240)),
+            Duration::from_millis(240)
+        );
+        assert_eq!(
+            preview_gpu_cooldown(Duration::from_millis(900)),
+            Duration::from_millis(480)
+        );
+    }
+
+    #[test]
+    fn issue101_streaming_preview_parks_during_trailing_silence_and_wakes_on_new_speech() {
+        // 1. Active speech triggers preview without parking.
+        let (run, settled) = should_trigger_streaming_preview(SAMPLE_RATE * 2, 0, 0, 0, None, true);
+        assert!(run);
+        assert_eq!(settled, None);
+
+        // 2. Speech stops (`0.30 s` trailing silence): runs ONE final settling preview and parks.
+        let speech_end = SAMPLE_RATE * 2;
+        let sil = (SAMPLE_RATE * 30) / 100;
+        let (run_settle, settled_end) = should_trigger_streaming_preview(
+            speech_end + sil,
+            sil,
+            speech_end,
+            speech_end,
+            None,
+            true,
+        );
+        assert!(run_settle);
+        assert_eq!(settled_end, Some(speech_end));
+
+        // 3. Holding hotkey during continued silence (`2.0 s` silence): 0% GPU (skipped!).
+        let long_sil = SAMPLE_RATE * 2;
+        let (run_silent, _) = should_trigger_streaming_preview(
+            speech_end + long_sil,
+            long_sil,
+            speech_end + sil,
+            speech_end,
+            settled_end,
+            true,
+        );
+        assert!(
+            !run_silent,
+            "continued trailing silence must not re-run GPU preview"
+        );
+
+        // 4. User resumes speaking after the pause: immediately wakes previews back up!
+        let resumed_len = speech_end + long_sil + SAMPLE_RATE / 2;
+        let (run_wake, wake_settled) = should_trigger_streaming_preview(
+            resumed_len,
+            0,
+            speech_end + sil,
+            speech_end,
+            settled_end,
+            true,
+        );
+        assert!(
+            run_wake,
+            "resumed speech after silence must wake streaming preview"
+        );
+        assert_eq!(wake_settled, None);
+    }
+
+    #[test]
+    fn issue101_prepolish_failed_sentences_are_not_retried_in_loop() {
+        let mut st = PrepolishState::default();
+        let sent = "这是一句后台润色失败的测试句子。".to_string();
+        assert!(st.inflight.insert(sent.clone()));
+        st.failed.insert(sent.clone());
+        st.inflight.remove(&sent);
+        assert!(st.failed.contains(&sent));
+        assert!(!st.cache.contains_key(&sent));
     }
 
     #[test]
