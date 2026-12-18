@@ -95,18 +95,20 @@ fn collect_all_paged_candidates(engine: &mut ChimeEngine, sid: u64, input: &str)
             resp = updated;
         }
     }
-    let total_pages = resp.total_pages.max(1);
     let mut seen = HashSet::new();
     let mut all = Vec::new();
-    for page in 0..total_pages {
+    // Paging keys auto-expand the 5x5 grid, so the page size changes mid-walk;
+    // keep paging until every candidate has been collected (bounded for safety).
+    for _ in 0..64 {
         for c in &resp.candidates {
             if seen.insert(c.text.clone()) {
                 all.push(c.text.clone());
             }
         }
-        if page + 1 < total_pages {
-            resp = engine.process_key(sid, ascii_key(b'='), 1_700_000_000);
+        if all.len() >= resp.total_candidates {
+            break;
         }
+        resp = engine.process_key(sid, ascii_key(b'='), 1_700_000_000);
     }
     engine.reset_session(sid);
     all
