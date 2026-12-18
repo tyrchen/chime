@@ -310,7 +310,7 @@ impl ChimeEngine {
                     .get(nc.text.as_str())
                     .copied()
                     .unwrap_or(-6.0);
-                let user_habit = if nc.is_exact {
+                let user_habit = if nc.is_exact || abbreviated {
                     self.user_store
                         .score_boost(&lower_raw, &nc.text, app_bundle_id, now_epoch_secs)
                 } else {
@@ -336,7 +336,7 @@ impl ChimeEngine {
                     nc.is_exact,
                 )
             } else {
-                let habit_bonus = if nc.is_exact && nc.text.chars().count() >= 2 {
+                let habit_bonus = if (nc.is_exact || abbreviated) && nc.text.chars().count() >= 2 {
                     (self.user_store.score_boost(
                         &lower_raw,
                         &nc.text,
@@ -377,6 +377,99 @@ impl ChimeEngine {
         }
         merged_full.sort_by(|a, b| b.score.total_cmp(&a.score));
 
+        // Personal-authority protection (GitHub #100/#63/#31):
+        // High-frequency personal habits, explicit negative-feedback preferences, consolidated
+        // personal entities, and user-imported custom dictionaries (`dicts/*.imedict`, including
+        // Jianpin such as `xjw -> 肖军伟`) must never be overwritten or banished to `tail_base`
+        // when `BI-12L` assigns an OOV penalty to a rare name or omits a Jianpin candidate.
+        let best_neural_score = merged_full.first().map_or(0.0_f32, |c| c.score);
+        let personal_protection = |text: &str, kind: MatchKind| -> (Option<f32>, f32) {
+            if text.chars().count() < 2
+                || matches!(
+                    kind,
+                    MatchKind::CodeSwitch | MatchKind::Completion | MatchKind::Emoji
+                )
+            {
+                return (None, 0.0);
+            }
+            let auth = self
+                .user_store
+                .candidate_authority(&lower_raw, text, now_epoch_secs);
+            let is_user_dict =
+                self.lexicon
+                    .is_user_dict_match(&lower_raw, text, self.config.scheme);
+            if auth.neg_rej_count > auth.neg_pref_count {
+                #[allow(clippy::cast_precision_loss)]
+                let penalty = 0.80 * (auth.neg_rej_count.min(4) as f32);
+                return (None, penalty);
+            }
+            let weight_bonus = (1.0 + auth.decayed_weight.max(0.0)).ln();
+            if auth.neg_pref_count >= 1 {
+                #[allow(clippy::cast_precision_loss)]
+                let floor = best_neural_score
+                    + 0.50
+                    + 0.25 * (auth.neg_pref_count.min(6) as f32)
+                    + weight_bonus * 0.20;
+                return (Some(floor), 0.0);
+            }
+            if (auth.commit_count >= 5 && auth.decayed_weight >= 2.0)
+                || (auth.commit_count >= 3
+                    && auth.decayed_weight >= 1.2
+                    && (is_user_dict || auth.is_custom_phrase || auth.is_consolidated))
+            {
+                let floor = best_neural_score + 0.25 + weight_bonus * 0.25;
+                return (Some(floor), 0.0);
+            }
+            if is_user_dict {
+                let floor = best_neural_score + 0.15 + weight_bonus * 0.15;
+                return (Some(floor), 0.0);
+            }
+            if (auth.commit_count >= 2 && auth.decayed_weight >= 1.2) || auth.is_custom_phrase {
+                let floor = best_neural_score - 0.15 + weight_bonus * 0.10;
+                return (Some(floor), 0.0);
+            }
+            (None, 0.0)
+        };
+
+        let mut protected_texts: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for cand in &mut merged_full {
+            let (floor_opt, rej_penalty) = personal_protection(&cand.text, cand.kind);
+            if rej_penalty > 0.0 {
+                cand.score -= rej_penalty;
+            } else if let Some(floor) = floor_opt {
+                if cand.score < floor {
+                    cand.score = floor;
+                }
+                protected_texts.insert(cand.text.clone());
+            }
+        }
+
+        let mut merged_seen: std::collections::HashSet<String> =
+            merged_full.iter().map(|c| c.text.clone()).collect();
+        let mut remaining_stage1: Vec<Candidate> = Vec::new();
+        for s1 in stage1_full {
+            if merged_seen.contains(&s1.text) {
+                continue;
+            }
+            let (floor_opt, rej_penalty) = personal_protection(&s1.text, s1.kind);
+            if rej_penalty == 0.0
+                && let Some(floor) = floor_opt
+            {
+                merged_seen.insert(s1.text.clone());
+                protected_texts.insert(s1.text.clone());
+                merged_full.push(Candidate {
+                    text: s1.text,
+                    score: floor,
+                    consumed_bytes: s1.consumed_bytes,
+                    kind: s1.kind,
+                });
+            } else {
+                remaining_stage1.push(s1);
+            }
+        }
+        merged_full.sort_by(|a, b| b.score.total_cmp(&a.score));
+
         // Append remaining Stage-1 full-span candidates (e.g. full 5x5 single-char homophone grid
         // or secondary dictionary words) strictly below the Route A neural frontier so no rare
         // character or fallback word is ever unreachable!
@@ -385,10 +478,8 @@ impl ChimeEngine {
         } else {
             -100.0
         };
-        let mut merged_seen: std::collections::HashSet<String> =
-            merged_full.iter().map(|c| c.text.clone()).collect();
         let mut tail_step = 0.0_f32;
-        for s1 in stage1_full {
+        for s1 in remaining_stage1 {
             if merged_seen.insert(s1.text.clone()) {
                 tail_step += 0.01;
                 merged_full.push(Candidate {
@@ -417,7 +508,25 @@ impl ChimeEngine {
                 && merged_full[0].kind == MatchKind::Exact
                 && merged_full[1].kind == MatchKind::Exact
                 && (merged_full[0].score - merged_full[1].score) <= 2.25;
-            let min_keep = if tight_runner_up { 2 } else { 1 };
+            let protected_lead = merged_full
+                .iter()
+                .take_while(|c| protected_texts.contains(&c.text))
+                .count();
+            // For short 2-3 syllable queries (e.g. Xiaohe `mgnq -> 蒙牛`), keep up to 3 exact
+            // full-span candidates ahead of single-character partials so valid homophones never
+            // vanish off Page 1/Page 2 (GitHub #100 comment).
+            let short_exact_keep = if raw_clone.len() <= 6 {
+                merged_full
+                    .iter()
+                    .take(3)
+                    .filter(|c| c.kind == MatchKind::Exact)
+                    .count()
+            } else {
+                0
+            };
+            let min_keep = if tight_runner_up { 2 } else { 1 }
+                .max(protected_lead)
+                .max(short_exact_keep);
             lead_full_count.max(min_keep).min(merged_full.len())
         };
         let mut overflow = if merged_full.len() > keep_full {

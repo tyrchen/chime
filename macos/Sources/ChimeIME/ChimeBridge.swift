@@ -523,6 +523,142 @@ public struct ChimeStatusDTO: Decodable, Sendable, Equatable {
     public let pack_details: [ChimeInstalledPackDTO]?
 }
 
+/// Pure, unit-testable modifier-tap state machine for toggling inline Chinese/English mode
+/// (`both_shift`, `left_shift`, `right_shift`, `both_control`, `left_control`, `right_control`,
+/// `caps_lock`, `none`, GitHub #106).
+public struct ChimeModifierToggleState: Sendable {
+    private var modifierDownUptime: TimeInterval?
+    private var modifierDownSide: UInt16?
+    private var keyOrMouseDuringModifier: Bool = false
+    private var lastProcessedFlagsUptime: TimeInterval = 0
+    private var lastProcessedFlagsMask: UInt = 0
+    private var lastModeToggleUptime: TimeInterval = 0
+
+    public init() {}
+
+    public mutating func noteNonModifierActivity() {
+        keyOrMouseDuringModifier = true
+    }
+
+    /// Processes a `.flagsChanged` event and returns `true` when a clean toggle tap occurred.
+    public mutating func processFlagsChanged(
+        toggleRule: String,
+        keyCode: UInt16,
+        flags: NSEvent.ModifierFlags,
+        now: TimeInterval
+    ) -> Bool {
+        let rawFlags = flags.rawValue
+        let cleanMask = flags.intersection(.deviceIndependentFlagsMask).rawValue
+        // Deduplicate if both IMKInputController and global monitor deliver the same event
+        // (comparing device-independent flags because IMK IPC often strips low device bits).
+        if (now - lastProcessedFlagsUptime) < 0.055 && cleanMask == lastProcessedFlagsMask {
+            return false
+        }
+        lastProcessedFlagsUptime = now
+        lastProcessedFlagsMask = cleanMask
+
+        if toggleRule == "none" {
+            modifierDownUptime = nil
+            return false
+        }
+
+        if toggleRule == "caps_lock" {
+            let hasOtherMod = flags.contains(.command) || flags.contains(.control)
+                || flags.contains(.option) || flags.contains(.shift)
+            if hasOtherMod {
+                keyOrMouseDuringModifier = true
+                modifierDownUptime = nil
+                return false
+            }
+            guard keyCode == 0x39 else { return false }
+            guard (now - lastModeToggleUptime) >= 0.15 else { return false }
+            lastModeToggleUptime = now
+            return true
+        }
+
+        let isControlRule = toggleRule == "both_control"
+            || toggleRule == "left_control"
+            || toggleRule == "right_control"
+
+        let targetFlag: NSEvent.ModifierFlags = isControlRule ? .control : .shift
+        let hasOtherMod: Bool = if isControlRule {
+            flags.contains(.command) || flags.contains(.shift) || flags.contains(.option)
+        } else {
+            flags.contains(.command) || flags.contains(.control) || flags.contains(.option)
+        }
+        if hasOtherMod {
+            keyOrMouseDuringModifier = true
+            modifierDownUptime = nil
+            return false
+        }
+
+        let leftKeyCode: UInt16 = isControlRule ? 0x3B : 0x38
+        let rightKeyCode: UInt16 = isControlRule ? 0x3E : 0x3C
+        // NX_DEVICELCTLKEYMASK = 0x0001, NX_DEVICERCTLKEYMASK = 0x2000
+        // NX_DEVICELSHIFTKEYMASK = 0x0002, NX_DEVICERSHIFTKEYMASK = 0x0004
+        let leftDeviceMask: UInt = isControlRule ? 0x0001 : 0x0002
+        let rightDeviceMask: UInt = isControlRule ? 0x2000 : 0x0004
+        let leftRule = isControlRule ? "left_control" : "left_shift"
+        let rightRule = isControlRule ? "right_control" : "right_shift"
+
+        let isLeftDeviceBit = (rawFlags & leftDeviceMask) != 0
+        let isRightDeviceBit = (rawFlags & rightDeviceMask) != 0
+        let targetDown = flags.contains(targetFlag)
+
+        if targetDown {
+            let detectedSide: UInt16 = if keyCode == leftKeyCode || isLeftDeviceBit {
+                leftKeyCode
+            } else if keyCode == rightKeyCode || isRightDeviceBit {
+                rightKeyCode
+            } else {
+                0
+            }
+            let allowed: Bool = switch toggleRule {
+            case leftRule:
+                detectedSide == leftKeyCode
+            case rightRule:
+                detectedSide == rightKeyCode
+            default:
+                true
+            }
+            if allowed {
+                modifierDownUptime = now
+                modifierDownSide = detectedSide
+                keyOrMouseDuringModifier = false
+            } else {
+                modifierDownUptime = nil
+                keyOrMouseDuringModifier = true
+            }
+            return false
+        }
+
+        // Target modifier was just released (`!targetDown`).
+        guard let downTs = modifierDownUptime else {
+            return false
+        }
+        let prevSide = modifierDownSide ?? 0
+        modifierDownUptime = nil
+        modifierDownSide = nil
+
+        if keyCode != 0 && keyCode != 0xFFFF && keyCode != leftKeyCode && keyCode != rightKeyCode {
+            return false
+        }
+        if toggleRule == leftRule && keyCode == rightKeyCode && prevSide != leftKeyCode {
+            return false
+        }
+        if toggleRule == rightRule && keyCode == leftKeyCode && prevSide != rightKeyCode {
+            return false
+        }
+
+        let cleanTap = !keyOrMouseDuringModifier && (now - downTs) < 0.35
+        guard cleanTap else { return false }
+        // Hard 150ms toggle cooldown prevents double-firing across IMK + GlobalMonitor IPC.
+        guard (now - lastModeToggleUptime) >= 0.15 else { return false }
+        lastModeToggleUptime = now
+        return true
+    }
+}
+
 /// MainActor-isolated coordinator owning the persistent Rust `ChimeEngineHandle` and lightweight
 /// per-controller metadata keyed by `ObjectIdentifier`.
 @MainActor
@@ -550,12 +686,7 @@ public final class ChimeEngineBridge {
     // Engine-wide modifier tap & English mode state (shared across windows like Sogou / Doubao)
     private var cachedConfig: ChimeConfigDTO = .default
     private var inlineEnglishModeGlobal: Bool = false
-    private var shiftDownUptime: TimeInterval?
-    private var shiftDownSide: UInt16? // 0x38 = left, 0x3C = right, 0 = generic
-    private var keyOrMouseDuringShift: Bool = false
-    private var lastProcessedFlagsUptime: TimeInterval = 0
-    private var lastProcessedFlagsMask: UInt = 0
-    private var lastModeToggleUptime: TimeInterval = 0
+    private var modifierToggleState = ChimeModifierToggleState()
     private var enStatusItem: NSStatusItem?
 
     private init() {
@@ -639,7 +770,7 @@ public final class ChimeEngineBridge {
                 guard let self else { return }
                 if type == .leftMouseDown || type == .rightMouseDown {
                     ChimeVoiceController.shared.noteMouseDown()
-                    self.keyOrMouseDuringShift = true
+                    self.modifierToggleState.noteNonModifierActivity()
                     if self.inlineEnglishModeGlobal, let key = self.activeControllerKey {
                         self.reset(controllerKey: key)
                     }
@@ -1329,7 +1460,7 @@ public final class ChimeEngineBridge {
     }
 
     public func noteKeyActivityDuringShift() {
-        keyOrMouseDuringShift = true
+        modifierToggleState.noteNonModifierActivity()
     }
 
     public func isMidInlineEnglishWord(controllerKey: ObjectIdentifier) -> Bool {
@@ -1397,9 +1528,10 @@ public final class ChimeEngineBridge {
         }
     }
 
-    /// Detects clean modifier taps (`both_shift`, `left_shift`, `right_shift`, `caps_lock`) across
-    /// both `IMKInputController` and the global `.flagsChanged` monitor, deduplicating dual-delivered
-    /// events and handling Carbon IPC events where `keyCode == 0` via NX device modifier flags!
+    /// Detects clean modifier taps (`both_shift`, `left_shift`, `right_shift`, `both_control`,
+    /// `left_control`, `right_control`, `caps_lock`) across both `IMKInputController` and the
+    /// global `.flagsChanged` monitor, deduplicating dual-delivered events and handling Carbon IPC
+    /// events where `keyCode == 0` via NX device modifier flags!
     public func pollModifierToggle(
         controllerKey: ObjectIdentifier?,
         keyCode: UInt16,
@@ -1407,96 +1539,15 @@ public final class ChimeEngineBridge {
     ) -> ChimeResponse? {
         guard let handle else { return nil }
         let now = ProcessInfo.processInfo.systemUptime
-        let rawFlags = flags.rawValue
-        let cleanMask = flags.intersection(.deviceIndependentFlagsMask).rawValue
-        // Deduplicate if both IMKInputController and global monitor deliver the same event
-        // (comparing device-independent flags because IMK IPC often strips low device bits).
-        if (now - lastProcessedFlagsUptime) < 0.055 && cleanMask == lastProcessedFlagsMask {
+        guard modifierToggleState.processFlagsChanged(
+            toggleRule: cachedConfig.english_toggle_key,
+            keyCode: keyCode,
+            flags: flags,
+            now: now
+        ) else {
             return nil
         }
-        lastProcessedFlagsUptime = now
-        lastProcessedFlagsMask = cleanMask
-
-        let toggleRule = cachedConfig.english_toggle_key
-        if toggleRule == "none" {
-            shiftDownUptime = nil
-            return nil
-        }
-
-        let hasOtherMod = flags.contains(.command) || flags.contains(.control) || flags.contains(.option)
-        if hasOtherMod {
-            keyOrMouseDuringShift = true
-            shiftDownUptime = nil
-            return nil
-        }
-
         let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
-
-        if toggleRule == "caps_lock" {
-            guard keyCode == 0x39 else { return nil }
-            if (now - lastModeToggleUptime) < 0.15 { return nil }
-            lastModeToggleUptime = now
-            let resp = decodeAndFree(chime_toggle_english(handle, sid))
-            inlineEnglishModeGlobal = resp.inline_english_mode
-            return resp
-        }
-
-        // NX_DEVICELSHIFTKEYMASK = 0x02, NX_DEVICERSHIFTKEYMASK = 0x04
-        let isLeftDeviceBit = (rawFlags & 0x0002) != 0
-        let isRightDeviceBit = (rawFlags & 0x0004) != 0
-        let shiftDown = flags.contains(.shift)
-
-        if shiftDown {
-            let detectedSide: UInt16 = if keyCode == 0x38 || isLeftDeviceBit {
-                0x38
-            } else if keyCode == 0x3C || isRightDeviceBit {
-                0x3C
-            } else {
-                0
-            }
-            let allowed: Bool = switch toggleRule {
-            case "left_shift":
-                detectedSide == 0x38
-            case "right_shift":
-                detectedSide == 0x3C
-            default:
-                true
-            }
-            if allowed {
-                shiftDownUptime = now
-                shiftDownSide = detectedSide
-                keyOrMouseDuringShift = false
-            } else {
-                shiftDownUptime = nil
-                keyOrMouseDuringShift = true
-            }
-            return nil
-        }
-
-        // Shift was just released (`!shiftDown`)
-        guard let downTs = shiftDownUptime else {
-            return nil
-        }
-        let prevSide = shiftDownSide ?? 0
-        shiftDownUptime = nil
-        shiftDownSide = nil
-
-        if keyCode != 0 && keyCode != 0xFFFF && keyCode != 0x38 && keyCode != 0x3C {
-            return nil
-        }
-        if toggleRule == "left_shift" && keyCode == 0x3C && prevSide != 0x38 {
-            return nil
-        }
-        if toggleRule == "right_shift" && keyCode == 0x38 && prevSide != 0x3C {
-            return nil
-        }
-
-        let cleanTap = !keyOrMouseDuringShift && (now - downTs) < 0.35
-        guard cleanTap else { return nil }
-        // Hard 150ms toggle cooldown prevents double-firing across IMK + GlobalMonitor IPC.
-        guard (now - lastModeToggleUptime) >= 0.15 else { return nil }
-        lastModeToggleUptime = now
-
         let resp = decodeAndFree(chime_toggle_english(handle, sid))
         inlineEnglishModeGlobal = resp.inline_english_mode
         return resp
@@ -1550,7 +1601,7 @@ public final class ChimeEngineBridge {
         secureInput: Bool
     ) -> ChimeResponse {
         activeControllerKey = controllerKey
-        keyOrMouseDuringShift = true
+        modifierToggleState.noteNonModifierActivity()
         guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else {
             return .unhandled
         }

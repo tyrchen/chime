@@ -69,6 +69,12 @@ pub enum EnglishToggleKey {
     RightShift,
     /// `Caps Lock` (`0x39`) toggles inline Chinese/English mode.
     CapsLock,
+    /// Either Left Control (`0x3B`) or Right Control (`0x3E`) clean tap toggles mode (GitHub #106).
+    BothControl,
+    /// Only Left Control (`0x3B`) clean tap toggles mode (GitHub #106).
+    LeftControl,
+    /// Only Right Control (`0x3E`) clean tap toggles mode (GitHub #106).
+    RightControl,
     /// Disable internal mode-switch key (rely on macOS input source switcher only).
     None,
 }
@@ -208,7 +214,7 @@ pub struct ChimeConfig {
     /// Number of candidates displayed per page (`3..=9`).
     #[serde(default = "default_page_size")]
     pub page_size: usize,
-    /// Candidate font size in points (`13..=28`, default `15`, GitHub #28).
+    /// Candidate font size in points (`13..=48`, default `15`, GitHub #28 / #97).
     #[serde(default = "default_candidate_font_size")]
     pub candidate_font_size: u32,
     /// Candidate window layout orientation.
@@ -338,7 +344,7 @@ impl ChimeConfig {
     pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
         let mut cfg: Self = toml::from_str(raw)?;
         cfg.page_size = cfg.page_size.clamp(3, 9);
-        cfg.candidate_font_size = cfg.candidate_font_size.clamp(13, 28);
+        cfg.candidate_font_size = cfg.candidate_font_size.clamp(13, 48);
         cfg.network_proxy = cfg.network_proxy.trim().to_string();
         cfg.tier2_margin_threshold = cfg.tier2_margin_threshold.clamp(0.5, 10.0);
         cfg.tier2_alpha = cfg.tier2_alpha.clamp(0.0, 1.0);
@@ -376,7 +382,7 @@ impl ChimeConfig {
         }
         let mut clean = self.clone();
         clean.page_size = clean.page_size.clamp(3, 9);
-        clean.candidate_font_size = clean.candidate_font_size.clamp(13, 28);
+        clean.candidate_font_size = clean.candidate_font_size.clamp(13, 48);
         clean.network_proxy = clean.network_proxy.trim().to_string();
         clean.tier2_margin_threshold = clean.tier2_margin_threshold.clamp(0.5, 10.0);
         clean.tier2_alpha = clean.tier2_alpha.clamp(0.0, 1.0);
@@ -475,6 +481,40 @@ output_style = "unknown_mode"
 "#,
         )?;
         assert_eq!(voice_fallback.voice.output_style, "light_clean");
+
+        // GitHub #97 + #106: candidate font size up to 48 pt and Control English toggle keys.
+        let large_and_ctrl = ChimeConfig::from_toml_str(
+            r#"
+english_toggle_key = "left_control"
+candidate_font_size = 40
+"#,
+        )?;
+        assert_eq!(
+            large_and_ctrl.english_toggle_key,
+            EnglishToggleKey::LeftControl
+        );
+        assert_eq!(large_and_ctrl.candidate_font_size, 40);
+
+        let over_max = ChimeConfig::from_toml_str(
+            r#"
+english_toggle_key = "both_control"
+candidate_font_size = 99
+"#,
+        )?;
+        assert_eq!(over_max.english_toggle_key, EnglishToggleKey::BothControl);
+        assert_eq!(over_max.candidate_font_size, 48);
+
+        let right_ctrl = ChimeConfig::from_toml_str(
+            r#"
+english_toggle_key = "right_control"
+candidate_font_size = 8
+"#,
+        )?;
+        assert_eq!(
+            right_ctrl.english_toggle_key,
+            EnglishToggleKey::RightControl
+        );
+        assert_eq!(right_ctrl.candidate_font_size, 13);
         Ok(())
     }
 }

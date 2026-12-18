@@ -344,15 +344,21 @@ public final class CandidatePanel: NSPanel {
 
         refreshChromeColors()
         rootStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let fontSize = CGFloat(max(13, min(28, response.candidate_font_size)))
+        let fontSize = CGFloat(max(13, min(48, response.candidate_font_size)))
         let lockedCellHeight = ceil(fontSize * 1.48) + 8.0
+        let activeScreenWidth = Self.screen(for: caretRect.origin)?.visibleFrame.width ?? 1440.0
 
         if candidates.isEmpty && !response.ghost_text.isEmpty {
             rootStack.addArrangedSubview(
                 buildGhostCompletionPill(ghostText: response.ghost_text, fontSize: fontSize, cellHeight: lockedCellHeight)
             )
         } else if response.grid_expanded {
-            buildExpandedGrid(response: response, fontSize: fontSize, cellHeight: lockedCellHeight)
+            buildExpandedGrid(
+                response: response,
+                fontSize: fontSize,
+                cellHeight: lockedCellHeight,
+                maxScreenWidth: activeScreenWidth
+            )
         } else {
             buildCompactBar(response: response, fontSize: fontSize, cellHeight: lockedCellHeight)
         }
@@ -525,14 +531,19 @@ public final class CandidatePanel: NSPanel {
 
     // MARK: - 3. Doubao-style 5x5 Expanded Grid
 
-    private func buildExpandedGrid(response: ChimeResponse, fontSize: CGFloat, cellHeight: CGFloat) {
+    private func buildExpandedGrid(
+        response: ChimeResponse,
+        fontSize: CGFloat,
+        cellHeight: CGFloat,
+        maxScreenWidth: CGFloat
+    ) {
         let header = NSStackView()
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 8
 
         let preeditLabel = NSTextField(labelWithString: response.preedit_text)
-        preeditLabel.font = NSFont.monospacedSystemFont(ofSize: min(16, max(12, fontSize - 3)), weight: .medium)
+        preeditLabel.font = NSFont.monospacedSystemFont(ofSize: min(24, max(12, fontSize - 3)), weight: .medium)
         preeditLabel.textColor = theme.secondaryText
         header.addArrangedSubview(preeditLabel)
 
@@ -577,7 +588,11 @@ public final class CandidatePanel: NSPanel {
         let candidates = response.candidates
         let activeRow = response.highlighted_index / 5
         let totalRows = (candidates.count + 4) / 5
-        let gridCellMinWidth = max(96.0, ceil(fontSize * 6.0))
+        // Cap per-cell width to the active monitor's visible width so 32–48 pt fonts on laptop
+        // or split screens never overflow off-screen (GitHub #97).
+        let maxGridInnerWidth = max(480.0, maxScreenWidth - 64.0)
+        let maxCellWidth = floor((maxGridInnerWidth - 24.0) / 5.0)
+        let gridCellMinWidth = min(max(96.0, ceil(fontSize * 6.0)), maxCellWidth)
 
         for r in 0..<min(5, totalRows) {
             let rowStack = NSStackView()
@@ -598,6 +613,7 @@ public final class CandidatePanel: NSPanel {
                         isSelected: isSelected,
                         fontSize: fontSize,
                         fixedWidth: gridCellMinWidth,
+                        maxWidth: maxCellWidth,
                         fixedHeight: cellHeight
                     )
                     rowStack.addArrangedSubview(cell)
@@ -624,6 +640,7 @@ public final class CandidatePanel: NSPanel {
         isSelected: Bool,
         fontSize: CGFloat,
         fixedWidth: CGFloat?,
+        maxWidth: CGFloat? = nil,
         fixedHeight: CGFloat
     ) -> NSView {
         let baseBg = isSelected ? theme.selectedBackground : theme.normalBackground
@@ -662,6 +679,9 @@ public final class CandidatePanel: NSPanel {
         ]
         if let fixedWidth {
             constraints.append(container.widthAnchor.constraint(greaterThanOrEqualToConstant: fixedWidth))
+        }
+        if let maxWidth {
+            constraints.append(container.widthAnchor.constraint(lessThanOrEqualToConstant: maxWidth))
         }
         NSLayoutConstraint.activate(constraints)
         return container

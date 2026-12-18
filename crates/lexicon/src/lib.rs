@@ -37,9 +37,9 @@ pub use crate::{
     },
     user_store::{
         ConsolidatedEntity, ENTITY_CONSOLIDATION_INTERVAL_SECS, ENTITY_CONSOLIDATION_VERSION,
-        EntityConsolidationReport, TypingSample, UserHabit, UserStore, UserSyncAppAffinity,
-        UserSyncBigram, UserSyncHabit, UserSyncImportReport, UserSyncNegativeFeedback,
-        UserSyncSnapshot,
+        EntityConsolidationReport, PersonalCandidateAuthority, TypingSample, UserHabit, UserStore,
+        UserSyncAppAffinity, UserSyncBigram, UserSyncHabit, UserSyncImportReport,
+        UserSyncNegativeFeedback, UserSyncSnapshot,
     },
 };
 
@@ -194,6 +194,7 @@ impl<'a> std::borrow::Borrow<dyn TripleKeyRef + 'a> for TripleKey {
 #[derive(Debug, Default)]
 pub struct Lexicon {
     pub(crate) compiled_layers: Vec<CompiledDict>,
+    pub(crate) compiled_layer_is_user: Vec<bool>,
     pub(crate) exact_map: HashMap<SmallVec<[SyllableId; 4]>, Vec<WordEntry>>,
     /// Proper prefixes of keys in `exact_map` for O(1) [`Self::has_longer_pinyin_prefix`].
     pub(crate) exact_prefixes: std::collections::HashSet<SmallVec<[SyllableId; 4]>>,
@@ -237,12 +238,171 @@ impl Lexicon {
     pub fn mount_compiled_mmap(&mut self, path: &Path) -> Result<(), LexiconError> {
         let dict = CompiledDict::open_mmap(path)?;
         self.compiled_layers.insert(0, dict);
+        self.compiled_layer_is_user.insert(0, false);
+        Ok(())
+    }
+
+    /// Mounts a user-imported `.imedict` dictionary layer (e.g. `dicts/chime-contacts.imedict`)
+    /// at highest static priority so its custom vocabulary receives personal-authority protection
+    /// during Route A neural beam merging (GitHub #100/#63/#31).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LexiconError`] if the file cannot be mapped or fails validation.
+    pub fn mount_user_compiled_mmap(&mut self, path: &Path) -> Result<(), LexiconError> {
+        let dict = CompiledDict::open_mmap(path)?;
+        self.compiled_layers.insert(0, dict);
+        self.compiled_layer_is_user.insert(0, true);
         Ok(())
     }
 
     /// Mounts an already-validated [`CompiledDict`].
     pub fn mount_compiled_dict(&mut self, dict: CompiledDict) {
         self.compiled_layers.insert(0, dict);
+        self.compiled_layer_is_user.insert(0, false);
+    }
+
+    /// Mounts an already-validated user-imported [`CompiledDict`].
+    pub fn mount_user_compiled_dict(&mut self, dict: CompiledDict) {
+        self.compiled_layers.insert(0, dict);
+        self.compiled_layer_is_user.insert(0, true);
+    }
+
+    /// Returns `true` if at least one user-imported `.imedict` layer is mounted.
+    #[must_use]
+    pub fn has_user_dicts(&self) -> bool {
+        self.compiled_layer_is_user.iter().any(|&flag| flag)
+    }
+
+    /// Returns `true` when `surface` is present in any mounted user-imported `.imedict` layer
+    /// for `raw_lower` (matching exact Full Pinyin, Shuangpin, or initial-skeleton Jianpin such
+    /// as `xjw -> 肖军伟`, GitHub #100/#63/#31).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn is_user_dict_match(
+        &self,
+        raw_lower: &str,
+        surface: &str,
+        scheme: chime_phonetics::ShuangpinScheme,
+    ) -> bool {
+        if !self.has_user_dicts() || surface.is_empty() || raw_lower.len() < 2 {
+            return false;
+        }
+        let clean_raw: String = raw_lower
+            .bytes()
+            .filter(u8::is_ascii_alphabetic)
+            .map(|b| char::from(b.to_ascii_lowercase()))
+            .collect();
+        if clean_raw.len() < 2 {
+            return false;
+        }
+        let char_cnt = surface.chars().count();
+        let mut buf: Vec<WordEntry> = Vec::new();
+
+        // 1. Direct initial-skeleton / Jianpin check (e.g. `xjw -> 肖军伟`).
+        let check_skeleton = clean_raw.len() <= 8;
+        if check_skeleton {
+            for (layer, &is_user) in self
+                .compiled_layers
+                .iter()
+                .zip(self.compiled_layer_is_user.iter())
+            {
+                if !is_user {
+                    continue;
+                }
+                buf.clear();
+                layer.lookup_skeleton_into(&clean_raw, 16, &mut buf);
+                if buf.iter().any(|e| e.surface == surface) {
+                    return true;
+                }
+            }
+        }
+
+        // 2. Exact Shuangpin syllable-pair expansion check (e.g. Xiaohe `vhjufu -> 张聚夫`).
+        if scheme != chime_phonetics::ShuangpinScheme::Full && clean_raw.len() == char_cnt * 2 {
+            let bytes = clean_raw.as_bytes();
+            let mut combos: Vec<SmallVec<[SyllableId; 4]>> = vec![SmallVec::new()];
+            let mut valid = true;
+            let (pairs, _) = bytes.as_chunks::<2>();
+            for pair in pairs {
+                let expanded = chime_phonetics::expand_shuangpin_pair(scheme, pair[0], pair[1]);
+                if expanded.is_empty() {
+                    valid = false;
+                    break;
+                }
+                let mut next_combos = Vec::new();
+                for prefix in &combos {
+                    for &sid in &expanded {
+                        let mut c = prefix.clone();
+                        c.push(sid);
+                        next_combos.push(c);
+                        if next_combos.len() >= 16 {
+                            break;
+                        }
+                    }
+                    if next_combos.len() >= 16 {
+                        break;
+                    }
+                }
+                combos = next_combos;
+            }
+            if valid {
+                for (layer, &is_user) in self
+                    .compiled_layers
+                    .iter()
+                    .zip(self.compiled_layer_is_user.iter())
+                {
+                    if !is_user {
+                        continue;
+                    }
+                    for syls in &combos {
+                        buf.clear();
+                        layer.lookup_exact_into(syls, 16, &mut buf);
+                        if buf.iter().any(|e| e.surface == surface) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Canonical Pinyin & derived-skeleton fallback (covers Full Pinyin and custom
+        //    multi-syllable readings).
+        let empty_ov = HashMap::new();
+        if let Some(py_spaced) = crate::annotate_chinese_word(surface, &empty_ov) {
+            let syls: SmallVec<[SyllableId; 4]> = py_spaced
+                .split_whitespace()
+                .filter_map(lookup_syllable)
+                .collect();
+            let skel: String = syls
+                .iter()
+                .map(|&sid| extract_initial_head(canonical_syllable(sid)))
+                .collect();
+            for (layer, &is_user) in self
+                .compiled_layers
+                .iter()
+                .zip(self.compiled_layer_is_user.iter())
+            {
+                if !is_user {
+                    continue;
+                }
+                if syls.len() == char_cnt {
+                    buf.clear();
+                    layer.lookup_exact_into(&syls, 16, &mut buf);
+                    if buf.iter().any(|e| e.surface == surface) {
+                        return true;
+                    }
+                }
+                if skel.len() >= 2 {
+                    buf.clear();
+                    layer.lookup_skeleton_into(&skel, 16, &mut buf);
+                    if buf.iter().any(|e| e.surface == surface) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Inserts a Mandarin word entry under its normalized space-separated Pinyin reading.

@@ -129,9 +129,10 @@ pub struct UserSyncImportReport {
 }
 
 /// Schema/algorithm version for automatic silent migration of `consolidated_entities`
-/// (`clade:RFC-119`: v2 adds lexicon Shannon-surprisal filtering so everyday high-frequency prose
-/// words never consume personal entity slots).
-pub const ENTITY_CONSOLIDATION_VERSION: u32 = 2;
+/// (`clade:RFC-119`: v2 adds lexicon Shannon-surprisal filtering; v3 preserves OOV personal names
+/// with repeated habits or explicit negative feedback even when their individual characters are
+/// common, fixing GitHub #100).
+pub const ENTITY_CONSOLIDATION_VERSION: u32 = 3;
 
 /// Default cadence (24 hours) for automatic daily local proper-noun consolidation.
 pub const ENTITY_CONSOLIDATION_INTERVAL_SECS: u64 = 86_400;
@@ -254,6 +255,25 @@ impl Default for UserStore {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Personal authority metadata for a `(reading, surface)` candidate used during Route A merge
+/// to protect high-frequency personal habits, explicit negative-feedback preferences, and
+/// consolidated personal entities from being overridden by generic LM priors (GitHub #100/#63/#31).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PersonalCandidateAuthority {
+    /// Total committed count for `(reading, surface)` in `user_habits`.
+    pub commit_count: u64,
+    /// Time-decayed habit weight for `(reading, surface)`.
+    pub decayed_weight: f32,
+    /// Total explicit negative-feedback preference count where `surface` was chosen over a rival.
+    pub neg_pref_count: u32,
+    /// Total explicit negative-feedback rejection count where `surface` was rejected for a rival.
+    pub neg_rej_count: u32,
+    /// Whether `surface` is indexed in the user's runtime custom-phrase trie for `reading`.
+    pub is_custom_phrase: bool,
+    /// Whether `surface` is an active (non-suppressed) consolidated personal entity.
+    pub is_consolidated: bool,
 }
 
 impl UserStore {
@@ -1042,6 +1062,43 @@ impl UserStore {
             }
         }
         None
+    }
+
+    /// Returns personal authority signals for `(reading, surface)` at `now_secs` so Route A merge
+    /// can protect confirmed personal names, explicit corrections, and custom phrases.
+    #[must_use]
+    pub fn candidate_authority(
+        &self,
+        reading: &str,
+        surface: &str,
+        now_secs: u64,
+    ) -> PersonalCandidateAuthority {
+        let mut auth = PersonalCandidateAuthority::default();
+        if let Some(habit) = self.habits.get(&(reading, surface) as &dyn PairKeyRef) {
+            auth.commit_count = habit.commit_count;
+            auth.decayed_weight =
+                Self::decay_weight(habit.weight, habit.last_used_epoch_secs, now_secs);
+        }
+        if let Some(entries) = self.negative_overrides.get(reading) {
+            for (rej, pref, count) in entries {
+                if !(rej.chars().count() <= 1 && pref.chars().count() <= 1) {
+                    if surface == pref {
+                        auth.neg_pref_count = auth.neg_pref_count.saturating_add(*count);
+                    } else if surface == rej {
+                        auth.neg_rej_count = auth.neg_rej_count.saturating_add(*count);
+                    }
+                }
+            }
+        }
+        auth.is_custom_phrase = self
+            .lookup_custom_phrases(reading)
+            .iter()
+            .any(|(s, _)| s == surface);
+        auth.is_consolidated = self
+            .consolidated_entities
+            .iter()
+            .any(|e| !e.suppressed && e.canonical == surface);
+        auth
     }
 
     /// Computes the dynamic score delta for `(reading, surface)` in `app_bundle_id` at `now_secs`.
@@ -2142,9 +2199,20 @@ impl UserStore {
             }
             // Information-theoretic Shannon surprisal filter when `core.imedict` is available:
             // reject everyday high-frequency CJK/English prose (`可以`, `然后`, `如果`, `现在`)
-            // unless explicitly targeted by a manual repair.
+            // unless explicitly targeted by a manual repair or negative-feedback preference.
+            // OOV CJK personal names made of common characters (e.g. `张聚夫`, `王晓峰`, `邱睿欣`)
+            // are preserved whenever backed by explicit negative feedback or repeated habit commits
+            // (`evidence_count >= 3`, GitHub #100).
+            let explicitly_preferred = acc.repair_hits > 0 || acc.neg_pref_hits > 0;
+            let repeated_oov_habit = (acc.source_mask & SRC_HABIT) != 0 && acc.evidence_count >= 3;
             let surprisal_boost = if let Some(lex) = lexicon {
-                let Some(s) = lexicon_entity_surprisal(lex, surf, kind, acc.repair_hits > 0) else {
+                let Some(s) = lexicon_entity_surprisal(
+                    lex,
+                    surf,
+                    kind,
+                    explicitly_preferred,
+                    repeated_oov_habit,
+                ) else {
                     filtered_noise += 1;
                     continue;
                 };
@@ -3053,7 +3121,8 @@ fn lexicon_entity_surprisal(
     lexicon: &crate::Lexicon,
     surface: &str,
     kind: &str,
-    was_repaired: bool,
+    explicitly_preferred: bool,
+    repeated_oov_habit: bool,
 ) -> Option<f32> {
     if kind != "cjk" {
         if surface.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -3099,14 +3168,15 @@ fn lexicon_entity_surprisal(
             3 => -5.10,
             _ => -5.50,
         };
-        if !was_repaired && lp >= threshold {
+        if !explicitly_preferred && lp >= threshold {
             return None;
         }
         Some(((-lp) * 0.45).clamp(1.8, 4.2))
     } else {
-        // OOV CJK phrase (e.g. `瘦金体`, `程序君`, `屏显`, `第一性原理`): reject only if
-        // every single character is ultra-frequent and not explicitly repaired.
-        if !was_repaired && char_cnt <= 3 {
+        // OOV CJK phrase (e.g. `瘦金体`, `程序君`, `张聚夫`, `王晓峰`): reject common-char
+        // combinations ONLY when they lack both explicit repair/negative-feedback preference AND
+        // repeated user commitment (`evidence_count >= 3`).
+        if !explicitly_preferred && !repeated_oov_habit && char_cnt <= 3 {
             let mut min_char_lp = f32::INFINITY;
             let mut buf = [0u8; 4];
             for ch in surface.chars() {
@@ -3576,5 +3646,62 @@ mod tests {
         );
         assert!(store.delete_personal_confusion("哭得"));
         assert!(store.personal_confusions().is_empty());
+    }
+
+    #[test]
+    fn issue100_consolidate_preserves_common_char_oov_personal_names() {
+        let mut lex = crate::Lexicon::with_builtin_seed();
+        // Make individual characters of `张聚夫` and `王晓峰` ultra-frequent (`>= -5.45`)
+        // while the 3-char personal names themselves are OOV in the base lexicon.
+        for (surf, py) in [
+            ("张", "zhang"),
+            ("聚", "ju"),
+            ("夫", "fu"),
+            ("王", "wang"),
+            ("晓", "xiao"),
+            ("峰", "feng"),
+            ("可", "ke"),
+            ("以", "yi"),
+        ] {
+            lex.insert_pinyin_word(surf, py, -3.5, false);
+        }
+        // Everyday 2-char word already in core lexicon should still be filtered.
+        lex.insert_pinyin_word("可以", "ke yi", -2.5, false);
+
+        let mut store = UserStore::new();
+        let now = 1_700_100_000;
+        // Repeated commits of common-char OOV personal name `王晓峰` (no repair_hits).
+        for i in 0..5 {
+            store.record_commit("whxnfg", "王晓峰", "com.tencent.xinWeChat", now + i);
+        }
+        // Negative-feedback + habit for `张聚夫`.
+        for i in 0..4 {
+            store.record_commit("vhjufu", "张聚夫", "com.tencent.xinWeChat", now + i);
+        }
+        store.record_negative_feedback("vhjufu", "长居府", "张聚夫");
+        // Everyday prose word should remain filtered out.
+        for i in 0..10 {
+            store.record_commit("keyi", "可以", "com.apple.Notes", now + i);
+        }
+
+        let rep = store.consolidate_entities_with_lexicon(Some(&lex), now + 100, true);
+        assert!(rep.ran);
+        let names: Vec<&str> = store
+            .consolidated_entities()
+            .iter()
+            .map(|e| e.canonical.as_str())
+            .collect();
+        assert!(
+            names.contains(&"张聚夫"),
+            "negative-feedback OOV name must survive consolidation: {names:?}"
+        );
+        assert!(
+            names.contains(&"王晓峰"),
+            "repeated-habit OOV name must survive consolidation: {names:?}"
+        );
+        assert!(
+            !names.contains(&"可以"),
+            "everyday high-freq prose word must still be filtered: {names:?}"
+        );
     }
 }

@@ -179,6 +179,9 @@ struct ChimeSettingsView: View {
                     Text("Shift（左 / 右 Shift 均可，默认推荐）").tag("both_shift")
                     Text("仅左 Shift").tag("left_shift")
                     Text("仅右 Shift").tag("right_shift")
+                    Text("Control（左 / 右 Control 均可）").tag("both_control")
+                    Text("仅左 Control").tag("left_control")
+                    Text("仅右 Control").tag("right_control")
                     Text("Caps Lock 大写锁定键").tag("caps_lock")
                     Text("关闭内部快捷键（仅使用系统切换键）").tag("none")
                 }
@@ -351,64 +354,74 @@ struct ChimeSettingsView: View {
                         }
                     }
 
-                    // Live miniature preview of the selected candidate bar palette.
+                    // Live miniature preview of the selected candidate bar palette & font size.
                     let activePalette = CandidateThemePalette.resolve(config.candidate_theme)
-                    let previewFont = CGFloat(min(22, max(13, config.candidate_font_size)))
+                    let previewFont = CGFloat(min(48, max(13, config.candidate_font_size)))
                     let previewItems = ["清风", "轻风", "清丰", "青峰", "晴风"]
-                    HStack(spacing: 6) {
-                        ForEach(Array(previewItems.enumerated()), id: \.offset) { idx, word in
-                            HStack(spacing: 3) {
-                                Text("\(idx + 1).")
-                                    .font(.system(size: max(11, round(previewFont * 0.82)), weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.selectedIndexText : activePalette.secondaryText))
-                                Text(word)
-                                    .font(.system(size: previewFont, weight: idx == 0 ? .semibold : .regular))
-                                    .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.selectedPrimaryText : activePalette.primaryText))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(previewItems.enumerated()), id: \.offset) { idx, word in
+                                HStack(spacing: 3) {
+                                    Text("\(idx + 1).")
+                                        .font(.system(size: max(11, round(previewFont * 0.82)), weight: .medium, design: .monospaced))
+                                        .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.selectedIndexText : activePalette.secondaryText))
+                                    Text(word)
+                                        .font(.system(size: previewFont, weight: idx == 0 ? .semibold : .regular))
+                                        .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.selectedPrimaryText : activePalette.primaryText))
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(Color(nsColor: idx == 0 ? activePalette.selectedBackground : activePalette.normalBackground))
+                                )
                             }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(Color(nsColor: idx == 0 ? activePalette.selectedBackground : activePalette.normalBackground))
-                            )
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(
+                                    (activePalette == .system || activePalette == .appleNative)
+                                        ? Color(nsColor: .windowBackgroundColor).opacity(0.92)
+                                        : Color(nsColor: activePalette.panelTint)
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(Color(nsColor: activePalette.borderColor), lineWidth: 0.75)
+                        )
+                        .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
+                        .padding(.vertical, 2)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(
-                                (activePalette == .system || activePalette == .appleNative)
-                                    ? Color(nsColor: .windowBackgroundColor).opacity(0.92)
-                                    : Color(nsColor: activePalette.panelTint)
-                            )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .stroke(Color(nsColor: activePalette.borderColor), lineWidth: 0.75)
-                    )
-                    .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
-                    .padding(.top, 2)
                 }
 
                 Picker("候选栏排列方向", selection: $config.candidate_layout) {
-                    Text("横排单行（按下键 ↓ 可展开 5×5 面板）").tag("horizontal")
+                    Text("横排单行（按 ↓ 或翻页键可展开 5×5 面板）").tag("horizontal")
                     Text("竖排列表").tag("vertical")
                 }
                 Stepper("每页候选词数量：\(config.page_size) 个", value: $config.page_size, in: 3...9)
-                HStack(spacing: 12) {
-                    Picker("候选词字号预设", selection: $config.candidate_font_size) {
-                        Text("紧凑 (14 pt)").tag(14)
-                        Text("标准 (15 pt，默认)").tag(15)
-                        Text("舒适 (17 pt)").tag(17)
-                        Text("大号 (19 pt)").tag(19)
-                        Text("特大 (22 pt)").tag(22)
-                        Text("超大 (24 pt)").tag(24)
-                        Text("巨幕 (28 pt)").tag(28)
+                Picker("候选词字号预设", selection: $config.candidate_font_size) {
+                    Text("紧凑 (14 pt)").tag(14)
+                    Text("标准 (15 pt，默认)").tag(15)
+                    Text("舒适 (17 pt)").tag(17)
+                    Text("大号 (19 pt)").tag(19)
+                    Text("特大 (22 pt)").tag(22)
+                    Text("超大 (24 pt)").tag(24)
+                    Text("巨幕 (28 pt)").tag(28)
+                    Text("大屏 (32 pt)").tag(32)
+                    Text("特大屏 (36 pt)").tag(36)
+                    Text("超巨幕 (40 pt)").tag(40)
+                    Text("极大 (48 pt)").tag(48)
+                    if ![14, 15, 17, 19, 22, 24, 28, 32, 36, 40, 48].contains(config.candidate_font_size) {
+                        Text("自定义 (\(config.candidate_font_size) pt)").tag(config.candidate_font_size)
                     }
-                    Stepper("\(config.candidate_font_size) pt", value: $config.candidate_font_size, in: 13...28)
-                        .fixedSize()
                 }
+                Stepper(
+                    "精确候选词字号：\(config.candidate_font_size) pt（13–48 pt）",
+                    value: $config.candidate_font_size,
+                    in: 13...48
+                )
             }
         }
         .formStyle(.grouped)
