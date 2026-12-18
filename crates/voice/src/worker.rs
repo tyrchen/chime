@@ -130,10 +130,11 @@ fn snapshot_pass2_decisions() -> serde_json::Value {
         "other": PASS2_DECISIONS.other.load(Ordering::Relaxed),
     })
 }
-/// Target frame period between incremental streaming preview decodes on short utterances (`< 6 s`,
-/// ~7 FPS smooth live text; lock-free `PreviewCancel` aborts immediately on `Fn` key-up).
-const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(140);
-/// Target frame period between previews on medium utterances (`6 s .. 12 s`).
+/// Target frame period between incremental streaming preview decodes on short utterances (`< 8 s`,
+/// ~7.5 FPS smooth live text + warm `stream_cache` tail; lock-free `PreviewCancel` aborts
+/// immediately on `Fn` key-up).
+const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(130);
+/// Target frame period between previews on medium utterances (`8 s .. 12 s`).
 const STREAM_PREVIEW_INTERVAL_MEDIUM: Duration = Duration::from_millis(220);
 /// Target frame period between previews on long utterances (`12 s .. 20 s`).
 const STREAM_PREVIEW_INTERVAL_LONG: Duration = Duration::from_millis(360);
@@ -147,7 +148,7 @@ const fn effective_preview_interval(active_pcm_samples: usize) -> Duration {
         STREAM_PREVIEW_INTERVAL_VERY_LONG
     } else if active_pcm_samples >= SAMPLE_RATE * 12 {
         STREAM_PREVIEW_INTERVAL_LONG
-    } else if active_pcm_samples >= SAMPLE_RATE * 6 {
+    } else if active_pcm_samples >= SAMPLE_RATE * 8 {
         STREAM_PREVIEW_INTERVAL_MEDIUM
     } else {
         STREAM_PREVIEW_INTERVAL
@@ -163,7 +164,7 @@ const STREAM_MIN_NEW_SAMPLES: usize = (SAMPLE_RATE * 12) / 100;
 const fn effective_min_new_samples(active_pcm_samples: usize) -> usize {
     if active_pcm_samples >= SAMPLE_RATE * 12 {
         (SAMPLE_RATE * 32) / 100
-    } else if active_pcm_samples >= SAMPLE_RATE * 6 {
+    } else if active_pcm_samples >= SAMPLE_RATE * 8 {
         (SAMPLE_RATE * 20) / 100
     } else {
         STREAM_MIN_NEW_SAMPLES
@@ -177,10 +178,17 @@ const STREAM_SILENCE_SETTLE_SAMPLES: usize = (SAMPLE_RATE * 25) / 100;
 /// up after a silence pause.
 const STREAM_SPEECH_WAKE_SAMPLES: usize = (SAMPLE_RATE * 4) / 100;
 
-/// Computes the post-preview idle breather targeting `<= 50%` GPU duty cycle on heavy long-speech
-/// previews while keeping short `< 45 ms` previews responsive (GitHub #101).
-fn preview_gpu_cooldown(preview_elapsed: Duration) -> Duration {
-    preview_elapsed.clamp(Duration::from_millis(45), Duration::from_millis(480))
+/// Computes the post-preview idle breather:
+/// - Short utterances (`< 8 s`) keep a crisp `35 ms` floor so live previews stay responsive and
+///   `StreamCache` stays warm for `fn_up` even when another GPU workload is running concurrently.
+/// - Long utterances (`>= 8 s`) enforce a `<= 50%` GPU duty-cycle breather (`60..=480 ms`) so
+///   160-token KV prefills never pin Metal continuously (GitHub #101).
+fn preview_gpu_cooldown(active_pcm_samples: usize, preview_elapsed: Duration) -> Duration {
+    if active_pcm_samples < SAMPLE_RATE * 8 {
+        Duration::from_millis(35)
+    } else {
+        preview_elapsed.clamp(Duration::from_millis(60), Duration::from_millis(480))
+    }
 }
 
 /// Decides whether streaming preview should run given the current active audio length, trailing
@@ -2665,6 +2673,7 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
                         // `Fn` key-up `Flush` (GitHub #101).
                         let finished_at = Instant::now();
                         let cooldown = preview_gpu_cooldown(
+                            utt.active_pcm.len(),
                             finished_at.saturating_duration_since(preview_started_at),
                         );
                         utt.next_preview_not_before =
@@ -3564,6 +3573,10 @@ mod tests {
             STREAM_PREVIEW_INTERVAL
         );
         assert_eq!(
+            effective_preview_interval(SAMPLE_RATE * 6),
+            STREAM_PREVIEW_INTERVAL
+        );
+        assert_eq!(
             effective_preview_interval(SAMPLE_RATE * 8),
             STREAM_PREVIEW_INTERVAL_MEDIUM
         );
@@ -3579,16 +3592,22 @@ mod tests {
             effective_min_new_samples(SAMPLE_RATE * 15)
                 > effective_min_new_samples(SAMPLE_RATE * 2)
         );
+        // Short utterances (< 8s) keep a fixed 35ms floor even when GPU is contended.
         assert_eq!(
-            preview_gpu_cooldown(Duration::from_millis(20)),
-            Duration::from_millis(45)
+            preview_gpu_cooldown(SAMPLE_RATE * 5, Duration::from_millis(240)),
+            Duration::from_millis(35)
+        );
+        // Long utterances (>= 8s) cap GPU duty cycle cleanly.
+        assert_eq!(
+            preview_gpu_cooldown(SAMPLE_RATE * 10, Duration::from_millis(20)),
+            Duration::from_millis(60)
         );
         assert_eq!(
-            preview_gpu_cooldown(Duration::from_millis(240)),
+            preview_gpu_cooldown(SAMPLE_RATE * 10, Duration::from_millis(240)),
             Duration::from_millis(240)
         );
         assert_eq!(
-            preview_gpu_cooldown(Duration::from_millis(900)),
+            preview_gpu_cooldown(SAMPLE_RATE * 10, Duration::from_millis(900)),
             Duration::from_millis(480)
         );
     }
