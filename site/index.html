@@ -151,7 +151,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.41.1 · 全栈零 MLX 原生 Metal 3.1 + 三阶段正交语音管线 + 端侧夜间自进化飞轮）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.42.0 · 全栈零 MLX 原生 Metal 3.1 + 个人词保底 + 长语音节能与蓝牙恢复 + 端侧夜间自进化飞轮）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -243,7 +243,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.36.0–v0.41.1</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 端侧夜间自进化 <code>BI-12L</code> Micro-LoRA + 三阶段正交语音管线 + <code>Rewrite-LoRA v16</code> + Tier-2 · 0 C++ 依赖）</strong></td>
+                <td><code>v0.36.0–v0.42.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 个人词/词典保底 + 端侧夜间自进化 <code>BI-12L</code> Micro-LoRA + 三阶段正交语音管线 + <code>Rewrite-LoRA v16</code> + Tier-2 · 0 C++ 依赖）</strong></td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
                 <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
@@ -258,9 +258,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.41.1 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
+                <th>v0.42.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.41.1 全栈零 MLX Metal 3.1</th>
+                <th class="num">v0.42.0 全栈零 MLX Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -408,13 +408,21 @@
                 <td class="num"><strong>5,686 开发者术语</strong></td>
                 <td class="num"><strong>短句 ~105 ms · &lt;650 ms 收敛</strong></td>
               </tr>
-              <tr class="highlight">
+              <tr>
                 <td><code>v0.41.1</code> · <strong>语音管线纯减法三阶段正交重构（<code>-2,090</code> 行）+ <code>chime replay-gate</code> 四维门禁</strong></td>
                 <td class="num"><strong>-2,090 行代码</strong></td>
                 <td class="num"><strong>100 条门禁 100/100</strong></td>
                 <td class="num"><strong>反误伤 0.00% (0/27)</strong></td>
                 <td class="num"><strong>挖掘 100% (36/36)</strong></td>
                 <td class="num"><strong>实声 P50 108 ms · 长句 P95 192 ms</strong></td>
+              </tr>
+              <tr class="highlight">
+                <td><code>v0.42.0</code> · <strong>尾静音 0% GPU 休眠 + 长语音占空比节流 + 蓝牙 HFP/SCO 耳麦自恢复 + IMK 兼容加固</strong></td>
+                <td class="num"><strong>0 额外权重</strong></td>
+                <td class="num"><strong>100 条门禁 100/100</strong></td>
+                <td class="num"><strong>反误伤 0.00% (0/27)</strong></td>
+                <td class="num"><strong>尾静音预览 0% GPU</strong></td>
+                <td class="num"><strong>短句 35 ms 极速 · 长句 &lt;=50% 占空比</strong></td>
               </tr>
             </tbody>
           </table>
@@ -605,8 +613,25 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.41.1</span>
+                <span class="release-tag">v0.42.0</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-19</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.42.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>Apple Notes/DOIT 兼容加固、个人词保底防闪烁、蓝牙耳麦与长语音节能、48 pt 大屏与 Control 切换</h3>
+            <ul class="release-list">
+              <li><strong>宿主 IMK 兼容加固与零隐私诊断反馈（<code>#105</code>）</strong>：严格按文档真实长度夹紧 <code>attributedSubstring</code>、全链路 <code>ChimeSafeIMK</code> 异常隔离与 TSM <code>NSAttributedString</code> 预编辑载荷，解决 Apple Notes、DOIT 等沙盒应用偶发无法输入中文的问题；菜单栏与偏好设置新增一键复制诊断信息与 GitHub 反馈入口。</li>
+              <li><strong>高频人名 / 自定义词典 / 简拼「一闪即消失」根治（<code>#100</code>、<code>#63</code>、<code>#31</code>）</strong>：<code>consolidated_entities</code> 静默升级 <code>v3</code> 不再过滤常用字 3 字 OOV 人名；为 <code>dicts/*.imedict</code> 打标并在 Route A 合并中保护显式负反馈纠偏、高频习惯词与自定义词典简拼（如 <code>xjw → 肖军伟</code>）及短同音词（如 <code>mgnq → 蒙牛</code>）。</li>
+              <li><strong>长语音 / 静音按住 GPU 节能 &amp; 外接蓝牙耳麦恢复（<code>#101</code>、<code>#102</code>）</strong>：尾静音停说后流式预览 0% GPU 休眠，8 秒以上长语音按 <code>&lt;=50%</code> 占空比动态冷却（8 秒内短句保持 35 ms 极速响应），失败预润色不再循环重试；新增 <code>.AVAudioEngineConfigurationChange</code> 路由监听、瞬态重试与 750 ms 零帧看门狗，修复韶音等蓝牙耳麦语音输入中断。</li>
+              <li><strong>大屏 48 pt 字号、Control 键中英切换与翻页展开 5×5 面板（<code>#98</code>、<code>#97</code>、<code>#106</code>、<code>#80</code>）</strong>：修复字号预设表单错位并将字号上限放宽至 <code>48 pt</code>（5×5 网格自适应屏幕宽度防溢出）；新增左/右/双侧 <code>Control</code> 键轻触切换中英文；横排单行按翻页键自动展开 5×5 候选面板。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.41.1</span>
                 <span class="release-date">2026-12-14</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.41.1" target="_blank" rel="noopener">GitHub ↗</a>
