@@ -36,6 +36,7 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertTrue(cfg.fuzzy.ue_ve, "ue <-> ve should default ON for new installs")
         XCTAssertFalse(cfg.fuzzy.z_zh, "traditional fuzzy flags should default OFF for new installs")
         XCTAssertFalse(cfg.fuzzy.en_eng)
+        XCTAssertFalse(cfg.single_letter_shortcuts, "single-letter shortcuts are opt-in (#56)")
         XCTAssertEqual(cfg.candidate_theme, "system")
 
         // 2. Round-trip config mutation back into Rust (including v0.31.0 fields: 28pt font,
@@ -45,6 +46,7 @@ final class ReleaseContractTests: XCTestCase {
         cfg.page_size = 7
         cfg.network_proxy = "http://127.0.0.1:7890"
         cfg.date_time_shortcuts = false
+        cfg.single_letter_shortcuts = true
         cfg.voice.allow_clipboard_fallback = true
         cfg.voice.auto_unload_idle = true
         cfg.voice.idle_unload_minutes = 15
@@ -64,6 +66,7 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertEqual(cfg2.page_size, 7)
         XCTAssertEqual(cfg2.network_proxy, "http://127.0.0.1:7890")
         XCTAssertFalse(cfg2.date_time_shortcuts)
+        XCTAssertTrue(cfg2.single_letter_shortcuts)
         XCTAssertTrue(cfg2.voice.allow_clipboard_fallback)
         XCTAssertTrue(cfg2.voice.auto_unload_idle)
         XCTAssertEqual(cfg2.voice.idle_unload_minutes, 15)

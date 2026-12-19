@@ -82,6 +82,7 @@ fn bench_2_fuzzy_vs_8_fuzzy_latency() {
                 english_auto_correct: true,
                 now_epoch_secs: 1_700_000_000,
                 touch_hints: &[],
+                single_initial: false,
             };
             for len in 1..=q.len() {
                 let prefix = &q[..len];
