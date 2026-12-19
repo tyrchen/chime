@@ -172,6 +172,8 @@ struct ChimeSettingsView: View {
                     Text("自然码双拼").tag("ziranma")
                     Text("微软双拼").tag("microsoft")
                 }
+                Toggle("全拼单字母出字（单按 d / w / h 出常用字）", isOn: $config.single_letter_shortcuts)
+                    .help("仅全拼生效。候选按词库字频与你的选择排序；m / n 会优先出「吗 / 你」等常用字，而不是「呣 / 嗯」。")
             }
 
             Section("中英文切换习惯（对齐搜狗 / 豆包输入法）") {
