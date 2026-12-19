@@ -1249,3 +1249,134 @@ fn candidate_tones_demote_and_edit_preedit_raw_work_cleanly() {
     assert!(!demoted.toast_override.is_empty());
     assert!(!demoted.candidates.is_empty());
 }
+
+#[test]
+fn test_single_letter_shortcuts_resolve_lone_initials_only_when_enabled() {
+    let top = |engine: &mut ChimeEngine, sid, ch: u8| -> Vec<(String, MatchKind)> {
+        let resp = engine.process_key(sid, key(ch, 0), 200);
+        let out = resp
+            .candidates
+            .iter()
+            .map(|c| (c.text.clone(), c.kind))
+            .collect();
+        let _ = engine.process_key(sid, key(0x1b, 0x35), 200);
+        out
+    };
+
+    // Default (off): a lone `w` has no Chinese candidate and Space never commits `我` (GitHub #56).
+    let mut off = ChimeEngine::new(ChimeConfig::default());
+    let sid = off.create_session("com.apple.TextEdit");
+    assert!(top(&mut off, sid, b'w').iter().all(|(t, _)| t != "我"));
+
+    // On: the lexicon's own most frequent characters of that initial, as `Abbreviation`.
+    let on_cfg = ChimeConfig {
+        single_letter_shortcuts: true,
+        ..ChimeConfig::default()
+    };
+    let mut on = ChimeEngine::new(on_cfg.clone());
+    let sid = on.create_session("com.apple.TextEdit");
+    let w = top(&mut on, sid, b'w');
+    assert_eq!(w[0], ("我".to_string(), MatchKind::Abbreviation), "{w:?}");
+    let _ = on.process_key(sid, key(b'w', 0), 200);
+    assert_eq!(
+        on.process_key(sid, key(b' ', 0x31), 200).committed_text,
+        "我"
+    );
+    let _ = on.process_key(sid, key(b'd', 0), 200);
+    assert_eq!(
+        on.process_key(sid, key(b' ', 0x31), 200).committed_text,
+        "的"
+    );
+
+    // Several characters are offered, not just one.
+    let h: Vec<String> = top(&mut on, sid, b'h')
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert!(h.len() >= 4, "{h:?}");
+
+    // Complete syllables are never affected by the flag.
+    for keys in ["de", "wo"] {
+        let mut a = ChimeEngine::new(ChimeConfig::default());
+        let sa = a.create_session("com.apple.TextEdit");
+        let mut b = ChimeEngine::new(on_cfg.clone());
+        let sb = b.create_session("com.apple.TextEdit");
+        let (mut ra, mut rb) = (EngineResponse::default(), EngineResponse::default());
+        for ch in keys.bytes() {
+            ra = a.process_key(sa, key(ch, 0), 200);
+            rb = b.process_key(sb, key(ch, 0), 200);
+        }
+        assert_eq!(ra.candidates, rb.candidates, "{keys}");
+    }
+
+    // Shuangpin already resolves a trailing initial itself; the flag must change nothing there.
+    let sp = |enabled: bool| {
+        let cfg = ChimeConfig {
+            single_letter_shortcuts: enabled,
+            scheme: chime_phonetics::ShuangpinScheme::Xiaohe,
+            ..ChimeConfig::default()
+        };
+        let mut e = ChimeEngine::new(cfg);
+        let sid = e.create_session("com.apple.TextEdit");
+        e.process_key(sid, key(b'd', 0), 200).candidates
+    };
+    assert_eq!(sp(true), sp(false));
+}
+
+#[test]
+fn test_single_letter_shortcuts_learn_from_picks_via_the_regular_habit_pipeline() {
+    let cfg = ChimeConfig {
+        single_letter_shortcuts: true,
+        ..ChimeConfig::default()
+    };
+    let mut engine = ChimeEngine::new(cfg);
+    let sid = engine.create_session("com.apple.TextEdit");
+    let order = |engine: &mut ChimeEngine, now: u64| -> Vec<String> {
+        let resp = engine.process_key(sid, key(b'h', 0), now);
+        resp.candidates.iter().map(|c| c.text.clone()).collect()
+    };
+
+    let before = order(&mut engine, 1_000);
+    let slot = before
+        .iter()
+        .position(|t| t == "好")
+        .expect("好 is offered");
+    assert!(
+        slot > 0,
+        "好 must start behind the more frequent characters: {before:?}"
+    );
+    let digit = b'1' + u8::try_from(slot).unwrap();
+    let done = engine.process_key(sid, key(digit, 0x12), 1_000);
+    assert_eq!(done.committed_text, "好");
+
+    // The ordinary `(reading, surface)` habit boost promotes the picked character.
+    let after = order(&mut engine, 1_001);
+    assert_eq!(after[0], "好", "{after:?}");
+}
+
+#[test]
+fn test_single_letter_shortcuts_leave_no_trace_once_switched_off() {
+    let on_cfg = ChimeConfig {
+        single_letter_shortcuts: true,
+        ..ChimeConfig::default()
+    };
+    let mut engine = ChimeEngine::new(on_cfg);
+    let sid = engine.create_session("com.apple.TextEdit");
+    let _ = engine.process_key(sid, key(b'w', 0), 1_000);
+    assert_eq!(
+        engine
+            .process_key(sid, key(b' ', 0x31), 1_000)
+            .committed_text,
+        "我"
+    );
+
+    // Picks made while the feature was on must not keep committing `我` after it is switched off.
+    engine.update_config(ChimeConfig::default()).unwrap();
+    let off = engine.process_key(sid, key(b'w', 0), 1_001);
+    assert!(off.candidates.iter().all(|c| c.text != "我"), "{off:?}");
+    // (A space may be inserted between the preceding Chinese and the raw Latin letter.)
+    let committed = engine
+        .process_key(sid, key(b' ', 0x31), 1_001)
+        .committed_text;
+    assert_eq!(committed.trim(), "w");
+}

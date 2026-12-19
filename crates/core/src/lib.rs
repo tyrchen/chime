@@ -1955,6 +1955,7 @@ impl ChimeEngine {
             english_auto_correct: self.config.english_auto_correct,
             now_epoch_secs,
             touch_hints: &touch_hints_clone,
+            single_initial: self.config.single_letter_shortcuts,
         };
 
         let guided_decoder =
@@ -2486,6 +2487,7 @@ impl ChimeEngine {
             english_auto_correct: self.config.english_auto_correct,
             now_epoch_secs: 0,
             touch_hints: &[],
+            single_initial: self.config.single_letter_shortcuts,
         };
         self.decoder
             .decode(raw_input, &self.lexicon, &self.user_store, &ctx)
@@ -2898,6 +2900,7 @@ impl ChimeEngine {
             english_auto_correct: self.config.english_auto_correct,
             now_epoch_secs,
             touch_hints: &touch_hints_clone,
+            single_initial: self.config.single_letter_shortcuts,
         };
         #[cfg(feature = "neural-mlx")]
         let mut cands = self.decoder.decode_incremental(

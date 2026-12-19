@@ -66,6 +66,7 @@ pub struct Candidate {
 
 /// Request context supplied on every keystroke decode.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DecodeContext<'a> {
     /// Left surrounding text before the cursor (up to ~64 chars for prefix KV-cache / bigram).
     pub left_context: &'a str,
@@ -86,6 +87,20 @@ pub struct DecodeContext<'a> {
     /// Optional per-keystroke 2D touch-zone neighbor hints (`touch_hints.len() == raw_input.len()`
     /// when supplied by a mobile touchscreen keyboard; empty on hardware keyboards).
     pub touch_hints: &'a [TouchKeyHint],
+    /// Full Pinyin only: when the whole input is a single initial letter (`d`, `h`, `m`), resolve
+    /// it to the most frequent characters of that initial, exactly as Shuangpin already does for a
+    /// trailing initial (default `false`, GitHub #56).
+    pub single_initial: bool,
+}
+
+impl DecodeContext<'_> {
+    /// `true` when `lower` is a single Full Pinyin initial (`d`, `h`, `m`, ...): a bare consonant
+    /// that is not a syllable of its own.
+    fn is_lone_initial(&self, lower: &str) -> bool {
+        self.scheme == ShuangpinScheme::Full
+            && lower.len() == 1
+            && chime_phonetics::is_pinyin_initial(lower)
+    }
 }
 
 impl Default for DecodeContext<'_> {
@@ -100,6 +115,7 @@ impl Default for DecodeContext<'_> {
             english_auto_correct: true,
             now_epoch_secs: 0,
             touch_hints: &[],
+            single_initial: false,
         }
     }
 }
@@ -1040,8 +1056,17 @@ impl LatticeDecoder {
             false
         };
 
-        // Include custom user-coined full phrases from L1 Cedar trie!
-        for (surf, weight) in user_store.lookup_custom_phrases(&lower_all) {
+        // Include custom user-coined full phrases from L1 Cedar trie! Every commit is indexed
+        // there under its reading, so for a lone initial that would replay raw-letter commits and
+        // earlier picks as `Exact` candidates, outranking the lexicon (and surviving the
+        // `single_letter_shortcuts` switch being turned off). Lone initials are ranked through
+        // the habit boost on their `Abbreviation` edges instead.
+        let custom_phrases: &[(String, f32)] = if ctx.is_lone_initial(&lower_all) {
+            &[]
+        } else {
+            user_store.lookup_custom_phrases(&lower_all)
+        };
+        for (surf, weight) in custom_phrases {
             if !full_candidates.iter().any(|c| c.text == *surf) {
                 full_candidates.push(Candidate {
                     text: surf.clone(),
@@ -1655,6 +1680,12 @@ impl LatticeDecoder {
         let n = raw_input.len();
         let syl_edges = Self::build_syllable_spans(lower, ctx, full_is_canonical, start_from);
 
+        // A lone initial has no syllable of its own, so how often a surface was typed in this app
+        // under *any* reading says nothing about what this key means. Count only the key's own
+        // habits; otherwise per-app popularity saturates the habit boost for every common character
+        // and leaves plain word frequency to decide, drowning out explicit picks.
+        let lone_initial = ctx.single_initial && ctx.is_lone_initial(lower);
+        let habit_app_id = if lone_initial { "" } else { ctx.app_bundle_id };
         Self::populate_mandarin_edges(
             lower,
             &syl_edges,
@@ -1662,9 +1693,10 @@ impl LatticeDecoder {
             start_from,
             lexicon,
             user_store,
-            ctx.app_bundle_id,
+            habit_app_id,
             ctx.now_epoch_secs,
             is_dev_app,
+            lone_initial,
             edges,
         );
 
@@ -2053,6 +2085,21 @@ impl LatticeDecoder {
                 continue;
             }
 
+            // A lone consonant is not a syllable, so Full Pinyin yields nothing for it. When opted
+            // in, reuse the Shuangpin trailing-initial edge: every syllable of that
+            // initial becomes an `Abbreviation` edge, ranked by the lexicon's own word
+            // frequency and the user's habits.
+            if ctx.single_initial && ctx.is_lone_initial(lower) {
+                for id in chime_phonetics::syllables_for_initial(&lower[i..=i]) {
+                    spans[i].push((
+                        i + 1,
+                        id,
+                        chime_phonetics::shuangpin::initial_log_cost(1, 1),
+                        MatchKind::Abbreviation,
+                    ));
+                }
+            }
+
             let max_len = (n - i).min(7);
             for len in 1..=max_len {
                 let sub = &lower[i..i + len];
@@ -2344,6 +2391,7 @@ impl LatticeDecoder {
         app_bundle_id: &str,
         now_secs: u64,
         is_dev_app: bool,
+        lone_initial: bool,
         edges: &mut [Vec<LatticeEdge>],
     ) {
         type EdgeVisit = (usize, usize, SmallVec<[SyllableId; 16]>, f32, MatchKind);
@@ -2432,7 +2480,12 @@ impl LatticeDecoder {
                             app_bundle_id,
                             now_secs,
                         );
-                        if is_single_char {
+                        if is_single_char && lone_initial {
+                            // Stage-2 reranking never runs for a lone consonant, so there is no
+                            // window to protect. A wider ceiling lets the pick count keep
+                            // ordering characters the user has chosen more than once.
+                            raw_boost.clamp(-1.5, 4.0)
+                        } else if is_single_char {
                             raw_boost.clamp(-1.5, 1.35)
                         } else if is_full_span_edge {
                             raw_boost.clamp(-1.5, 2.20)
@@ -2958,6 +3011,204 @@ mod tests {
             assert_eq!(complete[0].text, "的");
             assert_eq!(complete[0].kind, MatchKind::Exact);
             assert!(!complete.iter().any(|c| c.text == "大"));
+        }
+    }
+
+    #[test]
+    fn full_pinyin_single_initial_ranks_by_lexicon_frequency_when_enabled() {
+        let mut lex = Lexicon::default();
+        // (surface, pinyin, log_prob): `好` is more frequent than `和`, and both beat `还`.
+        for (text, pinyin, lp) in [
+            ("好", "hao", -2.0),
+            ("和", "he", -2.5),
+            ("还", "hai", -3.0),
+            ("会", "hui", -3.5),
+            ("吗", "ma", -2.2),
+            ("没", "mei", -2.8),
+        ] {
+            lex.insert_pinyin_word(text, pinyin, lp, false);
+        }
+        let dec = LatticeDecoder::new();
+        let store = UserStore::new();
+        let on = DecodeContext {
+            single_initial: true,
+            ..Default::default()
+        };
+        // Order follows the lexicon's word frequency.
+        for (keys, expected) in [
+            ("h", &["好", "和", "还", "会"][..]),
+            ("m", &["吗", "没"][..]),
+        ] {
+            let cands = dec.decode(keys, &lex, &store, &on);
+            let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(&texts[..expected.len()], expected, "{keys}: {cands:?}");
+            assert!(
+                cands
+                    .iter()
+                    .take(expected.len())
+                    .all(|c| c.kind == MatchKind::Abbreviation && c.consumed_bytes == 1),
+                "{keys}: {cands:?}"
+            );
+        }
+
+        // Off (default): a lone consonant stays unresolved, exactly as before.
+        let off = DecodeContext::default();
+        let cands = dec.decode("h", &lex, &store, &off);
+        assert!(
+            !cands.iter().any(|c| c.kind == MatchKind::Abbreviation),
+            "{cands:?}"
+        );
+        // A complete syllable is never affected by the flag.
+        let cands = dec.decode("he", &lex, &store, &on);
+        assert_eq!(cands[0].text, "和");
+        assert_eq!(cands[0].kind, MatchKind::Exact);
+    }
+
+    #[test]
+    fn lone_initial_ignores_per_app_popularity_of_other_readings() {
+        let mut lex = Lexicon::default();
+        // 和 is the more frequent character, 好 the one the user picks for the key `h`.
+        for (text, pinyin, lp) in [("和", "he", -2.5), ("好", "hao", -3.3)] {
+            lex.insert_pinyin_word(text, pinyin, lp, false);
+        }
+        let mut store = UserStore::new();
+        let app = "com.mitchellh.ghostty";
+        let now = 1_000_000;
+        // `和` was typed 7x in this app via the full syllable `he`; `好` was picked 16x for `h`.
+        for _ in 0..7 {
+            store.record_commit("he", "和", app, now);
+        }
+        for _ in 0..16 {
+            store.record_commit("h", "好", app, now);
+        }
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext {
+            app_bundle_id: app,
+            now_epoch_secs: now,
+            single_initial: true,
+            ..Default::default()
+        };
+        let cands = dec.decode("h", &lex, &store, &ctx);
+        // Per-app popularity of `和` (any reading) must not cancel the evidence for `h` -> `好`.
+        assert_eq!(cands[0].text, "好", "{cands:?}");
+    }
+
+    /// Decodes `keys` with the flag on/off against the same store and returns both results.
+    fn decode_on_off(
+        keys: &str,
+        lex: &Lexicon,
+        store: &UserStore,
+        scheme: ShuangpinScheme,
+        app: &str,
+        now: u64,
+    ) -> (Vec<Candidate>, Vec<Candidate>) {
+        let dec = LatticeDecoder::new();
+        let run = |single_initial| {
+            let ctx = DecodeContext {
+                app_bundle_id: app,
+                now_epoch_secs: now,
+                scheme,
+                single_initial,
+                ..Default::default()
+            };
+            dec.decode(keys, lex, store, &ctx)
+        };
+        (run(true), run(false))
+    }
+
+    #[test]
+    fn lone_initial_is_not_hijacked_by_custom_phrases_learned_from_picks() {
+        let mut lex = Lexicon::default();
+        for (text, pinyin, lp) in [("和", "he", -2.5), ("好", "hao", -3.3)] {
+            lex.insert_pinyin_word(text, pinyin, lp, false);
+        }
+        let (app, now) = ("com.apple.TextEdit", 1_000_000);
+        let mut store = UserStore::new();
+        // Every commit is also indexed as a custom phrase for its reading. A raw letter committed
+        // before the feature was enabled, and a character picked while it was on, must not turn
+        // into an `Exact` candidate that outranks the lexicon for the bare key.
+        for _ in 0..3 {
+            store.record_commit("h", "h", app, now);
+        }
+        store.record_commit("h", "好", app, now);
+        let (on, off) = decode_on_off("h", &lex, &store, ShuangpinScheme::Full, app, now);
+        assert!(on.iter().all(|c| c.kind != MatchKind::Exact), "{on:?}");
+        assert_eq!(on[0].text, "好", "{on:?}");
+        // Turning the feature off must undo it completely.
+        assert!(off.iter().all(|c| c.text != "好"), "{off:?}");
+        assert!(off.iter().all(|c| c.kind != MatchKind::Exact), "{off:?}");
+    }
+
+    #[test]
+    fn lone_initial_picks_count_beyond_the_first_one() {
+        let mut lex = Lexicon::default();
+        for (text, pinyin, lp) in [("和", "he", -2.5), ("好", "hao", -3.3), ("会", "hui", -3.6)]
+        {
+            lex.insert_pinyin_word(text, pinyin, lp, false);
+        }
+        let (app, now) = ("com.apple.TextEdit", 1_000_000);
+        let mut store = UserStore::new();
+        for _ in 0..37 {
+            store.record_commit("h", "好", app, now);
+        }
+        // A single stray pick of the more frequent character must not tie with 37 picks.
+        store.record_commit("h", "和", app, now);
+        let (on, _) = decode_on_off("h", &lex, &store, ShuangpinScheme::Full, app, now);
+        assert_eq!(on[0].text, "好", "{on:?}");
+    }
+
+    #[test]
+    fn single_initial_flag_never_changes_complete_syllables_or_shuangpin() {
+        let mut lex = Lexicon::default();
+        for (text, pinyin, lp) in [
+            ("阿", "a", -3.0),
+            ("啊", "a", -3.2),
+            ("恶", "e", -3.1),
+            ("的", "de", -2.0),
+            ("得", "de", -2.4),
+            ("大", "da", -2.6),
+        ] {
+            lex.insert_pinyin_word(text, pinyin, lp, false);
+        }
+        let (app, now) = ("com.mitchellh.ghostty", 1_000_000);
+        let mut store = UserStore::new();
+        // Per-app affinity for these surfaces under other readings.
+        for _ in 0..30 {
+            store.record_commit("ah", "阿", app, now);
+            store.record_commit("dd", "的", app, now);
+        }
+        for (keys, scheme) in [
+            ("a", ShuangpinScheme::Full),
+            ("e", ShuangpinScheme::Full),
+            ("de", ShuangpinScheme::Full),
+            ("d", ShuangpinScheme::Xiaohe),
+            ("de", ShuangpinScheme::Xiaohe),
+        ] {
+            let (on, off) = decode_on_off(keys, &lex, &store, scheme, app, now);
+            assert_eq!(on, off, "{scheme:?} {keys}");
+        }
+    }
+
+    #[test]
+    fn lone_nasal_initials_keep_their_bare_syllable_candidates() {
+        let mut lex = Lexicon::default();
+        for (text, pinyin, lp) in [
+            ("吗", "ma", -2.2),
+            ("没", "mei", -2.8),
+            ("呣", "m", -5.0),
+            ("你", "ni", -2.0),
+            ("嗯", "n", -4.0),
+        ] {
+            lex.insert_pinyin_word(text, pinyin, lp, false);
+        }
+        let store = UserStore::new();
+        for (keys, first, nasal) in [("m", "吗", "呣"), ("n", "你", "嗯")] {
+            let (on, off) = decode_on_off(keys, &lex, &store, ShuangpinScheme::Full, "", 0);
+            assert_eq!(on[0].text, first, "{on:?}");
+            // The interjection is demoted, never dropped.
+            assert!(on.iter().any(|c| c.text == nasal), "{keys}: {on:?}");
+            // Off: unchanged, the bare syllable stays on top.
+            assert_eq!(off[0].text, nasal, "{keys}: {off:?}");
         }
     }
 

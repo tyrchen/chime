@@ -375,6 +375,7 @@ pub fn run_personal_replay(
                 english_auto_correct: true,
                 now_epoch_secs: *ts,
                 touch_hints: &[],
+                single_initial: false,
             };
             let stage1 = decoder.decode(keys, base_lex, &user_store, &stage1_ctx);
             let stage1_full: Vec<&Candidate> = stage1
@@ -542,6 +543,7 @@ pub fn run_personal_replay(
             english_auto_correct: true,
             now_epoch_secs: *ts,
             touch_hints: &[],
+            single_initial: false,
         };
         let stage1 = decoder.decode(keys, base_lex, &user_store, &stage1_ctx);
         let stage1_full: Vec<&Candidate> = stage1
