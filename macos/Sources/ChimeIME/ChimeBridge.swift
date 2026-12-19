@@ -350,6 +350,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
     public var auto_check_updates: Bool
     public var network_proxy: String
     public var date_time_shortcuts: Bool
+    public var single_letter_shortcuts: Bool
     public var emoji_suggestions: Bool
     public var kaomoji_suggestions: Bool
     public var suppress_emoji_in_ide: Bool
@@ -384,6 +385,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         auto_check_updates: true,
         network_proxy: "",
         date_time_shortcuts: true,
+        single_letter_shortcuts: false,
         emoji_suggestions: true,
         kaomoji_suggestions: true,
         suppress_emoji_in_ide: false,
@@ -419,6 +421,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         auto_check_updates: Bool,
         network_proxy: String = "",
         date_time_shortcuts: Bool = true,
+        single_letter_shortcuts: Bool = false,
         emoji_suggestions: Bool,
         kaomoji_suggestions: Bool,
         suppress_emoji_in_ide: Bool,
@@ -452,6 +455,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.auto_check_updates = auto_check_updates
         self.network_proxy = network_proxy
         self.date_time_shortcuts = date_time_shortcuts
+        self.single_letter_shortcuts = single_letter_shortcuts
         self.emoji_suggestions = emoji_suggestions
         self.kaomoji_suggestions = kaomoji_suggestions
         self.suppress_emoji_in_ide = suppress_emoji_in_ide
@@ -488,6 +492,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.auto_check_updates = try c.decodeIfPresent(Bool.self, forKey: .auto_check_updates) ?? true
         self.network_proxy = try c.decodeIfPresent(String.self, forKey: .network_proxy) ?? ""
         self.date_time_shortcuts = try c.decodeIfPresent(Bool.self, forKey: .date_time_shortcuts) ?? true
+        self.single_letter_shortcuts = try c.decodeIfPresent(Bool.self, forKey: .single_letter_shortcuts) ?? false
         self.emoji_suggestions = try c.decodeIfPresent(Bool.self, forKey: .emoji_suggestions) ?? true
         self.kaomoji_suggestions = try c.decodeIfPresent(Bool.self, forKey: .kaomoji_suggestions) ?? true
         self.suppress_emoji_in_ide = try c.decodeIfPresent(Bool.self, forKey: .suppress_emoji_in_ide) ?? false
