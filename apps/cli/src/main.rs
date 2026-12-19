@@ -602,6 +602,7 @@ fn main() -> Result<()> {
                     english_auto_correct: true,
                     now_epoch_secs: 1_000,
                     touch_hints: &[],
+                    single_initial: false,
                 };
                 let t0 = Instant::now();
                 let cands = decoder.decode(&input, &lex, &user_store, &ctx);
@@ -1830,6 +1831,7 @@ fn run_golden_eval(
             english_auto_correct: true,
             now_epoch_secs: 1_000,
             touch_hints: &[],
+            single_initial: false,
         };
         let t0 = Instant::now();
         let got_owned: String = if use_route_a
@@ -2430,6 +2432,7 @@ fn run_large_bench(
                             english_auto_correct: true,
                             now_epoch_secs: 1_000,
                             touch_hints: &[],
+                            single_initial: false,
                         };
                         let _ = decoder.decode(prefix_keys, &base_lex, &user_store, &stage1_ctx);
                     } else {
@@ -2474,6 +2477,7 @@ fn run_large_bench(
                 english_auto_correct: true,
                 now_epoch_secs: 1_000,
                 touch_hints: &[],
+                single_initial: false,
             };
             let mut extra_items: Vec<(String, f32, bool)> = Vec::new();
             let lex_cands_for_attr =
@@ -2619,6 +2623,7 @@ fn run_large_bench(
                 english_auto_correct: true,
                 now_epoch_secs: 1_000,
                 touch_hints: &[],
+                single_initial: false,
             };
             let cands = decoder.decode(keys, &base_lex, &user_store, &ctx);
             let full_cands: Vec<&Candidate> = cands

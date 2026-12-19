@@ -237,6 +237,13 @@ pub struct ChimeConfig {
     /// `xq`/`xingqi`/`week`) into candidate slots `#2..#4` (default `true`, GitHub #41).
     #[serde(default = "default_true")]
     pub date_time_shortcuts: bool,
+    /// In Full Pinyin, resolve a lone initial letter (`d`, `h`, `m`, ...) to the most frequent
+    /// characters of that initial, ranked by the lexicon and the user's own picks (default
+    /// `false`, GitHub #56). `m` / `n` then offer `吗` / `你` ahead of the bare-nasal characters
+    /// `呣` / `嗯`, which stay available further down. Ignored under Shuangpin, which already
+    /// does this.
+    #[serde(default)]
+    pub single_letter_shortcuts: bool,
     /// Surface offline Unicode Emoji suggestions in the candidate bar.
     #[serde(default = "default_true")]
     pub emoji_suggestions: bool,
@@ -321,6 +328,7 @@ impl Default for ChimeConfig {
             auto_check_updates: true,
             network_proxy: String::new(),
             date_time_shortcuts: true,
+            single_letter_shortcuts: false,
             emoji_suggestions: true,
             kaomoji_suggestions: true,
             suppress_emoji_in_ide: false,
