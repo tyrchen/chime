@@ -17,7 +17,9 @@ public enum CandidateMaterialKind: String, CaseIterable, Identifiable, Sendable 
 
     public var isGlassSupported: Bool {
         guard self == .glass else { return true }
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) { return true }
+        #endif
         return false
     }
 }
@@ -249,7 +251,9 @@ public final class PanelBackdrop {
     private func makeBackdrop() -> NSView {
         switch backdropKind {
         case .glass:
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *) { return NSGlassEffectView() }
+            #endif
             return makeVibrancyBackdrop()
         case .vibrancy:
             return makeVibrancyBackdrop()
@@ -290,10 +294,12 @@ public final class PanelBackdrop {
         host.translatesAutoresizingMaskIntoConstraints = false
         host.removeFromSuperview()
 
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = backdrop as? NSGlassEffectView {
             glass.contentView = host
             return
         }
+        #endif
 
         backdrop.addSubview(host)
         NSLayoutConstraint.activate([
@@ -305,9 +311,11 @@ public final class PanelBackdrop {
     }
 
     private func detachContentHost() {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = backdrop as? NSGlassEffectView {
             glass.contentView = nil
         }
+        #endif
         contentHost?.removeFromSuperview()
     }
 
@@ -333,12 +341,16 @@ public final class PanelBackdrop {
         let stroke = (state.border ?? NSColor.separatorColor.withAlphaComponent(Metrics.borderAlpha))
 
         backdrop.effectiveAppearance.performAsCurrentDrawingAppearance {
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *), let glass = backdrop as? NSGlassEffectView {
                 // Glass has no border concept and always draws its own lit edge; tint is the only coloring hook.
                 glass.style = .regular
                 glass.cornerRadius = radius
                 glass.tintColor = tint
-            } else if let vibrancy = backdrop as? NSVisualEffectView {
+                return
+            }
+            #endif
+            if let vibrancy = backdrop as? NSVisualEffectView {
                 vibrancy.layer?.cornerRadius = radius
                 vibrancy.layer?.cornerCurve = curve
                 vibrancy.layer?.borderColor = stroke.cgColor
