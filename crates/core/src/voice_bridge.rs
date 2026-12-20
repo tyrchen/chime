@@ -520,22 +520,29 @@ impl ChimeEngine {
         }
 
         let text = strip_custom_voice_fillers(trimmed, &self.config.voice.custom_fillers);
+        let apply_variants = |s: String| -> String {
+            if self.config.normalize_variants {
+                self.variant_normalizer.normalize(&s).into_owned()
+            } else {
+                s
+            }
+        };
         // Native two-pass `mode: deliver` / Wave 3+ models already run unified bilingual
         // `PhoneticMemoryIndex` + zero-copy `.imepack` `PackDictRag` inside Pass 2 with full
         // acoustic grounding. Bypass legacy post-hoc `BI-12L` text-only homophone swapping so it
         // neither adds hidden latency nor overwrites valid domain terms (`剪枝 -> 建制`, #136).
         if native_written {
-            return text;
+            return apply_variants(text);
         }
         #[cfg(not(feature = "neural-mlx"))]
         {
             let _ = session_id;
-            text
+            apply_variants(text)
         }
         #[cfg(feature = "neural-mlx")]
         {
             let Some(worker) = self.async_reranker.as_ref() else {
-                return text;
+                return apply_variants(text);
             };
 
             let mut running_ctx = self
@@ -579,9 +586,9 @@ impl ChimeEngine {
                 }
             }
             if polished.trim().is_empty() {
-                trimmed.to_string()
+                apply_variants(trimmed.to_string())
             } else {
-                polished
+                apply_variants(polished)
             }
         }
     }

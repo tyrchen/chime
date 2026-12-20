@@ -116,6 +116,9 @@ pub struct VoiceConfig {
     /// Modifier held to dictate (`right_option`, `left_option`, `any_option`, `right_command`,
     /// `right_control`, `fn`).
     pub hotkey: String,
+    /// Hotkey trigger behavior (`"hold"` = hold-to-talk default, `"hybrid"` = Typeless-style short
+    /// tap to toggle hands-free or hold-to-talk, `"toggle"` = pure tap-to-toggle, GitHub #87).
+    pub trigger_mode: String,
     /// Stream incremental live previews while speaking (default `true`, toggleable).
     pub live_preview: bool,
     /// Inject read-only personal entities and recent rolling context as ASR system prompt biasing.
@@ -147,6 +150,7 @@ impl Default for VoiceConfig {
         Self {
             enabled: false,
             hotkey: "right_option".to_string(),
+            trigger_mode: "hold".to_string(),
             live_preview: true,
             context_biasing: true,
             max_record_secs: 600,
@@ -299,6 +303,12 @@ pub struct ChimeConfig {
     /// Enable asynchronous `SmartPunctHead` post-commit punctuation hints (`？/！/。/，`).
     #[serde(default = "default_true")]
     pub smart_punct_ghost: bool,
+    /// Automatically normalize strictly context-free non-standard Chinese orthography variants
+    /// (`部份→部分`, `想像→想象`, `为甚么→为什么`, …) across keyboard and voice outputs,
+    /// extensible via `~/Library/Application Support/Chime/variants.tsv` (default `true`, GitHub
+    /// #76).
+    #[serde(default = "default_true")]
+    pub normalize_variants: bool,
     /// 100% offline MLX hold-to-talk voice dictation settings (disabled by default).
     #[serde(default)]
     pub voice: VoiceConfig,
@@ -379,6 +389,7 @@ impl Default for ChimeConfig {
             tier2_alpha: 0.45,
             neural_ghost_tab: true,
             smart_punct_ghost: true,
+            normalize_variants: true,
             voice: VoiceConfig::default(),
         }
     }
@@ -401,6 +412,7 @@ impl ChimeConfig {
         clean.tier2_alpha = clean.tier2_alpha.clamp(0.0, 1.0);
         clean.voice.max_record_secs = clean.voice.max_record_secs.clamp(10, 1800);
         clean.voice.idle_unload_minutes = clean.voice.idle_unload_minutes.clamp(1, 1440);
+        clean.voice.trigger_mode = normalize_voice_trigger_mode(&clean.voice.trigger_mode);
         clean.voice.output_style = normalize_voice_output_style(&clean.voice.output_style);
         clean.voice.custom_fillers = clean.voice.custom_fillers.trim().to_string();
         clean
@@ -445,6 +457,14 @@ impl ChimeConfig {
         let encoded = toml::to_string_pretty(&clean)?;
         std::fs::write(path, encoded)?;
         Ok(())
+    }
+}
+
+fn normalize_voice_trigger_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hybrid" | "tap_or_hold" | "typeless" => "hybrid".to_string(),
+        "toggle" | "tap" => "toggle".to_string(),
+        _ => "hold".to_string(),
     }
 }
 
@@ -567,6 +587,36 @@ candidate_font_size = 8
             EnglishToggleKey::RightControl
         );
         assert_eq!(right_ctrl.candidate_font_size, 13);
+
+        // GitHub #76 + #87: variant normalization default & voice trigger mode normalization.
+        assert!(defaults.normalize_variants);
+        assert_eq!(defaults.voice.trigger_mode, "hold");
+
+        let hybrid_cfg = ChimeConfig::from_toml_str(
+            r#"
+normalize_variants = false
+[voice]
+trigger_mode = "HYBRID"
+"#,
+        )?;
+        assert!(!hybrid_cfg.normalize_variants);
+        assert_eq!(hybrid_cfg.voice.trigger_mode, "hybrid");
+
+        let toggle_cfg = ChimeConfig::from_toml_str(
+            r#"
+[voice]
+trigger_mode = "toggle"
+"#,
+        )?;
+        assert_eq!(toggle_cfg.voice.trigger_mode, "toggle");
+
+        let bad_trigger = ChimeConfig::from_toml_str(
+            r#"
+[voice]
+trigger_mode = "invalid_mode"
+"#,
+        )?;
+        assert_eq!(bad_trigger.voice.trigger_mode, "hold");
         Ok(())
     }
 

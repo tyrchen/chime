@@ -236,7 +236,7 @@ public final class ChimeInputController: IMKInputController {
 
     @objc public func importDictionaryOrPack(_ sender: Any?) {
         MainActor.assumeIsolated {
-            ChimeSettingsWindowController.shared.presentImportOpenPanel()
+            _ = ChimeSettingsWindowController.shared.presentImportOpenPanel()
         }
     }
 

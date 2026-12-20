@@ -1611,3 +1611,131 @@ fn test_single_letter_shortcuts_leave_no_trace_once_switched_off() {
         .committed_text;
     assert_eq!(committed.trim(), "w");
 }
+
+#[test]
+fn test_issue76_variant_normalization_keyboard_voice_toggle_and_user_tsv() {
+    // 1. Exact repro + dedup: lexicon containing non-standard `部份` alongside `部分` normalizes
+    //    and deduplicates cleanly when `normalize_variants = true`.
+    let mut engine = ChimeEngine::new(ChimeConfig::default());
+    engine
+        .lexicon_mut()
+        .insert_pinyin_word("部份", "bu fen", -1.0, false);
+    engine
+        .lexicon_mut()
+        .insert_pinyin_word("部分", "bu fen", -3.0, false);
+    let sid = engine.create_session("com.apple.Notes");
+    let mut resp = EngineResponse::default();
+    for &b in b"bufen" {
+        resp = engine.process_key(sid, key(b, 0), 2_000);
+    }
+    let texts: Vec<&str> = resp.candidates.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(texts.first().copied(), Some("部分"), "candidates={texts:?}");
+    assert!(
+        !texts.contains(&"部份"),
+        "variant must be normalized away: {texts:?}"
+    );
+    assert_eq!(
+        texts.iter().filter(|&&t| t == "部分").count(),
+        1,
+        "normalized duplicate must collapse into one candidate: {texts:?}"
+    );
+
+    // 2. Sibling path: Voice dictation output normalization (native_written + raw exemption).
+    let polished = engine.polish_voice_transcript_ex(sid, "这只是想像的一部份，为甚么？", true);
+    assert_eq!(polished, "这只是想象的一部分，为什么？");
+
+    let mut raw_cfg = ChimeConfig::default();
+    raw_cfg.voice.output_style = "raw".to_string();
+    engine.update_config(raw_cfg).unwrap();
+    let raw_out = engine.polish_voice_transcript_ex(sid, "这一部份", true);
+    assert_eq!(
+        raw_out, "这一部份",
+        "raw voice style must never rewrite characters"
+    );
+
+    // 3. Boundary counter-example: disabling `normalize_variants` preserves original `部份`.
+    let off_cfg = ChimeConfig {
+        normalize_variants: false,
+        ..ChimeConfig::default()
+    };
+    engine.update_config(off_cfg).unwrap();
+    let sid2 = engine.create_session("com.apple.Notes");
+    let mut off_resp = EngineResponse::default();
+    for &b in b"bufen" {
+        off_resp = engine.process_key(sid2, key(b, 0), 2_001);
+    }
+    assert_eq!(
+        off_resp.candidates.first().map(|c| c.text.as_str()),
+        Some("部份")
+    );
+    assert_eq!(
+        engine.polish_voice_transcript_ex(sid2, "这一部份", true),
+        "这一部份"
+    );
+
+    // 4. Cross-layer user `variants.tsv` hot-reload in `with_data_dir`: custom add + self-disable.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("variants.tsv"),
+        "# Custom rules\n部份\t部份\n登陆系统\t登录系统\n",
+    )
+    .unwrap();
+    let mut disk_engine = ChimeEngine::with_data_dir(tmp.path(), None).unwrap();
+    let dsid = disk_engine.create_session("com.apple.Notes");
+    assert_eq!(
+        disk_engine.polish_voice_transcript_ex(dsid, "这一部份需要登陆系统", true),
+        "这一部份需要登录系统"
+    );
+}
+
+#[test]
+fn test_issue71_import_external_asset_handles_encodings_formats_and_chimesync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut engine = ChimeEngine::with_data_dir(tmp.path(), None).unwrap();
+
+    // 1. Exact repro: UTF-16LE Sogou exported `.txt` (`'pinyin word`) that previously failed
+    //    `std::fs::read_to_string`.
+    let sogou_src = "'xing'yun'ci 幸运词\r\n'chao'kuai 超快\r\n";
+    let mut utf16 = vec![0xFFu8, 0xFEu8];
+    for unit in sogou_src.encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    let sogou_path = tmp.path().join("sogou_export.txt");
+    std::fs::write(&sogou_path, &utf16).unwrap();
+    let imported = engine.import_external_asset(&sogou_path).unwrap();
+    assert_eq!(imported, 2);
+    let sid = engine.create_session("com.apple.TextEdit");
+    let mut resp = EngineResponse::default();
+    for &b in b"xingyunci" {
+        resp = engine.process_key(sid, key(b, 0), 3_000);
+    }
+    assert!(
+        resp.candidates.iter().any(|c| c.text == "幸运词"),
+        "UTF-16LE Sogou import must be live immediately: {:?}",
+        resp.candidates
+    );
+
+    // 2. Sibling format: UTF-8 BOM Rime `.dict.yaml` with uppercase extension `.DICT.YAML`.
+    let rime_path = tmp.path().join("Custom.DICT.YAML");
+    std::fs::write(
+        &rime_path,
+        "\u{FEFF}---\nname: custom\nversion: \"1.0\"\n...\n云端同步\tyun duan tong bu\t500\n",
+    )
+    .unwrap();
+    assert_eq!(engine.import_external_asset(&rime_path).unwrap(), 1);
+
+    // 3. Cross-layer `.chimesync` import directly through `import_external_asset`.
+    let mut donor = ChimeEngine::new(ChimeConfig::default());
+    donor
+        .user_store
+        .record_commit("maoli", "毛利", "com.apple.Notes", 4_000);
+    let snap = donor.export_user_sync_snapshot();
+    let sync_path = tmp.path().join("backup.chimesync");
+    std::fs::write(&sync_path, serde_json::to_string(&snap).unwrap()).unwrap();
+    assert!(engine.import_external_asset(&sync_path).unwrap() >= 1);
+
+    // 4. Boundary counter-example: malformed `.chimesync` returns `Err`, never silently succeeds.
+    let bad_sync = tmp.path().join("corrupt.chimesync");
+    std::fs::write(&bad_sync, "{not valid json").unwrap();
+    assert!(engine.import_external_asset(&bad_sync).is_err());
+}

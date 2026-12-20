@@ -38,16 +38,46 @@ public final class ChimeSettingsWindowController {
         self.window = win
     }
 
-    public func presentImportOpenPanel() {
+    @discardableResult
+    public func presentImportOpenPanel() -> (fileName: String, count: Int64)? {
         let panel = NSOpenPanel()
-        panel.title = "导入词库 (.scel / .bdict / .dict.yaml / .tsv) 或扩展卡带 (.imepack / .imepack.zip)"
+        panel.title = "导入词库 (.scel / .bdict / .dict.yaml / .tsv / .txt / .chimesync) 或扩展卡带 (.imepack / .zip)"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
-            _ = ChimeEngineBridge.shared.importAsset(url: url)
+            let count = ChimeEngineBridge.shared.importAsset(url: url)
+            return (url.lastPathComponent, count)
         }
+        return nil
+    }
+
+    /// Creates (if absent) and opens `~/Library/Application Support/Chime/variants.tsv` in the
+    /// default text editor so users can add, override, or disable variant normalization rules.
+    public func openCustomVariantsTable() -> URL? {
+        guard let appSupport = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("Chime", isDirectory: true)
+        else {
+            return nil
+        }
+        try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        let fileURL = appSupport.appendingPathComponent("variants.tsv")
+        if !FileManager.default.fileExists(atPath: fileURL.path) {
+            let template = """
+            # Chime 自定义异形词规范表（UTF-8，每行一条：非规范词<Tab>规范词）
+            # 修改保存后，在偏好设置点击「热重载配置与模型」立即生效。
+            # 如需禁用某条内置规则，将词映射到自身即可，例如：
+            # 部份\t部份
+            # 如需新增个人规范规则，例如：
+            # 登陆系统\t登录系统
+            """
+            try? template.write(to: fileURL, atomically: true, encoding: .utf8)
+        }
+        NSWorkspace.shared.open(fileURL)
+        return fileURL
     }
 
     public func presentTier2ModelFolderPanel() -> String? {
@@ -84,6 +114,8 @@ struct ChimeSettingsView: View {
     @State private var confirmRemoveVoiceModel = false
     @State private var selectedVoiceTier: VoiceModelTier = VoiceModelManager.shared.installedTier
     @State private var syncStatusMessage: String?
+    @State private var importStatusMessage: String?
+    @State private var importStatusIsError = false
     @State private var memoryReleaseNotice: String?
     @State private var evolutionStatus: ChimeEvolutionStatusDTO = ChimeEngineBridge.shared.fetchEvolutionStatus()
     @State private var isRunningEvolution = false
@@ -278,6 +310,7 @@ struct ChimeSettingsView: View {
                 Toggle("中英文与数字前后自动插入半角空格（如：我有 100 个、使用 Rust 开发）", isOn: $config.pangu_spacing)
                 Toggle("中文状态下使用全角标点（自动豁免 3.14 小数点与 12:30 时间冒号，Ctrl+. 快速切换）", isOn: $config.chinese_punctuation)
                 Toggle("日期与时间快捷展开（输入 rq/riqi/date、sj/shijian/time、xq/week 在候选栏直出，绝不抢占首选）", isOn: $config.date_time_shortcuts)
+                Toggle("自动规范异形词（如 部份→部分、想像→想象、为甚么→为什么，键盘与语音均生效）", isOn: $config.normalize_variants)
             }
 
             Section("表情与颜文字联想（100% 离线 · 绝不抢占首选）") {
@@ -843,8 +876,25 @@ struct ChimeSettingsView: View {
 
                 HStack(spacing: 10) {
                     Button("导入词库或 .imepack…") {
-                        ChimeSettingsWindowController.shared.presentImportOpenPanel()
-                        status = ChimeEngineBridge.shared.getStatus()
+                        if let result = ChimeSettingsWindowController.shared.presentImportOpenPanel() {
+                            status = ChimeEngineBridge.shared.getStatus()
+                            if result.count > 0 {
+                                importStatusIsError = false
+                                importStatusMessage = "已成功导入「\(result.fileName)」（新增 \(result.count) 条词条/组件），立即生效。"
+                            } else if result.count == 0 {
+                                importStatusIsError = true
+                                importStatusMessage = "未能从「\(result.fileName)」解析出词条：支持搜狗 .scel/.txt、百度 .bdict、Rime .dict.yaml、.tsv/.txt（UTF-8/UTF-16/GBK）、.imedict、.chimesync 与 .imepack。"
+                            } else {
+                                importStatusIsError = true
+                                importStatusMessage = "导入「\(result.fileName)」失败：请检查文件格式是否有效或是否具有读取权限。"
+                            }
+                        }
+                    }
+                    Button("编辑自定义异形词表…") {
+                        if ChimeSettingsWindowController.shared.openCustomVariantsTable() != nil {
+                            importStatusIsError = false
+                            importStatusMessage = "已打开 variants.tsv，编辑保存后点击「热重载配置与模型」即可生效。"
+                        }
                     }
                     Button("热重载配置与模型") {
                         ChimeEngineBridge.shared.reloadAssets()
@@ -857,6 +907,11 @@ struct ChimeSettingsView: View {
                     Button("清空个人习惯词频…", role: .destructive) {
                         confirmClearHabits = true
                     }
+                }
+                if let importMsg = importStatusMessage {
+                    Text(importMsg)
+                        .font(.caption)
+                        .foregroundStyle(importStatusIsError ? .orange : .secondary)
                 }
 
                 Divider()
@@ -948,13 +1003,19 @@ struct ChimeSettingsView: View {
                     .padding(.vertical, 4)
                 }
 
-                Picker("按住快捷键", selection: $config.voice.hotkey) {
+                Picker("语音快捷键", selection: $config.voice.hotkey) {
                     Text("右 Option ⌥（推荐）").tag("right_option")
                     Text("左 Option ⌥").tag("left_option")
                     Text("任意 Option ⌥（左 / 右）").tag("any_option")
                     Text("右 Command ⌘").tag("right_command")
                     Text("右 Control ⌃").tag("right_control")
                     Text("Fn / 🌐").tag("fn")
+                }
+
+                Picker("触发方式", selection: $config.voice.trigger_mode) {
+                    Text("按住说话（默认 · 按住录音、松手结束）").tag("hold")
+                    Text("混合双模（Typeless 风格 · 轻按免提、长按松手）").tag("hybrid")
+                    Text("单击切换（轻按开始录音、再按结束）").tag("toggle")
                 }
 
                 Picker("输出风格", selection: $config.voice.output_style) {
@@ -1006,10 +1067,18 @@ struct ChimeSettingsView: View {
                     }
                 }
 
+                let triggerHint: String = switch config.voice.trigger_mode {
+                case "hybrid":
+                    "轻按 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 进入免提录音（再按结束），或长按说话松手即上屏（按 Esc 取消）。"
+                case "toggle":
+                    "轻按 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 开始免提录音，再按一次结束并上屏（按 Esc 取消）。"
+                default:
+                    "按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 即可开始说话（按下即预录防吞首字），松开后一次性上屏，按 Esc 取消。"
+                }
                 Text(
                     config.voice.auto_unload_idle
-                        ? "按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 即可开始说话（按下即预录防吞首字），松开后一次性上屏，按 Esc 取消。密码框自动熔断不录音；空闲 \(config.voice.idle_unload_minutes) 分钟后自动退出推理子进程并释放统一内存，下次冷加载时 HUD 会提示正在加载。"
-                        : "按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 即可开始说话（按下即预录防吞首字），松开后一次性上屏，按 Esc 取消。密码框自动熔断不录音；当前已开启模型常驻模式（仅首次冷加载或系统睡眠后需重新加载）。"
+                        ? "\(triggerHint)密码框自动熔断不录音；空闲 \(config.voice.idle_unload_minutes) 分钟后自动退出推理子进程并释放统一内存，下次冷加载时 HUD 会提示正在加载。"
+                        : "\(triggerHint)密码框自动熔断不录音；当前已开启模型常驻模式（仅首次冷加载或系统睡眠后需重新加载）。"
                 )
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1309,8 +1378,15 @@ struct ChimeSettingsView: View {
         panel.allowsMultipleSelection = false
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
             do {
-                let data = try Data(contentsOf: url)
+                let rawData = try Data(contentsOf: url)
+                let data = Self.decompressIfGzip(rawData) ?? rawData
                 if let report = ChimeEngineBridge.shared.importUserSyncData(data) {
                     status = ChimeEngineBridge.shared.getStatus()
                     syncStatusMessage = "同步完成：已合并 \(report.habits_merged) 条个人词、\(report.bigrams_merged) 条连词（当前累计 \(report.total_habits) 条）。"
@@ -1320,6 +1396,30 @@ struct ChimeSettingsView: View {
             } catch {
                 syncStatusMessage = "读取同步文件失败：\(error.localizedDescription)"
             }
+        }
+    }
+
+    private static func decompressIfGzip(_ data: Data) -> Data? {
+        guard data.count >= 2, data[data.startIndex] == 0x1F, data[data.index(after: data.startIndex)] == 0x8B else {
+            return nil
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/gunzip")
+        proc.arguments = ["-c"]
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            inPipe.fileHandleForWriting.write(data)
+            try inPipe.fileHandleForWriting.close()
+            let output = outPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0 ? output : nil
+        } catch {
+            return nil
         }
     }
 }

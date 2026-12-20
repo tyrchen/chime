@@ -674,6 +674,111 @@ private final class VoiceAudioCapture: @unchecked Sendable {
     }
 }
 
+/// Trigger behavior for the voice dictation hotkey (`GitHub #87`).
+public enum VoiceTriggerMode: String, Sendable, Equatable {
+    /// Traditional hold-to-talk: hold past threshold to record, release to finish.
+    case hold
+    /// Typeless-style dual mode: short clean tap toggles hands-free recording; long hold finishes on release.
+    case hybrid
+    /// Pure toggle mode: clean tap or hold starts hands-free recording; next clean press finishes.
+    case toggle
+
+    public static func resolve(_ raw: String) -> VoiceTriggerMode {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "hybrid", "tap_or_hold", "typeless": return .hybrid
+        case "toggle", "tap": return .toggle
+        default: return .hold
+        }
+    }
+}
+
+/// Deterministic state transition action produced by [`VoiceTriggerPolicy`].
+public enum VoiceTriggerDecision: Equatable, Sendable {
+    case none
+    case beginArming
+    case disarmChord
+    case cancelArming
+    case startHandsFreeImmediately
+    case latchHandsFree
+    case finishHold
+    case finishHandsFree
+    case queueReArm
+    case clearPendingReArm
+}
+
+/// Pure, unit-testable state machine governing hold-to-talk, Typeless-style hybrid tap/hold, and
+/// pure toggle voice dictation triggers (`GitHub #87`).
+public enum VoiceTriggerPolicy {
+    /// Maximum press-to-release duration (seconds) treated as a short tap in `.hybrid` mode.
+    public static let hybridTapMaxSecs: Double = 0.32
+
+    public enum PhaseKind: Equatable, Sendable {
+        case idle
+        case arming
+        case recording
+        case finishing
+    }
+
+    public static func evaluateFlagsChange(
+        mode: VoiceTriggerMode,
+        phase: PhaseKind,
+        down: Bool,
+        otherHeld: Bool,
+        holdDisarmed: Bool,
+        activeHandsFree: Bool,
+        pressDurationSecs: Double?,
+        hadActivityDuringPress: Bool
+    ) -> VoiceTriggerDecision {
+        switch phase {
+        case .idle:
+            if down && !otherHeld && !holdDisarmed {
+                return .beginArming
+            }
+            if down && otherHeld {
+                return .disarmChord
+            }
+            return .none
+        case .arming:
+            if otherHeld {
+                return .disarmChord
+            }
+            if !down {
+                if !hadActivityDuringPress && (mode == .hybrid || mode == .toggle) {
+                    return .startHandsFreeImmediately
+                }
+                return .cancelArming
+            }
+            return .none
+        case .recording:
+            if activeHandsFree {
+                if down && !otherHeld && !holdDisarmed {
+                    return .finishHandsFree
+                }
+                return .none
+            }
+            if !down {
+                if mode == .toggle {
+                    return .latchHandsFree
+                }
+                if mode == .hybrid,
+                   !hadActivityDuringPress,
+                   let dur = pressDurationSecs,
+                   dur < hybridTapMaxSecs
+                {
+                    return .latchHandsFree
+                }
+                return .finishHold
+            }
+            return .none
+        case .finishing:
+            if down && !otherHeld {
+                return .queueReArm
+            }
+            return .clearPendingReArm
+        }
+    }
+}
+
 /// Hold-to-talk 100% offline MLX voice dictation controller.
 ///
 /// Architecture (`clade:DES-358`):
@@ -732,6 +837,12 @@ public final class ChimeVoiceController {
     private var activeClipboardMode = false
     /// Active session initiated via local DistributedNotification / CLI IPC (`--voice-start`, #36).
     private var activeIpcDriven = false
+    /// Active hands-free recording latched via `.hybrid` short tap or `.toggle` mode (`GitHub #87`).
+    private var activeHandsFree = false
+    /// Monotonic timestamp when the current clean hotkey press began (for `.hybrid` tap vs hold).
+    private var pressStartedAt: CFAbsoluteTime?
+    /// True if any non-hotkey keyDown, chord modifier, or mouse click occurred during the current press.
+    private var hadActivityDuringPress = false
     private var ipcObservers: [NSObjectProtocol] = []
     private var hasMarkedText = false
     private var lastText = ""
@@ -1005,37 +1116,78 @@ public final class ChimeVoiceController {
             previousDown: hotkeyDown
         )
         let otherHeld = spec.hasOtherChordModifiers(flags)
+        let triggerMode = VoiceTriggerMode.resolve(voice.trigger_mode)
+        let now = CFAbsoluteTimeGetCurrent()
 
         if !down {
             holdDisarmed = false
         }
 
-        switch phase {
-        case .idle:
-            if down && !otherHeld && !holdDisarmed {
-                beginArming(spec)
-            } else if down && otherHeld {
-                holdDisarmed = true
-            }
-        case .arming:
-            if !down {
-                cancelArming()
-            } else if otherHeld {
-                holdDisarmed = true
-                cancelArming()
-            }
-        case .recording:
-            if !down {
-                finishRecording(reason: "fn_up")
-            }
-        case .finishing:
-            if down && !otherHeld {
-                pendingReArmSpec = spec
-            } else {
-                pendingReArmSpec = nil
-            }
+        let phaseKind: VoiceTriggerPolicy.PhaseKind = switch phase {
+        case .idle: .idle
+        case .arming: .arming
+        case .recording: .recording
+        case .finishing: .finishing
         }
+        let pressDuration = pressStartedAt.map { now - $0 }
+        let decision = VoiceTriggerPolicy.evaluateFlagsChange(
+            mode: triggerMode,
+            phase: phaseKind,
+            down: down,
+            otherHeld: otherHeld,
+            holdDisarmed: holdDisarmed,
+            activeHandsFree: activeHandsFree,
+            pressDurationSecs: pressDuration,
+            hadActivityDuringPress: hadActivityDuringPress
+        )
         hotkeyDown = down
+
+        switch decision {
+        case .none:
+            break
+        case .beginArming:
+            pressStartedAt = now
+            hadActivityDuringPress = false
+            beginArming(spec)
+        case .disarmChord:
+            holdDisarmed = true
+            hadActivityDuringPress = true
+            if phase == .arming {
+                cancelArming()
+            }
+        case .cancelArming:
+            cancelArming()
+        case .startHandsFreeImmediately:
+            armTask?.cancel()
+            armTask = nil
+            pressStartedAt = nil
+            startRecording(spec, ipcDriven: false, handsFree: true)
+        case .latchHandsFree:
+            activeHandsFree = true
+            missedHoldPollCount = 0
+            pressStartedAt = nil
+            voiceLog.info("voice dictation latched into hands-free mode (\(spec.label, privacy: .public))")
+            VoiceInputPanel.shared.update(
+                text: joinSegment(sessionCommittedText, lastText),
+                level: 0,
+                elapsedMs: 0,
+                hotkeyLabel: activeHudLabel(spec: spec),
+                errorMessage: nil,
+                listening: true,
+                loadingModel: false
+            )
+        case .finishHold:
+            pressStartedAt = nil
+            finishRecording(reason: "fn_up")
+        case .finishHandsFree:
+            holdDisarmed = true
+            pressStartedAt = nil
+            finishRecording(reason: "toggle_stop")
+        case .queueReArm:
+            pendingReArmSpec = spec
+        case .clearPendingReArm:
+            pendingReArmSpec = nil
+        }
     }
 
     /// Returns `true` when the keyDown event is consumed by active dictation.
@@ -1045,6 +1197,7 @@ public final class ChimeVoiceController {
             return false
         case .arming:
             holdDisarmed = true
+            hadActivityDuringPress = true
             cancelArming()
             return false
         case .recording:
@@ -1110,6 +1263,7 @@ public final class ChimeVoiceController {
     public func noteMouseDown() {
         if phase == .arming {
             holdDisarmed = true
+            hadActivityDuringPress = true
         }
         cancelArming()
     }
@@ -1237,7 +1391,8 @@ public final class ChimeVoiceController {
                 }
                 return
             }
-            self.startRecording(spec, ipcDriven: false)
+            let mode = VoiceTriggerMode.resolve(ChimeEngineBridge.shared.currentConfig.voice.trigger_mode)
+            self.startRecording(spec, ipcDriven: false, handsFree: mode == .toggle)
         }
     }
 
@@ -1245,13 +1400,25 @@ public final class ChimeVoiceController {
         armTask?.cancel()
         armTask = nil
         armedTarget = nil
+        pressStartedAt = nil
         if phase == .arming {
             capture.stop()
             phase = .idle
         }
     }
 
-    private func startRecording(_ spec: VoiceHotkeySpec, ipcDriven: Bool = false) {
+    private func activeHudLabel(spec: VoiceHotkeySpec?) -> String {
+        if activeClipboardMode {
+            return activeHandsFree ? "免提 · 剪贴板" : "剪贴板模式"
+        }
+        if activeIpcDriven {
+            return "本机触发"
+        }
+        let keyName = spec?.label ?? "右 ⌥"
+        return activeHandsFree ? "免提 · 再按 \(keyName) 结束" : keyName
+    }
+
+    private func startRecording(_ spec: VoiceHotkeySpec, ipcDriven: Bool = false, handsFree: Bool = false) {
         let config = ChimeEngineBridge.shared.currentConfig.voice
         let active: (key: ObjectIdentifier, client: IMKTextInput, caret: NSRect)?
         if let cached = armedTarget {
@@ -1280,7 +1447,7 @@ public final class ChimeVoiceController {
             phase = .idle
             return
         }
-        holdDisarmed = !ipcDriven
+        holdDisarmed = (!ipcDriven && hotkeyDown)
 
         let isClipboard = (active == nil)
         let mouse = NSEvent.mouseLocation
@@ -1428,6 +1595,7 @@ public final class ChimeVoiceController {
 
         activeClipboardMode = isClipboard
         activeIpcDriven = ipcDriven
+        activeHandsFree = handsFree && !ipcDriven
         activeSpec = spec
         activeSelectedText = (selectedText?.isEmpty == false) ? selectedText : nil
         // Pre-warm the shared `--rewrite-worker` Unix socket while the user is speaking so both
@@ -1443,7 +1611,7 @@ public final class ChimeVoiceController {
         phase = .recording
         voiceLog.info("voice dictation recording started (clipboard=\(isClipboard, privacy: .public), ipc=\(ipcDriven, privacy: .public))")
         // Present the HUD immediately at ~80 ms while CoreAudio promotes on `audioQueue`.
-        let hudLabel = isClipboard ? "剪贴板模式" : (ipcDriven ? "本机触发" : spec.label)
+        let hudLabel = activeHudLabel(spec: spec)
         let initialLoadingModel = snapshot(handle)?.loading_model ?? false
         VoiceInputPanel.shared.present(
             anchor: caret,
@@ -1470,12 +1638,18 @@ public final class ChimeVoiceController {
         let leftLen = selection.location - leftStart
         var combined = ""
         if leftLen > 0,
-           let left = client.attributedSubstring(from: NSRange(location: leftStart, length: leftLen))?.string
+           let left = ChimeSafeIMK.safeAttributedSubstring(
+               of: client,
+               range: NSRange(location: leftStart, length: leftLen)
+           )
         {
             combined.append(left)
         }
         let rightStart = selection.location + selection.length
-        if let right = client.attributedSubstring(from: NSRange(location: rightStart, length: 60))?.string {
+        if let right = ChimeSafeIMK.safeAttributedSubstring(
+            of: client,
+            range: NSRange(location: rightStart, length: 60)
+        ) {
             if !combined.isEmpty && !right.isEmpty {
                 combined.append(" ")
             }
@@ -1499,7 +1673,7 @@ public final class ChimeVoiceController {
             return false
         }
         let checkRange = NSRange(location: selection.location - recent.utf16Length, length: recent.utf16Length)
-        guard let preceding = client.attributedSubstring(from: checkRange)?.string else {
+        guard let preceding = ChimeSafeIMK.safeAttributedSubstring(of: client, range: checkRange) else {
             return false
         }
         return preceding == recent.text
@@ -1709,6 +1883,9 @@ public final class ChimeVoiceController {
         target = nil
         activeClipboardMode = false
         activeIpcDriven = false
+        activeHandsFree = false
+        pressStartedAt = nil
+        hadActivityDuringPress = false
         activeSpec = nil
         activePrevCommit = nil
         activeSelectedText = nil
@@ -2044,7 +2221,7 @@ public final class ChimeVoiceController {
         // Safety net if key-up event was missed by client app — require 3 consecutive missed
         // 33 ms polls (~100 ms) so a single macOS `Fn`/Globe modifier flag flicker never cuts off
         // recording mid-sentence while the user is still holding `Fn`.
-        if phase == .recording, !activeIpcDriven, let spec = activeSpec {
+        if phase == .recording, !activeIpcDriven, !activeHandsFree, let spec = activeSpec {
             let cgRaw = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
             let held = NSEvent.ModifierFlags(rawValue: cgRaw)
             if spec.isDown(keyCode: 0, flags: held, hardwareRawFlags: cgRaw, previousDown: true) {
@@ -2112,12 +2289,12 @@ public final class ChimeVoiceController {
         } else {
             joinSegment(sessionCommittedText, snap.text)
         }
-        let activeHudLabel = activeClipboardMode ? "剪贴板模式" : (activeIpcDriven ? "本机触发" : (activeSpec?.label ?? "右 ⌥"))
+        let hudLabel = activeHudLabel(spec: activeSpec)
         VoiceInputPanel.shared.update(
             text: hudText,
             level: snap.level,
             elapsedMs: snap.elapsed_ms,
-            hotkeyLabel: activeHudLabel,
+            hotkeyLabel: hudLabel,
             errorMessage: snap.error.map { "⚠︎ \($0)" },
             listening: phase == .recording,
             loadingModel: snap.loading_model ?? false

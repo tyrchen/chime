@@ -11,6 +11,7 @@ pub(crate) mod generated {
 pub mod importers;
 pub mod poetry;
 pub mod user_store;
+pub mod variants;
 
 use std::{collections::HashMap, path::Path};
 
@@ -32,8 +33,8 @@ pub use crate::{
         parse_numeral_slot_token, synthesize_numeral_slot_template, train_personal_reranker,
     },
     importers::{
-        ImportStats, import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml,
-        parse_scel_bytes, parse_tsv_dict,
+        ImportStats, decode_dict_text_bytes, import_macos_text_replacements, parse_bdict_bytes,
+        parse_rime_dict_yaml, parse_scel_bytes, parse_tsv_dict,
     },
     user_store::{
         ConsolidatedEntity, ENTITY_CONSOLIDATION_INTERVAL_SECS, ENTITY_CONSOLIDATION_VERSION,
@@ -41,6 +42,7 @@ pub use crate::{
         UserSyncAppAffinity, UserSyncBigram, UserSyncHabit, UserSyncImportReport,
         UserSyncNegativeFeedback, UserSyncSnapshot,
     },
+    variants::{DEFAULT_VARIANT_RULES, VariantNormalizer},
 };
 
 /// Errors raised during lexicon loading, `mmap` validation, or `SQLite` persistence.

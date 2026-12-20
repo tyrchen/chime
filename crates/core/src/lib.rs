@@ -30,9 +30,9 @@ use chime_decoder::apply_anti_jitter_freeze_window;
 pub use chime_decoder::{Candidate, NeuralReranker};
 use chime_decoder::{DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind};
 use chime_lexicon::{
-    CompiledDictBuilder, EnglishEditKind, Lexicon, TypingSample, UserStore,
-    import_macos_text_replacements, parse_bdict_bytes, parse_rime_dict_yaml, parse_scel_bytes,
-    parse_tsv_dict,
+    CompiledDictBuilder, EnglishEditKind, Lexicon, TypingSample, UserStore, VariantNormalizer,
+    decode_dict_text_bytes, import_macos_text_replacements, parse_bdict_bytes,
+    parse_rime_dict_yaml, parse_scel_bytes, parse_tsv_dict,
 };
 pub use chime_lexicon::{UserSyncImportReport, UserSyncSnapshot};
 #[cfg(feature = "neural-mlx")]
@@ -468,6 +468,7 @@ pub struct ChimeEngine {
     config: ChimeConfig,
     lexicon: Lexicon,
     user_store: UserStore,
+    variant_normalizer: VariantNormalizer,
     decoder: LatticeDecoder,
     #[cfg(feature = "neural-mlx")]
     async_reranker: Option<AsyncRerankHandle>,
@@ -518,6 +519,7 @@ impl ChimeEngine {
             config,
             lexicon: Lexicon::with_builtin_seed(),
             user_store: UserStore::new(),
+            variant_normalizer: VariantNormalizer::with_builtin_rules(),
             decoder: LatticeDecoder::new(),
             #[cfg(feature = "neural-mlx")]
             async_reranker: None,
@@ -557,6 +559,7 @@ impl ChimeEngine {
             config,
             lexicon,
             user_store,
+            variant_normalizer: VariantNormalizer::with_builtin_rules(),
             decoder: LatticeDecoder::new(),
             async_reranker,
             async_wake_cb: AsyncWakeSlot::default(),
@@ -649,6 +652,7 @@ impl ChimeEngine {
             config,
             lexicon: Lexicon::with_builtin_seed(),
             user_store,
+            variant_normalizer: VariantNormalizer::with_builtin_rules(),
             decoder: LatticeDecoder::new(),
             #[cfg(feature = "neural-mlx")]
             async_reranker: None,
@@ -703,6 +707,8 @@ impl ChimeEngine {
         self.installed_packs_meta.clear();
 
         if let Some(dir) = &self.app_support_dir {
+            self.variant_normalizer =
+                VariantNormalizer::load_with_user_file(Some(&dir.join("variants.tsv")));
             let dicts_dir = dir.join("dicts");
             if let Ok(entries) = std::fs::read_dir(&dicts_dir) {
                 let mut paths: Vec<PathBuf> = entries
@@ -995,6 +1001,26 @@ impl ChimeEngine {
             self.lexicon.mount_user_compiled_mmap(&dst)?;
             return Ok(1);
         }
+        if ext == "chimesync" {
+            let raw = std::fs::read(path)?;
+            let text = decode_dict_text_bytes(&raw);
+            let snapshot: UserSyncSnapshot = serde_json::from_str(&text).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid .chimesync snapshot: {e}"),
+                )
+            })?;
+            let report = self.import_user_sync_snapshot(snapshot).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("failed to merge .chimesync snapshot: {e}"),
+                )
+            })?;
+            return Ok(report.habits_merged
+                + report.bigrams_merged
+                + report.app_affinity_merged
+                + report.negative_feedback_merged);
+        }
 
         let mut imported_lex = Lexicon::new();
         let stats = if ext == "scel" {
@@ -1002,8 +1028,18 @@ impl ChimeEngine {
         } else if ext == "bdict" {
             parse_bdict_bytes(&std::fs::read(path)?, &mut imported_lex)?
         } else {
-            let text = std::fs::read_to_string(path)?;
-            if path.to_string_lossy().ends_with(".dict.yaml") {
+            let bytes = std::fs::read(path)?;
+            let text = decode_dict_text_bytes(&bytes);
+            let lower_path = path.to_string_lossy().to_ascii_lowercase();
+            let looks_like_rime_yaml = ext == "yaml"
+                || ext == "yml"
+                || lower_path.ends_with(".dict.yaml")
+                || text
+                    .lines()
+                    .map(|l| l.trim_start_matches('\u{FEFF}').trim())
+                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                    .is_some_and(|first| first == "---");
+            if looks_like_rime_yaml {
                 parse_rime_dict_yaml(&text, &mut imported_lex)
             } else {
                 parse_tsv_dict(&text, &mut imported_lex)
@@ -1740,6 +1776,11 @@ impl ChimeEngine {
 
             sess.all_candidates =
                 apply_anti_jitter_freeze_window(&displayed, full_part, res.elapsed_ms, freeze_ms);
+            Self::normalize_and_dedup_candidates_with(
+                self.config.normalize_variants,
+                &self.variant_normalizer,
+                &mut sess.all_candidates,
+            );
             let is_dev = UserStore::is_developer_app(&sess.app_bundle_id);
             let raw_buf = sess.raw_buffer.clone();
             let now_dt_secs = std::time::SystemTime::now()
@@ -1850,6 +1891,7 @@ impl ChimeEngine {
                 self.counters.inc_route_a_delivered();
             }
             self.sessions[pos].all_candidates = final_cands;
+            self.normalize_and_dedup_candidates(pos);
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
                 updated_for_target = true;
@@ -1973,6 +2015,7 @@ impl ChimeEngine {
         );
 
         self.sessions[idx].all_candidates = cands;
+        self.normalize_and_dedup_candidates(idx);
         self.inject_live_entity_stage1_matches(idx, &raw_clone);
         self.sessions[idx].tab_completion =
             extract_tab_only_completion(&mut self.sessions[idx].all_candidates);
@@ -2985,6 +3028,7 @@ impl ChimeEngine {
             }
         }
         self.sessions[idx].all_candidates = cands;
+        self.normalize_and_dedup_candidates(idx);
         self.inject_live_entity_stage1_matches(idx, &raw_clone);
         // Sacred Bar Exactness Invariant: extract ALL `MatchKind::Completion` candidates out of
         // `all_candidates` into `tab_completion` so Space / `1..9` / mouse selection NEVER commit
@@ -2994,6 +3038,39 @@ impl ChimeEngine {
         self.apply_emoji_suggestions(idx);
 
         self.build_snapshot(idx, true, String::new())
+    }
+
+    fn normalize_and_dedup_candidates(&mut self, idx: usize) {
+        Self::normalize_and_dedup_candidates_with(
+            self.config.normalize_variants,
+            &self.variant_normalizer,
+            &mut self.sessions[idx].all_candidates,
+        );
+    }
+
+    fn normalize_and_dedup_candidates_with(
+        enabled: bool,
+        normalizer: &VariantNormalizer,
+        cands: &mut Vec<Candidate>,
+    ) {
+        if !enabled || normalizer.is_empty() || cands.is_empty() {
+            return;
+        }
+        let mut seen: Vec<(String, usize)> = Vec::with_capacity(cands.len());
+        let mut out: Vec<Candidate> = Vec::with_capacity(cands.len());
+        for mut cand in cands.drain(..) {
+            if !matches!(cand.kind, MatchKind::CodeSwitch | MatchKind::Emoji)
+                && let std::borrow::Cow::Owned(normalized) = normalizer.normalize(&cand.text)
+            {
+                cand.text = normalized;
+            }
+            let key = (cand.text.clone(), cand.consumed_bytes);
+            if !seen.iter().any(|existing| existing == &key) {
+                seen.push(key);
+                out.push(cand);
+            }
+        }
+        *cands = out;
     }
 
     /// Surfaces exact or prefix-matched RAM-only live screen/clipboard entities (`BidirEditTagger`,
@@ -3155,6 +3232,7 @@ impl ChimeEngine {
                             &displayed,
                             ra.candidates,
                         );
+                        self.normalize_and_dedup_candidates(idx);
                     } else {
                         self.counters.inc_commit_route_a_timeout();
                     }

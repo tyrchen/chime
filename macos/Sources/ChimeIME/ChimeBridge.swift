@@ -253,6 +253,7 @@ public struct ChimeFuzzyDTO: Codable, Sendable, Equatable {
 public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
     public var enabled: Bool
     public var hotkey: String
+    public var trigger_mode: String
     public var live_preview: Bool
     public var context_biasing: Bool
     public var max_record_secs: UInt64
@@ -272,6 +273,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
     public static let `default` = ChimeVoiceConfigDTO(
         enabled: false,
         hotkey: "right_option",
+        trigger_mode: "hold",
         live_preview: true,
         context_biasing: true,
         max_record_secs: 600,
@@ -286,6 +288,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
     public init(
         enabled: Bool = false,
         hotkey: String = "right_option",
+        trigger_mode: String = "hold",
         live_preview: Bool = true,
         context_biasing: Bool = true,
         max_record_secs: UInt64 = 600,
@@ -298,6 +301,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
     ) {
         self.enabled = enabled
         self.hotkey = hotkey
+        self.trigger_mode = trigger_mode
         self.live_preview = live_preview
         self.context_biasing = context_biasing
         self.max_record_secs = max_record_secs
@@ -314,6 +318,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         let d = Self.default
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
         self.hotkey = try c.decodeIfPresent(String.self, forKey: .hotkey) ?? d.hotkey
+        self.trigger_mode = try c.decodeIfPresent(String.self, forKey: .trigger_mode) ?? d.trigger_mode
         self.live_preview = try c.decodeIfPresent(Bool.self, forKey: .live_preview) ?? d.live_preview
         self.context_biasing = try c.decodeIfPresent(Bool.self, forKey: .context_biasing) ?? d.context_biasing
         self.max_record_secs = try c.decodeIfPresent(UInt64.self, forKey: .max_record_secs) ?? d.max_record_secs
@@ -364,6 +369,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
     public var tier2_alpha: Double
     public var neural_ghost_tab: Bool
     public var smart_punct_ghost: Bool
+    public var normalize_variants: Bool
     public var voice: ChimeVoiceConfigDTO
 
     public static let `default` = ChimeConfigDTO(
@@ -403,6 +409,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         tier2_alpha: 0.45,
         neural_ghost_tab: true,
         smart_punct_ghost: true,
+        normalize_variants: true,
         voice: .default
     )
 
@@ -443,6 +450,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         tier2_alpha: Double = 0.45,
         neural_ghost_tab: Bool = true,
         smart_punct_ghost: Bool = true,
+        normalize_variants: Bool = true,
         voice: ChimeVoiceConfigDTO = .default
     ) {
         self.scheme = scheme
@@ -481,6 +489,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.tier2_alpha = tier2_alpha
         self.neural_ghost_tab = neural_ghost_tab
         self.smart_punct_ghost = smart_punct_ghost
+        self.normalize_variants = normalize_variants
         self.voice = voice
     }
 
@@ -522,6 +531,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.tier2_alpha = try c.decodeIfPresent(Double.self, forKey: .tier2_alpha) ?? 0.45
         self.neural_ghost_tab = try c.decodeIfPresent(Bool.self, forKey: .neural_ghost_tab) ?? true
         self.smart_punct_ghost = try c.decodeIfPresent(Bool.self, forKey: .smart_punct_ghost) ?? true
+        self.normalize_variants = try c.decodeIfPresent(Bool.self, forKey: .normalize_variants) ?? true
         self.voice = try c.decodeIfPresent(ChimeVoiceConfigDTO.self, forKey: .voice) ?? .default
     }
 }
@@ -1759,6 +1769,12 @@ public final class ChimeEngineBridge {
 
     public func importAsset(url: URL) -> Int64 {
         guard let handle else { return -1 }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
         return url.path.withCString { cStr in
             chime_import_asset(handle, cStr)
         }

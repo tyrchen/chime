@@ -771,4 +771,128 @@ final class ClientInputTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(glassSize.width, content.width)
         XCTAssertGreaterThanOrEqual(glassSize.height, content.height)
     }
+
+    func testVoiceTriggerPolicySupportsHoldHybridAndToggleModesWithChordGuards() throws {
+        // 1. Exact repro (#87): `.hybrid` short tap (< arm threshold OR < 0.32s after arm)
+        //    enters/latches hands-free recording; second clean press stops immediately.
+        XCTAssertEqual(
+            VoiceTriggerPolicy.evaluateFlagsChange(
+                mode: .hybrid,
+                phase: .arming,
+                down: false,
+                otherHeld: false,
+                holdDisarmed: false,
+                activeHandsFree: false,
+                pressDurationSecs: 0.11,
+                hadActivityDuringPress: false
+            ),
+            .startHandsFreeImmediately
+        )
+        XCTAssertEqual(
+            VoiceTriggerPolicy.evaluateFlagsChange(
+                mode: .hybrid,
+                phase: .recording,
+                down: false,
+                otherHeld: false,
+                holdDisarmed: false,
+                activeHandsFree: false,
+                pressDurationSecs: 0.24,
+                hadActivityDuringPress: false
+            ),
+            .latchHandsFree
+        )
+        XCTAssertEqual(
+            VoiceTriggerPolicy.evaluateFlagsChange(
+                mode: .hybrid,
+                phase: .recording,
+                down: true,
+                otherHeld: false,
+                holdDisarmed: false,
+                activeHandsFree: true,
+                pressDurationSecs: nil,
+                hadActivityDuringPress: false
+            ),
+            .finishHandsFree
+        )
+
+        // 2. Sibling behavior: `.hybrid` long hold (>= 0.32s) finishes on key-up (hold-to-talk),
+        //    and `.toggle` always latches hands-free on release regardless of hold duration.
+        XCTAssertEqual(
+            VoiceTriggerPolicy.evaluateFlagsChange(
+                mode: .hybrid,
+                phase: .recording,
+                down: false,
+                otherHeld: false,
+                holdDisarmed: false,
+                activeHandsFree: false,
+                pressDurationSecs: 0.85,
+                hadActivityDuringPress: false
+            ),
+            .finishHold
+        )
+        XCTAssertEqual(
+            VoiceTriggerPolicy.evaluateFlagsChange(
+                mode: .toggle,
+                phase: .recording,
+                down: false,
+                otherHeld: false,
+                holdDisarmed: false,
+                activeHandsFree: false,
+                pressDurationSecs: 1.20,
+                hadActivityDuringPress: false
+            ),
+            .latchHandsFree
+        )
+
+        // 3. Boundary counter-examples: `.hold` never latches hands-free; chords and key/mouse
+        //    activity during arming abort instead of triggering hands-free.
+        XCTAssertEqual(
+            VoiceTriggerPolicy.evaluateFlagsChange(
+                mode: .hold,
+                phase: .arming,
+                down: false,
+                otherHeld: false,
+                holdDisarmed: false,
+                activeHandsFree: false,
+                pressDurationSecs: 0.09,
+                hadActivityDuringPress: false
+            ),
+            .cancelArming
+        )
+        XCTAssertEqual(
+            VoiceTriggerPolicy.evaluateFlagsChange(
+                mode: .hybrid,
+                phase: .arming,
+                down: false,
+                otherHeld: false,
+                holdDisarmed: false,
+                activeHandsFree: false,
+                pressDurationSecs: 0.12,
+                hadActivityDuringPress: true
+            ),
+            .cancelArming
+        )
+        XCTAssertEqual(
+            VoiceTriggerPolicy.evaluateFlagsChange(
+                mode: .hybrid,
+                phase: .arming,
+                down: true,
+                otherHeld: true,
+                holdDisarmed: false,
+                activeHandsFree: false,
+                pressDurationSecs: 0.05,
+                hadActivityDuringPress: false
+            ),
+            .disarmChord
+        )
+
+        // 4. Cross-layer DTO decoding: legacy JSON omits `trigger_mode` and `normalize_variants`
+        //    and falls back safely to `"hold"` and `true`.
+        let legacy = try JSONDecoder().decode(ChimeConfigDTO.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacy.voice.trigger_mode, "hold")
+        XCTAssertTrue(legacy.normalize_variants)
+        XCTAssertEqual(VoiceTriggerMode.resolve("hybrid"), .hybrid)
+        XCTAssertEqual(VoiceTriggerMode.resolve("toggle"), .toggle)
+        XCTAssertEqual(VoiceTriggerMode.resolve("unknown"), .hold)
+    }
 }

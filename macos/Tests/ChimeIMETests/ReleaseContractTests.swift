@@ -58,6 +58,8 @@ final class ReleaseContractTests: XCTestCase {
         cfg.voice.allow_clipboard_fallback = true
         cfg.voice.auto_unload_idle = true
         cfg.voice.idle_unload_minutes = 15
+        cfg.voice.trigger_mode = "hybrid"
+        cfg.normalize_variants = false
         let encodedCfg = try JSONEncoder().encode(cfg)
         let encodedStr = try XCTUnwrap(String(data: encodedCfg, encoding: .utf8))
         let setOk = encodedStr.withCString { chime_set_config_json(engine, $0) }
@@ -82,6 +84,8 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertTrue(cfg2.voice.allow_clipboard_fallback)
         XCTAssertTrue(cfg2.voice.auto_unload_idle)
         XCTAssertEqual(cfg2.voice.idle_unload_minutes, 15)
+        XCTAssertEqual(cfg2.voice.trigger_mode, "hybrid")
+        XCTAssertFalse(cfg2.normalize_variants)
 
         // 3. Engine status JSON decodes cleanly into ChimeStatusDTO
         let statusPtr = try XCTUnwrap(chime_get_status_json(engine))
@@ -133,6 +137,18 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertTrue(biasPrompt.contains("BidirEditTagger"), "biasPrompt=\(biasPrompt)")
         XCTAssertTrue(biasPrompt.contains("陈晓岚"), "biasPrompt=\(biasPrompt)")
         chime_clear_live_context(engine)
+
+        // 7. Personal UTF-16LE Sogou .txt dictionary import across C-ABI (`GitHub #71`)
+        let dictURL = tempDir.appendingPathComponent("sogou_utf16.txt")
+        let sogouText = "'ce'shi'ci 测试词\r\n"
+        var utf16Bytes: [UInt8] = [0xFF, 0xFE]
+        for u in sogouText.utf16 {
+            utf16Bytes.append(UInt8(u & 0xFF))
+            utf16Bytes.append(UInt8(u >> 8))
+        }
+        try Data(utf16Bytes).write(to: dictURL)
+        let importedCount = dictURL.path.withCString { chime_import_asset(engine, $0) }
+        XCTAssertEqual(importedCount, 1)
     }
 
     func testAllCandidateThemesResolveDistinctlyAndFallbackSafely() {
