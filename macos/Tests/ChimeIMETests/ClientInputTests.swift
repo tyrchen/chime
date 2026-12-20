@@ -699,4 +699,76 @@ final class ClientInputTests: XCTestCase {
         let outFrom24k = VoiceAudioResampler.resampleMono(src24k, sourceRate: 24_000, targetRate: 16_000)
         XCTAssertEqual(outFrom24k.count, 160)
     }
+
+    func testCandidateAppearanceConcentricCornerGeometryAndClamping() {
+        // 1. Exact concentric rule for default 15 pt / 7 pt padding / 11 pt radius.
+        let cell15 = CandidateAppearance.cellHeight(fontSize: 15)
+        let style15 = CandidateAppearance.cornerStyle(
+            panelRadius: 11,
+            paddingV: 7,
+            cellHeight: cell15,
+            continuous: true
+        )
+        XCTAssertEqual(style15.panelRadius, 11, accuracy: 0.001)
+        XCTAssertEqual(style15.cellRadius, 4, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(style15.badgeRadius, style15.cellRadius)
+        XCTAssertTrue(style15.continuous)
+
+        // 2. Sibling font sizes (13 pt compact through 48 pt large display) never exceed half-height.
+        for fontSize in [CGFloat(13), 15, 28, 48] {
+            let h = CandidateAppearance.cellHeight(fontSize: fontSize)
+            for padV in [CGFloat(0), 7, 16] {
+                let s = CandidateAppearance.cornerStyle(
+                    panelRadius: 24,
+                    paddingV: padV,
+                    cellHeight: h,
+                    continuous: true
+                )
+                XCTAssertLessThanOrEqual(s.panelRadius, floor((h + padV * 2) / 2))
+                XCTAssertLessThanOrEqual(s.cellRadius, floor(h / 2))
+                XCTAssertLessThanOrEqual(s.badgeRadius, floor(CandidateAppearance.badgeHeight / 2))
+                XCTAssertGreaterThanOrEqual(s.cellRadius, 0)
+                XCTAssertGreaterThanOrEqual(s.badgeRadius, 0)
+            }
+        }
+
+        // 3. Boundary counter-examples: negative/oversized radii and zero height clamp cleanly.
+        XCTAssertEqual(CandidateAppearance.clampedRadius(-8, height: 40), 0)
+        XCTAssertEqual(CandidateAppearance.clampedRadius(999, height: 40), 20)
+        XCTAssertEqual(CandidateAppearance.clampedRadius(12, height: 0), 0)
+        XCTAssertEqual(CandidateAppearance.clampedRadius(12, height: 1), 0)
+
+        // 4. Cross-layer config mapping & invalid material fallback.
+        var dto = ChimeConfigDTO.default
+        dto.candidate_material = "glass"
+        dto.candidate_panel_radius = 16
+        dto.candidate_padding_v = 10
+        dto.candidate_padding_h = 14
+        let glass = CandidateAppearance.make(from: dto)
+        XCTAssertEqual(glass.material, .glass)
+        XCTAssertEqual(glass.panelRadius, 16)
+        XCTAssertEqual(glass.paddingV, 10)
+        XCTAssertEqual(glass.paddingH, 14)
+
+        dto.candidate_material = "unknown_material"
+        XCTAssertEqual(CandidateAppearance.make(from: dto).material, .vibrancy)
+    }
+
+    @MainActor
+    func testPanelBackdropUpdatesAppearanceAndWindowSizeSafely() {
+        let backdrop = PanelBackdrop(appearance: .default)
+        let content = NSSize(width: 320, height: 48)
+        let vibSize = backdrop.windowSize(forContentSize: content)
+        XCTAssertEqual(vibSize, content)
+
+        var glassApp = PanelAppearance.default
+        glassApp.material = .glass
+        glassApp.panelRadius = 18
+        glassApp.paddingV = 10
+        glassApp.paddingH = 14
+        backdrop.update(glassApp)
+        let glassSize = backdrop.windowSize(forContentSize: content)
+        XCTAssertGreaterThanOrEqual(glassSize.width, content.width)
+        XCTAssertGreaterThanOrEqual(glassSize.height, content.height)
+    }
 }

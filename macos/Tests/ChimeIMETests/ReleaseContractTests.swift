@@ -38,11 +38,19 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertFalse(cfg.fuzzy.en_eng)
         XCTAssertFalse(cfg.single_letter_shortcuts, "single-letter shortcuts are opt-in (#56)")
         XCTAssertEqual(cfg.candidate_theme, "system")
+        XCTAssertEqual(cfg.candidate_material, "vibrancy")
+        XCTAssertEqual(cfg.candidate_panel_radius, 11.0, accuracy: 0.001)
+        XCTAssertEqual(cfg.candidate_padding_v, 7.0, accuracy: 0.001)
+        XCTAssertEqual(cfg.candidate_padding_h, 10.0, accuracy: 0.001)
 
-        // 2. Round-trip config mutation back into Rust (including v0.31.0 fields: 28pt font,
-        // apple_native theme, network_proxy, date_time_shortcuts, allow_clipboard_fallback)
+        // 2. Round-trip config mutation back into Rust (including v0.42+ fields: 40pt font,
+        // candidate material/radius/padding, apple_native theme, network_proxy, single_letter_shortcuts)
         cfg.candidate_theme = "apple_native"
-        cfg.candidate_font_size = 28
+        cfg.candidate_material = "glass"
+        cfg.candidate_panel_radius = 18.0
+        cfg.candidate_padding_v = 12.0
+        cfg.candidate_padding_h = 16.0
+        cfg.candidate_font_size = 40
         cfg.page_size = 7
         cfg.network_proxy = "http://127.0.0.1:7890"
         cfg.date_time_shortcuts = false
@@ -62,7 +70,11 @@ final class ReleaseContractTests: XCTestCase {
             from: try XCTUnwrap(String(cString: cfgPtr2).data(using: .utf8))
         )
         XCTAssertEqual(cfg2.candidate_theme, "apple_native")
-        XCTAssertEqual(cfg2.candidate_font_size, 28)
+        XCTAssertEqual(cfg2.candidate_material, "glass")
+        XCTAssertEqual(cfg2.candidate_panel_radius, 18.0, accuracy: 0.001)
+        XCTAssertEqual(cfg2.candidate_padding_v, 12.0, accuracy: 0.001)
+        XCTAssertEqual(cfg2.candidate_padding_h, 16.0, accuracy: 0.001)
+        XCTAssertEqual(cfg2.candidate_font_size, 40)
         XCTAssertEqual(cfg2.page_size, 7)
         XCTAssertEqual(cfg2.network_proxy, "http://127.0.0.1:7890")
         XCTAssertFalse(cfg2.date_time_shortcuts)
