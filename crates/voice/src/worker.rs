@@ -1110,7 +1110,8 @@ fn should_skip_pass2_high_confidence(
 /// Formatting-only normalization applied when Pass-2 explicitly chose `Keep` or high-confidence
 /// skip so deterministic post-processing NEVER alters semantic content (`clade:RFC-64` M3.3).
 fn format_only_keep_text(text: &str) -> String {
-    normalize_script_punctuation_and_spacing(text.trim())
+    let formatted_nums = chime_rewrite::normalize_structured_numeric_itn(text.trim());
+    normalize_script_punctuation_and_spacing(&formatted_nums)
 }
 
 /// Returns `true` when `Rewrite-LoRA`'s `EDIT` output is safe to commit:
@@ -3908,6 +3909,11 @@ mod tests {
         assert_eq!(
             format_only_keep_text("  嗯，我们今天先看架构设计。  "),
             "嗯，我们今天先看架构设计。"
+        );
+        // Live flight-recorder #3064: `Keep` still applies lossless Class-A structured numeric ITN
+        assert_eq!(
+            format_only_keep_text("零下五度长八厘米宽三毫米千分之五满三百减五十。"),
+            "-5度长8厘米宽3毫米5‰满300减50。"
         );
     }
 }

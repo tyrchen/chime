@@ -1026,7 +1026,7 @@ mod tests {
         );
         assert_eq!(
             super::normalize_bilingual_technical_itn("满三百减五十，一加十三手机，五比三大。"),
-            "满三百减五十，一加十三手机，五比三大。"
+            "满300减50，一加十三手机，五比三大。"
         );
 
         // 4. Cross-layer: `LightClean` normalizes immediately while `Raw` preserves verbatim text.

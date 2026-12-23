@@ -743,6 +743,11 @@ pub fn verify_and_repair_numeric_fidelity(draft: &str, polished: &str) -> String
                         changed = true;
                     }
                     out.push_str(&repaired);
+                } else if let Some(repaired) = repair_structured_expression_span(&before, &after) {
+                    if repaired != after {
+                        changed = true;
+                    }
+                    out.push_str(&repaired);
                 } else {
                     out.push_str(&after);
                 }
@@ -803,6 +808,36 @@ fn repair_numeric_span(before: &str, after: &str) -> Option<String> {
     };
 
     Some(format!("{lead_ws}{fixed_core}{trail_ws}"))
+}
+
+/// Global Number-Sequence Conservation Law for multi-operand mathematical/ratio expressions:
+/// when Pass 2 rewrites a spoken math/ratio span (`before` -> `after`) without a self-repair cue
+/// and silently drops, invents, or mutates an operand (e.g. live flight-recorder #3065
+/// `"八乘十四三加五等于八。"` -> `"8×14+3=8"` dropping `5`), reject the hallucinated expression
+/// and fall back to the exact deterministic
+/// [`crate::numeric_itn::normalize_structured_numeric_itn`].
+fn repair_structured_expression_span(before: &str, after: &str) -> Option<String> {
+    let has_math_signal = after
+        .chars()
+        .any(|c| matches!(c, '+' | '-' | '×' | '÷' | '=' | ':'))
+        || before.contains('乘')
+        || before.contains("除以")
+        || before.contains('加')
+        || before.contains('减')
+        || before.contains("等于")
+        || before.contains('比');
+    if !has_math_signal {
+        return None;
+    }
+    let before_vals = crate::numeric_itn::extract_expression_operand_values(before);
+    if before_vals.len() < 2 {
+        return None;
+    }
+    let after_vals = crate::numeric_itn::extract_expression_operand_values(after);
+    if before_vals == after_vals {
+        return None;
+    }
+    Some(crate::numeric_itn::normalize_structured_numeric_itn(before))
 }
 
 #[cfg(test)]
@@ -951,5 +986,33 @@ mod tests {
         assert!(!contains_candidate_spoken_chinese_number("乘风破浪"));
         assert!(!contains_candidate_spoken_chinese_number("千乘之国"));
         assert!(!contains_candidate_spoken_chinese_number("千乘万骑"));
+    }
+
+    #[test]
+    fn enforces_operand_conservation_on_hallucinated_math_expressions() {
+        // 1. Exact live flight-recorder #3065 repro: Pass 2 dropped `五` (`5`) in
+        //    `八乘十四三加五等于八。` -> `8×14+3=8`. Conservation law repairs deterministically!
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("八乘十四三加五等于八。", "8×14+3=8"),
+            "8×14，3+5=8。"
+        );
+        // 2. Sibling hallucinations: mutated equation result / ratio operand.
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("八乘十四等于一百一十二。", "8×14=110。"),
+            "8×14=112。"
+        );
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("屏幕是十六比九。", "屏幕是16:8。"),
+            "屏幕是16:9。"
+        );
+        // 3. Valid exact conversions pass untouched (including live #3063 & #3061).
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("零点一九乘以六点二八。", "0.19×6.28。"),
+            "0.19×6.28。"
+        );
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("八乘四十四，三乘四十五。", "8×44，3×45。"),
+            "8×44，3×45。"
+        );
     }
 }

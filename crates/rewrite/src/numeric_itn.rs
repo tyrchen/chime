@@ -182,6 +182,63 @@ pub(crate) fn parse_zh_int_slice(slice: &[char]) -> Option<(u64, String, bool)> 
     Some((val, val.to_string(), true))
 }
 
+/// Finds the exclusive end index of a single valid Chinese integer starting at `start`.
+///
+/// Enforces the Chinese positional-numeral boundary invariant so adjacent spoken numbers without
+/// ASR pause punctuation (`十四三` -> `十四` + `三`, `十四十五` -> `十四` + `十五`,
+/// `一百二百` -> `一百` + `二百`) never fuse or silently overwrite digits, while preserving pure
+/// digit-by-digit runs (`四零二`, `二零二六`, `零五`).
+fn scan_zh_int_end(chars: &[char], start: usize) -> usize {
+    let n = chars.len();
+    let mut end = start;
+    let mut has_unit = false;
+    let mut prev_was_nonzero_digit = false;
+    let mut last_sub_wan_unit: Option<u64> = None;
+
+    while end < n {
+        let ch = chars[end];
+        if let Some(d) = zh_digit_val(ch) {
+            if has_unit && prev_was_nonzero_digit && d != 0 {
+                break;
+            }
+            if has_unit && last_sub_wan_unit == Some(10) && d == 0 {
+                break;
+            }
+            prev_was_nonzero_digit = d != 0;
+            end += 1;
+        } else if let Some(u) = zh_unit_val(ch) {
+            if u == 10_000 {
+                if has_unit && last_sub_wan_unit.is_none() && !prev_was_nonzero_digit {
+                    break;
+                }
+                has_unit = true;
+                last_sub_wan_unit = None;
+                prev_was_nonzero_digit = false;
+                end += 1;
+            } else {
+                if !has_unit && end - start >= 2 {
+                    break;
+                }
+                if let Some(prev_u) = last_sub_wan_unit
+                    && u >= prev_u
+                {
+                    if u >= 100 && prev_was_nonzero_digit && end > start {
+                        end -= 1;
+                    }
+                    break;
+                }
+                has_unit = true;
+                last_sub_wan_unit = Some(u);
+                prev_was_nonzero_digit = false;
+                end += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 /// Scans `chars` once into all maximal non-overlapping Arabic and Chinese [`IntSpan`] tokens.
 #[must_use]
 pub(crate) fn scan_int_spans(chars: &[char]) -> Vec<IntSpan> {
@@ -206,10 +263,8 @@ pub(crate) fn scan_int_spans(chars: &[char]) -> Vec<IntSpan> {
         }
         if is_zh_int_char(chars[i]) {
             let start = i;
-            while i < n && is_zh_int_char(chars[i]) {
-                i += 1;
-            }
-            let slice = &chars[start..i];
+            let end = scan_zh_int_end(chars, start).max(start + 1);
+            let slice = &chars[start..end];
             if let Some((_, _, has_zh_unit)) = parse_zh_int_slice(slice) {
                 let len = slice.len();
                 let is_bare_magnitude = matches!(slice[0], '百' | '千' | '万');
@@ -217,13 +272,14 @@ pub(crate) fn scan_int_spans(chars: &[char]) -> Vec<IntSpan> {
                     !has_zh_unit && len == 2 && is_zh_approx_pair(slice[0], slice[1]);
                 spans.push(IntSpan {
                     start,
-                    end: i,
+                    end,
                     script: NumScript::Chinese,
                     is_single_zh: len == 1,
                     is_bare_magnitude,
                     is_approx_pair,
                 });
             }
+            i = end;
             continue;
         }
         i += 1;
@@ -248,15 +304,25 @@ struct ParsedOperand {
 /// Parses a single valid numeric operand starting at `start`, optionally consuming a Chinese `点`
 /// or ASCII `.` fractional tail.
 ///
-/// Rejects mid-number starts (left boundary must not be a digit/numeral), bare magnitude heads
-/// (`百`/`千`/`万`), and ambiguous Chinese approximation pairs (`两三`, `三四`, `三五`).
-fn parse_operand_at(chars: &[char], start: usize, allow_zh_decimal: bool) -> Option<ParsedOperand> {
+/// Rejects mid-number starts unless `at_consumed_boundary` is `true` (meaning the previous valid
+/// positional number ended exactly at `start`, e.g. `十四` + `三` in `八乘十四三加五等于八`),
+/// bare magnitude heads (`百`/`千`/`万`), and ambiguous approximation pairs (`两三`, `三四`).
+fn parse_operand_at_with_boundary(
+    chars: &[char],
+    start: usize,
+    allow_zh_decimal: bool,
+    at_consumed_boundary: bool,
+) -> Option<ParsedOperand> {
     let n = chars.len();
     if start >= n {
         return None;
     }
-    // Never start inside an already-rejected numeral or digit run (e.g. `三` inside `两三乘四`).
-    if start > 0 && (chars[start - 1].is_ascii_digit() || is_zh_int_char(chars[start - 1])) {
+    // Never start inside an already-rejected numeral or digit run (e.g. `三` inside `两三乘四`),
+    // while allowing a brand-new positional span immediately after a consumed span (`十四` | `三`).
+    if !at_consumed_boundary
+        && start > 0
+        && (chars[start - 1].is_ascii_digit() || is_zh_int_char(chars[start - 1]))
+    {
         return None;
     }
 
@@ -287,9 +353,9 @@ fn parse_operand_at(chars: &[char], start: usize, allow_zh_decimal: bool) -> Opt
     if !is_zh_int_char(chars[start]) || matches!(chars[start], '百' | '千' | '万') {
         return None;
     }
-    let mut end = start;
-    while end < n && is_zh_int_char(chars[end]) {
-        end += 1;
+    let mut end = scan_zh_int_end(chars, start);
+    if end <= start {
+        return None;
     }
     let slice = &chars[start..end];
     let (int_val, _, has_unit) = parse_zh_int_slice(slice)?;
@@ -327,6 +393,10 @@ fn parse_operand_at(chars: &[char], start: usize, allow_zh_decimal: bool) -> Opt
         is_single_zh: slice.len() == 1 && !has_decimal,
         int_val: Some(int_val),
     })
+}
+
+fn parse_operand_at(chars: &[char], start: usize, allow_zh_decimal: bool) -> Option<ParsedOperand> {
+    parse_operand_at_with_boundary(chars, start, allow_zh_decimal, false)
 }
 
 /// Unified Class-A deterministic Inverse Text Normalization (ITN) for spoken Chinese/English
@@ -662,6 +732,30 @@ fn match_arith_op(chars: &[char], pos: usize) -> Option<(char, usize)> {
     None
 }
 
+/// Parses an optional closing `等于 [负] <Operand>` tail after an arithmetic chain.
+fn parse_optional_equation_rhs(chars: &[char], cursor: usize) -> Option<(ParsedOperand, usize)> {
+    let n = chars.len();
+    let mut eq_pos = cursor;
+    if eq_pos < n && chars[eq_pos] == ' ' {
+        eq_pos += 1;
+    }
+    if eq_pos + 1 >= n || chars[eq_pos] != '等' || chars[eq_pos + 1] != '于' {
+        return None;
+    }
+    let mut val_pos = eq_pos + 2;
+    if val_pos < n && chars[val_pos] == ' ' {
+        val_pos += 1;
+    }
+    let is_neg = val_pos < n && chars[val_pos] == '负';
+    let num_start = if is_neg { val_pos + 1 } else { val_pos };
+    let mut rhs = parse_operand_at(chars, num_start, true)?;
+    if is_neg {
+        rhs.formatted.insert(0, '-');
+    }
+    let next_cursor = rhs.end;
+    Some((rhs, next_cursor))
+}
+
 fn reduce_arithmetic_and_equations(input: &str) -> String {
     if !input.contains('乘')
         && !input.contains("除以")
@@ -674,12 +768,15 @@ fn reduce_arithmetic_and_equations(input: &str) -> String {
     let n = chars.len();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
+    let mut last_consumed_end: Option<usize> = None;
 
     while i < n {
-        if let Some(first) = parse_operand_at(&chars, i, true) {
+        let at_consumed = last_consumed_end == Some(i);
+        if let Some(first) = parse_operand_at_with_boundary(&chars, i, true, at_consumed) {
             let prev_is_man_discount = i > 0 && chars[i - 1] == '满';
             let mut cursor = first.end;
             let mut parts: Vec<(char, ParsedOperand)> = Vec::new();
+            let mut man_discount_rhs: Option<ParsedOperand> = None;
 
             loop {
                 let mut op_pos = cursor;
@@ -689,11 +786,6 @@ fn reduce_arithmetic_and_equations(input: &str) -> String {
                 let Some((sym, after_op)) = match_arith_op(&chars, op_pos) else {
                     break;
                 };
-                // Guard e-commerce promotion phrases (`满三百减五十` -> must NOT become
-                // `满300-50`).
-                if sym == '-' && parts.is_empty() && prev_is_man_discount {
-                    break;
-                }
                 let mut rhs_pos = after_op;
                 if rhs_pos < n && chars[rhs_pos] == ' ' {
                     rhs_pos += 1;
@@ -701,7 +793,11 @@ fn reduce_arithmetic_and_equations(input: &str) -> String {
                 let Some(rhs) = parse_operand_at(&chars, rhs_pos, true) else {
                     break;
                 };
-                // Guard prose classifier after `+`/`-` (`三加一个`, `五减两天`).
+                if sym == '-' && parts.is_empty() && prev_is_man_discount {
+                    cursor = rhs.end;
+                    man_discount_rhs = Some(rhs);
+                    break;
+                }
                 if matches!(sym, '+' | '-')
                     && rhs.is_single_zh
                     && rhs.int_val.is_some_and(|v| v <= 2)
@@ -715,30 +811,23 @@ fn reduce_arithmetic_and_equations(input: &str) -> String {
                 parts.push((sym, rhs));
             }
 
+            if let Some(rhs) = man_discount_rhs {
+                out.push_str(&first.formatted);
+                out.push('减');
+                out.push_str(&rhs.formatted);
+                last_consumed_end = Some(cursor);
+                i = cursor;
+                continue;
+            }
+
             if !parts.is_empty() {
-                // Optional closing equation `等于 <Operand>` (`三加五等于八 -> 3+5=8`,
-                // `一百除以四等于二十五 -> 100÷4=25`).
-                let mut eq_rhs: Option<ParsedOperand> = None;
-                let mut eq_pos = cursor;
-                if eq_pos < n && chars[eq_pos] == ' ' {
-                    eq_pos += 1;
-                }
-                if eq_pos + 1 < n && chars[eq_pos] == '等' && chars[eq_pos + 1] == '于' {
-                    let mut val_pos = eq_pos + 2;
-                    if val_pos < n && chars[val_pos] == ' ' {
-                        val_pos += 1;
-                    }
-                    // Support optional negative result (`三减五等于负二 -> 3-5=-2`).
-                    let is_neg = val_pos < n && chars[val_pos] == '负';
-                    let num_start = if is_neg { val_pos + 1 } else { val_pos };
-                    if let Some(mut rhs) = parse_operand_at(&chars, num_start, true) {
-                        if is_neg {
-                            rhs.formatted.insert(0, '-');
-                        }
-                        cursor = rhs.end;
-                        eq_rhs = Some(rhs);
-                    }
-                }
+                let eq_rhs =
+                    if let Some((rhs, next_cursor)) = parse_optional_equation_rhs(&chars, cursor) {
+                        cursor = next_cursor;
+                        Some(rhs)
+                    } else {
+                        None
+                    };
 
                 // Guard OnePlus phone models (`一加十三`, `一加12`) when not part of an equation.
                 let is_oneplus_brand = eq_rhs.is_none()
@@ -749,6 +838,9 @@ fn reduce_arithmetic_and_equations(input: &str) -> String {
                     && parts[0].1.int_val.is_some_and(|v| (3..=25).contains(&v));
 
                 if !is_oneplus_brand {
+                    if out.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+                        out.push('，');
+                    }
                     out.push_str(&first.formatted);
                     for (sym, rhs) in &parts {
                         out.push(*sym);
@@ -758,6 +850,7 @@ fn reduce_arithmetic_and_equations(input: &str) -> String {
                         out.push('=');
                         out.push_str(&eq.formatted);
                     }
+                    last_consumed_end = Some(cursor);
                     i = cursor;
                     continue;
                 }
@@ -1410,6 +1503,41 @@ fn span_connector_is_numeric(
     }
 }
 
+/// Extracts the canonical ordered sequence of numeric operand values from a math/ratio block
+/// (handling both Chinese positional boundaries like `十四` | `三` and Arabic decimals/integers).
+///
+/// Used by `numeric_guard::verify_and_repair_numeric_fidelity` to enforce the Global
+/// Number-Sequence Conservation Law: Pass 2 is strictly forbidden from dropping, inventing, or
+/// mutating operands inside a structured mathematical expression without a spoken self-repair cue.
+#[must_use]
+pub(crate) fn extract_expression_operand_values(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut vals = Vec::new();
+    let mut i = 0usize;
+    let mut last_consumed_end: Option<usize> = None;
+
+    while i < n {
+        let at_consumed = last_consumed_end == Some(i);
+        if let Some(op) = parse_operand_at_with_boundary(&chars, i, true, at_consumed) {
+            let skip_prose = op.is_single_zh
+                && (is_inside_protected_idiom(&chars, i, op.end)
+                    || (op.int_val.is_some_and(|v| v <= 2)
+                        && chars
+                            .get(op.end)
+                            .is_some_and(|&nc| matches!(nc, '个' | '下' | '起' | '般' | '共'))));
+            if !skip_prose {
+                vals.push(op.formatted);
+            }
+            last_consumed_end = Some(op.end);
+            i = op.end;
+            continue;
+        }
+        i += 1;
+    }
+    vals
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1531,10 +1659,20 @@ mod tests {
         assert_eq!(normalize_structured_numeric_itn("两三乘四"), "两三乘四");
         assert_eq!(normalize_structured_numeric_itn("两三公里"), "两三公里");
         assert_eq!(normalize_structured_numeric_itn("三五厘米"), "三五厘米");
-        // E-commerce discount (`满三百减五十` must NOT become `满300-50`)
+        // E-commerce discount (`满三百减五十` converts numerals to `满300减50`, NEVER `满300-50`)
         assert_eq!(
             normalize_structured_numeric_itn("满三百减五十"),
-            "满三百减五十"
+            "满300减50"
+        );
+        // Concatenated spoken expressions without ASR pause punctuation (`八乘十四三加五等于八。`)
+        assert_eq!(
+            normalize_structured_numeric_itn("八乘十四三加五等于八。"),
+            "8×14，3+5=8。"
+        );
+        // Live flight-recorder #3064 combined sentence
+        assert_eq!(
+            normalize_structured_numeric_itn("零下五度长八厘米宽三毫米千分之五满三百减五十。"),
+            "-5度长8厘米宽3毫米5‰满300减50。"
         );
         // Phone brand (`一加十三` must NOT become `1+13`)
         assert_eq!(
