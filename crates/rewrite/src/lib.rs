@@ -19,6 +19,7 @@ pub mod error;
 pub mod intent;
 pub mod model;
 pub mod numeric_guard;
+pub mod numeric_itn;
 pub mod prompt;
 pub mod worker;
 
@@ -33,6 +34,7 @@ pub use numeric_guard::{
     contains_candidate_spoken_chinese_number, is_zh_numeral_char,
     verified_numeric_compression_slack, verify_and_repair_numeric_fidelity,
 };
+pub use numeric_itn::normalize_structured_numeric_itn;
 pub use prompt::{
     FollowUpTurn, REWRITE_SYSTEM_PROMPT, SELECTION_INTENT_INSTRUCTION,
     VOICE_SELF_REPAIR_INSTRUCTION, VOICE_UNIFIED_POLISH_INSTRUCTION,

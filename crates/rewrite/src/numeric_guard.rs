@@ -119,84 +119,10 @@ fn touches_external_numeric_boundary(
 }
 
 /// Fast `< 0.01 ms` read-only gate for `should_skip_pass2_high_confidence` (`clade:RFC-112`):
-/// returns `true` when `draft` contains a spoken Chinese numeral pattern that warrants sending the
-/// utterance to Pass 2 (`Rewrite-LoRA`) for semantic Arabic-vs-Hanzi arbitration instead of
-/// short-circuiting Pass 2.
+/// delegates to the unified `IntSpan`-backed exclusion gate in [`crate::numeric_itn`].
 #[must_use]
 pub fn contains_candidate_spoken_chinese_number(draft: &str) -> bool {
-    let chars: Vec<char> = draft.chars().collect();
-    let n = chars.len();
-    for i in 0..n {
-        let ch = chars[i];
-        // 1. Multi-digit ordinal `第 + >=2 numeral chars` (`第三十七个`, `第十二章`).
-        if ch == '第'
-            && i + 2 < n
-            && is_zh_numeral_char(chars[i + 1])
-            && is_zh_numeral_char(chars[i + 2])
-        {
-            return true;
-        }
-        // 2. Spoken percentage `百分之 + numeral`.
-        if ch == '百'
-            && i + 3 < n
-            && chars[i + 1] == '分'
-            && chars[i + 2] == '之'
-            && is_zh_numeral_char(chars[i + 3])
-        {
-            return true;
-        }
-        if !is_zh_numeral_char(ch) && !ch.is_ascii_digit() {
-            continue;
-        }
-        // 6. Spoken multiplication / division expression (`八乘十四`, `三乘五`, `8乘四`,
-        //    `九除以三`), excluding bare classical magnitude heads (`千乘之国`, `千乘万骑`).
-        let is_bare_mag_head = matches!(ch, '百' | '千' | '万')
-            && (i == 0 || (!is_zh_numeral_char(chars[i - 1]) && !chars[i - 1].is_ascii_digit()));
-        if !is_bare_mag_head && i + 2 < n && chars[i + 1] == '乘' {
-            let rhs_idx = if i + 3 < n && chars[i + 2] == '以' {
-                i + 3
-            } else {
-                i + 2
-            };
-            if rhs_idx < n
-                && (is_zh_numeral_char(chars[rhs_idx]) || chars[rhs_idx].is_ascii_digit())
-            {
-                return true;
-            }
-        }
-        if !is_bare_mag_head
-            && i + 3 < n
-            && chars[i + 1] == '除'
-            && chars[i + 2] == '以'
-            && (is_zh_numeral_char(chars[i + 3]) || chars[i + 3].is_ascii_digit())
-        {
-            return true;
-        }
-        if !is_zh_numeral_char(ch) {
-            continue;
-        }
-        // 3. Any contiguous run of >= 2 Chinese numeral characters (`三十七`, `四零二`, `二零二六`,
-        //    `一百二十`, `三万五`, `一三八...`).
-        if i + 1 < n && is_zh_numeral_char(chars[i + 1]) {
-            return true;
-        }
-        // 4. Decimal or clock minutes `digit + 点 + digit/十` (`零点五`, `三点一四`, `八点十五`).
-        if i + 2 < n
-            && chars[i + 1] == '点'
-            && (zh_digit_value(chars[i + 2]).is_some() || chars[i + 2] == '十')
-        {
-            return true;
-        }
-        // 5. Full month-day date (`三月八号`, `五月一日`).
-        if i + 3 < n
-            && chars[i + 1] == '月'
-            && is_zh_numeral_char(chars[i + 2])
-            && matches!(chars[i + 3], '日' | '号' | '十')
-        {
-            return true;
-        }
-    }
-    false
+    crate::numeric_itn::contains_candidate_spoken_chinese_number(draft)
 }
 
 /// Exact rational representation `num / 10^scale` for lossless numeric comparison without float
