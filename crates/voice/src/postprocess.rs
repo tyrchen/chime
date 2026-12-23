@@ -435,10 +435,9 @@ fn has_meaningful_content(s: &str) -> bool {
 /// Unified Stage-B Class-A deterministic Inverse Text Normalization (ITN) (`< 0.1 ms`).
 ///
 /// Delegates to the single-source-of-truth [`chime_rewrite::normalize_structured_numeric_itn`]
-/// engine covering dotted versions/decimals, percentages/permille, arithmetic/dimensions/equations,
-/// ratios, signed numbers/sub-zero temperatures, ASCII & compound SI units, and technical prefixes.
-/// General context-dependent numerals (`第三十七个`, `三万五`, `402室`) remain in Class B
-/// (`Rewrite-LoRA` + `numeric_guard`).
+/// permanent systems engine (Primitive 1 structured notation + Primitive 2 canonical multi-digit
+/// Chinese numerals), while leaving context-dependent single-digit prose and semantic repairs to
+/// Pass 2 (`Rewrite-LoRA` + `numeric_guard`).
 #[must_use]
 pub(crate) fn normalize_bilingual_technical_itn(input: &str) -> String {
     chime_rewrite::normalize_structured_numeric_itn(input)
@@ -1026,7 +1025,7 @@ mod tests {
         );
         assert_eq!(
             super::normalize_bilingual_technical_itn("满三百减五十，一加十三手机，五比三大。"),
-            "满300减50，一加十三手机，五比三大。"
+            "满300减50，一加13手机，五比三大。"
         );
 
         // 4. Cross-layer: `LightClean` normalizes immediately while `Raw` preserves verbatim text.

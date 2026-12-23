@@ -3910,10 +3910,18 @@ mod tests {
             format_only_keep_text("  嗯，我们今天先看架构设计。  "),
             "嗯，我们今天先看架构设计。"
         );
-        // Live flight-recorder #3064: `Keep` still applies lossless Class-A structured numeric ITN
+        // Live flight-recorder #3064 & #3068: `Keep` applies lossless Class-A structured ITN
+        // (both operators/units and canonical multi-digit cardinals) while leaving single-digit
+        // prose (`两个人`) untouched.
         assert_eq!(
             format_only_keep_text("零下五度长八厘米宽三毫米千分之五满三百减五十。"),
             "-5度长8厘米宽3毫米5‰满300减50。"
+        );
+        assert_eq!(
+            format_only_keep_text(
+                "今天我进店消费了一千元乘以两个人，相当于花费了两千元，但是满减三百。"
+            ),
+            "今天我进店消费了1000元乘以两个人，相当于花费了2000元，但是满减300。"
         );
     }
 }

@@ -92,14 +92,14 @@ const fn zh_unit_val(ch: char) -> Option<u64> {
 }
 
 /// Returns `true` for 2-character Chinese approximate-number pairs without positional units
-/// (`两三公里`, `三五天`, `七八个`), which mean an approximate range rather than a two-digit
-/// number.
+/// (`一二十`, `二三十`, `两三公里`, `三五天`, `七八个`), which mean an approximate range rather
+/// than a two-digit number.
 #[inline]
 const fn is_zh_approx_pair(a: char, b: char) -> bool {
     matches!(
         (a, b),
-        ('一', '两')
-            | ('两', '三')
+        ('一', '二' | '两')
+            | ('二' | '两', '三')
             | ('三', '四' | '五')
             | ('四', '五')
             | ('五', '六')
@@ -400,18 +400,27 @@ fn parse_operand_at(chars: &[char], start: usize, allow_zh_decimal: bool) -> Opt
 }
 
 /// Unified Class-A deterministic Inverse Text Normalization (ITN) for spoken Chinese/English
-/// technical, mathematical, and measurement expressions (`< 0.1 ms`, zero external allocations when
-/// no numeric triggers exist).
+/// numerals and structured notation (`< 0.1 ms`, strictly idempotent, zero external allocations
+/// when no numeric triggers exist).
 ///
-/// Replaces all legacy ad-hoc numeric passes in `chime-voice::postprocess` with one cohesive,
-/// idempotent grammar pipeline powered by [`scan_int_spans`] / [`parse_operand_at`]:
-/// 1. Dotted versions & decimals (`0.19.1`, `0.6B`, `3.14159`, `v1.2`)
-/// 2. Percentages & permille (`98.8%`, `5‰`)
-/// 3. Arithmetic, dimension & equality chains (`8×14`, `3×4×5`, `3+5=8`, `100÷4=25`, `10-3`)
-/// 4. Ratios & aspect ratios (`16:9`, `4:3`, `1:100`)
-/// 5. Signed numbers & sub-zero temperatures (`-3.5`, `-5度`, `±0.5`, `-1楼`)
-/// 6. Explicit ASCII & unambiguous compound SI units (`64GB`, `3-bit`, `8厘米`, `3毫秒`, `6公斤`)
-/// 7. Single-letter ASCII technical prefixes (`P0`, `M5 Pro`, `H100`, `G4`)
+/// Built from **one** canonical positional-boundary-aware lexer (`scan_zh_int_end` /
+/// `scan_int_spans`) and **two** orthogonal deterministic primitives:
+/// - **Primitive 1 (Structured Notation Algebra)**:
+///   1. Dotted versions & decimals (`0.19.1`, `0.6B`, `3.14159`, `v1.2`, preserving clock times)
+///   2. Percentages & permille (`98.8%`, `5‰`)
+///   3. Arithmetic, dimension, discount & equality chains (`8×14`, `3×4×5`, `3+5=8`, `100÷4=25`,
+///      `满300减50`)
+///   4. Ratios & aspect ratios (`16:9`, `4:3`, `1:100`)
+///   5. Signed numbers & sub-zero temperatures (`-3.5`, `-5度`, `±0.5`, `-2层`)
+///   6. Calendar month-day dates (`三月八号 -> 3月8号`, `十二月二十五日 -> 12月25日`, preserving
+///      lunar dates without `日`/`号` like `八月十五`)
+///   7. Explicit ASCII & unambiguous compound SI units (`64GB`, `3-bit`, `8厘米`, `3毫秒`, `6公斤`)
+///   8. Single-letter ASCII technical prefixes (`P0`, `M5 Pro`, `H100`, `G4`)
+/// - **Primitive 2 (Canonical Multi-Digit Chinese Numerals)**: Scale-preserving positional integers
+///   (`一千元 -> 1000元`, `第三十七个 -> 第37个`, `三万五 -> 3.5万`, `两百零五万 -> 205万`,
+///   `一万零三十五 -> 10035`) and unambiguous digit strings (`四零二 -> 402`, `二零二六 -> 2026`),
+///   subject to strictly four orthogonal exclusion predicates (approximates, Chinese clock/lunar
+///   pair uniformity, bare magnitudes, and the closed fixed-idiom/holiday lexicon).
 #[must_use]
 pub fn normalize_structured_numeric_itn(input: &str) -> String {
     if input.is_empty() {
@@ -429,8 +438,10 @@ pub fn normalize_structured_numeric_itn(input: &str) -> String {
     let s3 = reduce_arithmetic_and_equations(&s2);
     let s4 = reduce_ratios(&s3);
     let s5 = reduce_signed_numbers(&s4);
-    let s6 = reduce_unit_quantities(&s5);
-    reduce_ascii_tech_prefixes(&s6)
+    let s6 = reduce_calendar_dates(&s5);
+    let s7 = reduce_unit_quantities(&s6);
+    let s8 = reduce_ascii_tech_prefixes(&s7);
+    reduce_canonical_multi_zh_numerals(&s8)
 }
 
 // --- Grammar 1: Dotted versions & decimals ----------------------------------
@@ -1050,7 +1061,41 @@ fn reduce_signed_numbers(input: &str) -> String {
     out
 }
 
-// --- Grammar 6: Explicit ASCII & Unambiguous Compound SI Units --------------
+// --- Grammar 6: Full Calendar Month-Day Dates (`三月八号 -> 3月8号`) --------
+
+fn reduce_calendar_dates(input: &str) -> String {
+    if !input.contains('月') || (!input.contains('日') && !input.contains('号')) {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < n {
+        if let Some(month) = parse_operand_at(&chars, i, false)
+            && month.int_val.is_some_and(|m| (1..=12).contains(&m))
+            && chars.get(month.end) == Some(&'月')
+            && let Some(day) = parse_operand_at(&chars, month.end + 1, false)
+            && day.int_val.is_some_and(|d| (1..=31).contains(&d))
+            && let Some(&suffix) = chars.get(day.end)
+            && matches!(suffix, '日' | '号')
+            && (month.script == NumScript::Chinese || day.script == NumScript::Chinese)
+        {
+            out.push_str(&month.formatted);
+            out.push('月');
+            out.push_str(&day.formatted);
+            out.push(suffix);
+            i = day.end + 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+// --- Grammar 7: Explicit ASCII & Unambiguous Compound SI Units --------------
 
 /// Compound Chinese SI / physical units that have zero idiomatic or non-numeric prose collisions.
 const UNAMBIGUOUS_ZH_SI_UNITS: &[&str] = &[
@@ -1270,6 +1315,144 @@ fn reduce_ascii_tech_prefixes(input: &str) -> String {
         }
         out.push(ch);
         i += 1;
+    }
+    out
+}
+
+// --- Primitive 2: Canonical Multi-Digit Chinese Numerals --------------------
+
+/// Closed timeless Chinese idiom / holiday lexicon containing multi-digit Chinese numerals that
+/// must remain in Hanzi (`十万火急`, `三十六计`, `十一假期`, `一五一十`, etc.).
+///
+/// All single-digit idioms (`一心一意`, `第一性`), bare magnitudes (`千万`, `百年`, `千乘之国`),
+/// and approximate pairs (`两三`, `一二十`, `两三百`) are already excluded structurally without
+/// needing entries here.
+fn is_multi_zh_fixed_idiom_or_holiday(chars: &[char], start: usize, end: usize) -> bool {
+    const MULTI_ZH_FIXED: &[&str] = &[
+        "十万火急",
+        "十万八千里",
+        "三十六计",
+        "七十二变",
+        "三百六十行",
+        "十八般武艺",
+        "十八层地狱",
+        "二十四节气",
+        "十二生肖",
+        "十一假期",
+        "十一黄金周",
+        "双十一",
+        "一五一十",
+        "一二三四",
+        "九九归一",
+        "九十九步",
+        "十全十美",
+        "十拿九稳",
+        "十二分",
+    ];
+    let win_start = start.saturating_sub(3);
+    let win_end = (end + 4).min(chars.len());
+    let window: String = chars[win_start..win_end].iter().collect();
+    MULTI_ZH_FIXED.iter().any(|p| window.contains(p))
+}
+
+/// Formats a canonical `MultiZh` span into idiomatic Arabic digits, preserving `万` scale when
+/// lossless (`三万五 -> 3.5万`, `两百零五万 -> 205万`, `两万 -> 2万`) and exact integer digits
+/// otherwise (`一万零三十五 -> 10035`, `一千 -> 1000`, `四零二 -> 402`).
+fn format_canonical_multi_zh(slice: &[char]) -> Option<String> {
+    let has_unit = slice.iter().any(|&c| zh_unit_val(c).is_some());
+    if !has_unit {
+        let has_code_marker = slice.iter().any(|&c| matches!(c, '零' | '〇' | '幺'));
+        if slice.len() >= 4 || (slice.len() == 3 && has_code_marker) {
+            let (_, digit_str, _) = parse_zh_int_slice(slice)?;
+            return Some(digit_str);
+        }
+        return None;
+    }
+
+    if let Some(wan_pos) = slice.iter().position(|&c| c == '万')
+        && wan_pos > 0
+    {
+        let upper = &slice[..wan_pos];
+        let lower = &slice[wan_pos + 1..];
+        let (upper_val, _, _) = parse_zh_int_slice(upper)?;
+        if lower.is_empty() {
+            return Some(format!("{upper_val}万"));
+        }
+        if lower.len() == 1
+            && let Some(d) = zh_digit_val(lower[0])
+            && d > 0
+        {
+            return Some(format!("{upper_val}.{d}万"));
+        }
+    }
+
+    let (val, _, _) = parse_zh_int_slice(slice)?;
+    Some(val.to_string())
+}
+
+/// Primitive 2: converts remaining unambiguous multi-digit Chinese numerals (`一千元 -> 1000元`,
+/// `两千元 -> 2000元`, `满减三百 -> 满减300`, `第三十七个 -> 第37个`, `三万五 -> 3.5万`,
+/// `四零二 -> 402`, `二零二六 -> 2026`) under strictly four orthogonal exclusion predicates:
+/// - **E1 (Approximates)**: adjacent `几` (`几十`, `二十几`), `百八十`, or `ApproxPair` + unit
+///   (`两三百`, `一二十`, already tokenized separately by `scan_int_spans`).
+/// - **E2 (Clock/lunar pair uniformity)**: `<zh_hour>点<zh_min>` (`八点十五`, `零点十五分`) and
+///   bare lunar `<zh_month>月<zh_day>` without `日`/`号` (`八月十五`).
+/// - **E3 (Bare magnitude)**: spans starting with bare `百`/`千`/`万` (`百年`, `千万`, `千乘之国`).
+/// - **E4 (Fixed idiom/holiday lexicon)**: closed timeless table in
+///   [`is_multi_zh_fixed_idiom_or_holiday`].
+fn reduce_canonical_multi_zh_numerals(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let spans = scan_int_spans(&chars);
+    if !spans
+        .iter()
+        .any(|s| s.script == NumScript::Chinese && !s.is_single_zh)
+    {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    for span in &spans {
+        if span.script != NumScript::Chinese
+            || span.is_single_zh
+            || span.is_bare_magnitude
+            || span.is_approx_pair
+        {
+            continue;
+        }
+        let prev_is_approx = span.start > 0 && matches!(chars[span.start - 1], '几' | '百');
+        let next_is_ji = chars.get(span.end) == Some(&'几');
+        if prev_is_approx || next_is_ji {
+            continue;
+        }
+        let prev_is_zh_clock_or_lunar = span.start >= 2
+            && matches!(chars[span.start - 1], '点' | '月')
+            && is_zh_int_char(chars[span.start - 2]);
+        if prev_is_zh_clock_or_lunar {
+            continue;
+        }
+        if is_multi_zh_fixed_idiom_or_holiday(&chars, span.start, span.end) {
+            continue;
+        }
+        let slice = &chars[span.start..span.end];
+        let Some(formatted) = format_canonical_multi_zh(slice) else {
+            continue;
+        };
+
+        for &ch in &chars[cursor..span.start] {
+            out.push(ch);
+        }
+        out.push_str(&formatted);
+        cursor = span.end;
+    }
+
+    if cursor == 0 {
+        return input.to_string();
+    }
+    for &ch in &chars[cursor..n] {
+        out.push(ch);
     }
     out
 }
@@ -1674,10 +1857,53 @@ mod tests {
             normalize_structured_numeric_itn("零下五度长八厘米宽三毫米千分之五满三百减五十。"),
             "-5度长8厘米宽3毫米5‰满300减50。"
         );
-        // Phone brand (`一加十三` must NOT become `1+13`)
+        // Live flight-recorder #3068: multi-digit cardinals convert deterministically while
+        // single-digit `两个人` stays natural Chinese.
+        assert_eq!(
+            normalize_structured_numeric_itn(
+                "今天我进店消费了一千元乘以两个人，相当于花费了两千元，但是满减三百。"
+            ),
+            "今天我进店消费了1000元乘以两个人，相当于花费了2000元，但是满减300。"
+        );
+        // Primitive 2 canonical multi-digit numerals: ordinals, scale-preserving `万`, exact
+        // internal zeros, digit strings, and full calendar dates.
+        assert_eq!(
+            normalize_structured_numeric_itn("这是第三十七个问题，总共有二十五个方案。"),
+            "这是第37个问题，总共有25个方案。"
+        );
+        assert_eq!(
+            normalize_structured_numeric_itn(
+                "预算大概三万五左右，今年营收达到两百零五万，一共花了一万零三十五块。"
+            ),
+            "预算大概3.5万左右，今年营收达到205万，一共花了10035块。"
+        );
+        assert_eq!(
+            normalize_structured_numeric_itn(
+                "房间号是四零二，从二零二六年开始，接口报了四零四错误，端口八零八零。"
+            ),
+            "房间号是402，从2026年开始，接口报了404错误，端口8080。"
+        );
+        assert_eq!(
+            normalize_structured_numeric_itn("三月八号正式发布，十月一日放假，八月十五中秋节。"),
+            "3月8号正式发布，10月1日放假，八月十五中秋节。"
+        );
+        // Phone brand (`一加十三` MUST NOT become `1+13`; Primitive 2 renders canonical `一加13`).
         assert_eq!(
             normalize_structured_numeric_itn("一加十三手机"),
-            "一加十三手机"
+            "一加13手机"
+        );
+        // E1 approximates & E4 closed idiom/holiday lexicon stay intact.
+        assert_eq!(
+            normalize_structured_numeric_itn(
+                "两三百人，一二十个，几十万，二十几个方案，百八十块。"
+            ),
+            "两三百人，一二十个，几十万，二十几个方案，百八十块。"
+        );
+        assert_eq!(
+            normalize_structured_numeric_itn(
+                "十万火急，三十六计，七十二变，十一假期，双十一，一五一十。"
+            ),
+            "十万火急，三十六计，七十二变，十一假期，双十一，一五一十。"
         );
         // Comparative `比` (`五比三大` must NOT become `5:3大`)
         assert_eq!(normalize_structured_numeric_itn("五比三大"), "五比三大");
