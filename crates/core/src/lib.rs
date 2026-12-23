@@ -1743,6 +1743,7 @@ impl ChimeEngine {
             }
             let mut displayed = sess.all_candidates.clone();
             emoji::strip_emoji_candidates(&mut displayed);
+            datetime::strip_date_time_candidates(&mut displayed, &sess.raw_buffer);
             let mut rescored = displayed.clone();
             let best_non_comp = displayed
                 .iter()
@@ -1839,6 +1840,7 @@ impl ChimeEngine {
             let raw_clone = self.sessions[pos].raw_buffer.clone();
             let mut displayed = self.sessions[pos].all_candidates.clone();
             emoji::strip_emoji_candidates(&mut displayed);
+            datetime::strip_date_time_candidates(&mut displayed, &raw_clone);
 
             let merged = self.merge_route_a_candidates(
                 &app_bundle_id,

@@ -228,6 +228,7 @@ struct ChimeSettingsView: View {
                     Text("上屏已输入的英文字母，并切换至英文模式").tag("commit_and_toggle")
                     Text("仅上屏英文字母，保持中文输入状态").tag("commit_keep_chinese")
                 }
+                Toggle("从其他输入法切回 Chime 时默认恢复中文模式", isOn: $config.reset_to_chinese_on_activate)
                 Toggle("中文模式下大写字母开头直接输入英文（如 Hello、MacBook）", isOn: $config.uppercase_triggers_english)
                 Toggle("英文拼写自动纠错（支持中文混输与 En 英文模式，按退格键 ⌫ 一键撤回）", isOn: $config.english_auto_correct)
                 Toggle("切换中英文或全半角标点时在光标旁显示状态浮窗（中 / 英）", isOn: $config.show_status_toast)

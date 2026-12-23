@@ -133,11 +133,33 @@ fn civil_from_signed_epoch_secs(shifted_secs: i64) -> LocalDateTime {
     }
 }
 
+/// Resolves the canonical date/time shortcut category (`"date"`, `"time"`, `"week"`) from either
+/// raw Pinyin input (`rq`/`riqi`/`date`, `sj`/`shijian`/`time`, `xq`/`xingqi`/`week`) or the
+/// decoded Top-1 Chinese word (`日期`/`时间`/`星期`, supporting all Shuangpin schemes such as
+/// Xiaohe `uijm`/`xkqi` and Ziranma `uijm`/`xyqi`).
+fn resolve_shortcut_kind(raw_input: &str, top_candidate: Option<&str>) -> Option<&'static str> {
+    let key = raw_input.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "rq" | "riqi" | "date" => Some("date"),
+        "sj" | "shijian" | "time" | "uijm" => Some("time"),
+        "xq" | "xingqi" | "week" | "xkqi" | "xyqi" | "x;qi" => Some("week"),
+        _ => match top_candidate {
+            Some("日期") => Some("date"),
+            Some("时间") => Some("time"),
+            Some("星期") => Some("week"),
+            _ => None,
+        },
+    }
+}
+
 /// Returns dynamic date/time strings for shortcut inputs (`rq`/`riqi`/`date`,
 /// `sj`/`shijian`/`time`, `xq`/`xingqi`/`week`). Returns an empty `Vec` for all other inputs.
 #[must_use]
 pub fn date_time_expansions(raw_input: &str, dt: LocalDateTime) -> Vec<String> {
-    let key = raw_input.trim().to_ascii_lowercase();
+    date_time_expansions_for_kind(resolve_shortcut_kind(raw_input, None), dt)
+}
+
+fn date_time_expansions_for_kind(kind: Option<&'static str>, dt: LocalDateTime) -> Vec<String> {
     let (zh_wday, short_wday, en_wday) = match dt.weekday {
         0 => ("星期日", "周日", "Sunday"),
         1 => ("星期一", "周一", "Monday"),
@@ -147,13 +169,13 @@ pub fn date_time_expansions(raw_input: &str, dt: LocalDateTime) -> Vec<String> {
         5 => ("星期五", "周五", "Friday"),
         _ => ("星期六", "周六", "Saturday"),
     };
-    match key.as_str() {
-        "rq" | "riqi" | "date" => vec![
+    match kind {
+        Some("date") => vec![
             format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day),
             format!("{}年{}月{}日", dt.year, dt.month, dt.day),
             format!("{:04}/{:02}/{:02}", dt.year, dt.month, dt.day),
         ],
-        "sj" | "shijian" | "time" => vec![
+        Some("time") => vec![
             format!("{:02}:{:02}", dt.hour, dt.minute),
             format!("{:02}:{:02}:{:02}", dt.hour, dt.minute, dt.second),
             format!(
@@ -161,7 +183,7 @@ pub fn date_time_expansions(raw_input: &str, dt: LocalDateTime) -> Vec<String> {
                 dt.year, dt.month, dt.day, dt.hour, dt.minute
             ),
         ],
-        "xq" | "xingqi" | "week" => vec![
+        Some("week") => vec![
             zh_wday.to_string(),
             short_wday.to_string(),
             format!("{:04}-{:02}-{:02} {zh_wday}", dt.year, dt.month, dt.day),
@@ -176,14 +198,13 @@ pub fn date_time_expansions(raw_input: &str, dt: LocalDateTime) -> Vec<String> {
 /// demotes `日期` or resurfaces stale dates tomorrow).
 #[must_use]
 pub fn is_ephemeral_date_time_expansion(reading: &str, text: &str) -> bool {
-    let key = reading.trim().to_ascii_lowercase();
-    match key.as_str() {
-        "rq" | "riqi" | "date" => {
+    match resolve_shortcut_kind(reading, None) {
+        Some("date") => {
             text.chars().any(|c| c.is_ascii_digit())
                 && (text.contains('-') || text.contains('/') || text.contains('年'))
         }
-        "sj" | "shijian" | "time" => text.chars().any(|c| c.is_ascii_digit()) && text.contains(':'),
-        "xq" | "xingqi" | "week" => {
+        Some("time") => text.chars().any(|c| c.is_ascii_digit()) && text.contains(':'),
+        Some("week") => {
             text.starts_with("星期")
                 || text.starts_with('周')
                 || text.contains("星期")
@@ -200,6 +221,23 @@ pub fn is_ephemeral_date_time_expansion(reading: &str, text: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Strips previously injected ephemeral date/time candidates before asynchronous Stage-2 rescoring
+/// or Route-A neural beam merging so they neither misalign neural bonus scores nor get buried
+/// below page 1 and skipped on re-injection (GitHub #116).
+pub fn strip_date_time_candidates(candidates: &mut Vec<Candidate>, raw_input: &str) {
+    let top_text = candidates.first().map(|c| c.text.clone());
+    let Some(kind) = resolve_shortcut_kind(raw_input, top_text.as_deref()) else {
+        return;
+    };
+    let synthetic_reading = match kind {
+        "date" => "rq",
+        "time" => "sj",
+        "week" => "xq",
+        _ => return,
+    };
+    candidates.retain(|c| !is_ephemeral_date_time_expansion(synthetic_reading, &c.text));
 }
 
 /// Injects offline date/time candidates into `candidates` starting at slot `#2` (never stealing
@@ -222,22 +260,23 @@ fn inject_date_time_candidates_with_dt(
     raw_input: &str,
     dt: LocalDateTime,
 ) {
-    let items = date_time_expansions(raw_input, dt);
+    let top_text = candidates.first().map(|c| c.text.clone());
+    let kind = resolve_shortcut_kind(raw_input, top_text.as_deref());
+    let items = date_time_expansions_for_kind(kind, dt);
     if items.is_empty() {
         return;
     }
+    // Always remove any previously misplaced copies (e.g. pushed to slot #12 by an async merge)
+    // before anchoring date/time shortcuts cleanly at slot #2..#4 (GitHub #116).
+    candidates.retain(|c| !items.iter().any(|item| item == &c.text));
     let consumed_bytes = raw_input.len();
     let base_score = candidates.first().map_or(-1.0, |c| c.score) - 0.05;
     let insert_at = candidates.len().min(1);
-    let mut offset = 0usize;
     for (i, text) in items.into_iter().enumerate() {
-        if candidates.iter().any(|c| c.text == text) {
-            continue;
-        }
         #[allow(clippy::cast_precision_loss)]
         let score = base_score - (i as f32) * 0.01;
         candidates.insert(
-            insert_at + offset,
+            insert_at + i,
             Candidate {
                 text,
                 score,
@@ -245,7 +284,6 @@ fn inject_date_time_candidates_with_dt(
                 consumed_bytes,
             },
         );
-        offset += 1;
     }
 }
 
@@ -316,5 +354,67 @@ mod tests {
         let dt = utc_from_epoch_secs(1_796_482_089);
         assert_eq!((dt.year, dt.month, dt.day, dt.weekday), (2026, 12, 5, 6));
         assert_eq!((dt.hour, dt.minute, dt.second), (14, 48, 9));
+    }
+
+    #[test]
+    fn issue116_strip_and_reanchor_prevents_route_a_date_flash_and_supports_shuangpin() {
+        let dt = LocalDateTime {
+            year: 2026,
+            month: 12,
+            day: 21,
+            weekday: 1,
+            hour: 10,
+            minute: 30,
+            second: 0,
+        };
+        // 1. Exact repro (#116): `riqi` after Route-A appends old Frame-0 date candidate at the
+        //    bottom of the list; strip + re-inject anchors `2026-12-21` back at slot #2!
+        let mut cands = vec![
+            Candidate {
+                text: "日期".to_string(),
+                score: -1.0,
+                kind: MatchKind::Exact,
+                consumed_bytes: 4,
+            },
+            Candidate {
+                text: "日企".to_string(),
+                score: -2.0,
+                kind: MatchKind::Exact,
+                consumed_bytes: 4,
+            },
+            Candidate {
+                text: "2026-12-21".to_string(),
+                score: -9.0,
+                kind: MatchKind::Exact,
+                consumed_bytes: 4,
+            },
+        ];
+        strip_date_time_candidates(&mut cands, "riqi");
+        assert!(!cands.iter().any(|c| c.text == "2026-12-21"));
+        inject_date_time_candidates_with_dt(&mut cands, "riqi", dt);
+        assert_eq!(cands[0].text, "日期");
+        assert_eq!(cands[1].text, "2026-12-21");
+        assert_eq!(cands[2].text, "2026年12月21日");
+
+        // 2. Sibling: Shuangpin `uijm` (`时间`) & `xyqi` (`星期`) expand & stay ephemeral.
+        let mut sp_time = vec![Candidate {
+            text: "时间".to_string(),
+            score: -1.0,
+            kind: MatchKind::Exact,
+            consumed_bytes: 4,
+        }];
+        inject_date_time_candidates_with_dt(&mut sp_time, "uijm", dt);
+        assert_eq!(sp_time[1].text, "10:30");
+        assert!(is_ephemeral_date_time_expansion("uijm", "10:30"));
+
+        let mut sp_week = vec![Candidate {
+            text: "星期".to_string(),
+            score: -1.0,
+            kind: MatchKind::Exact,
+            consumed_bytes: 4,
+        }];
+        inject_date_time_candidates_with_dt(&mut sp_week, "xyqi", dt);
+        assert_eq!(sp_week[1].text, "星期一");
+        assert!(is_ephemeral_date_time_expansion("xyqi", "星期一"));
     }
 }

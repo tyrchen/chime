@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use chime_lexicon::{Lexicon, annotate_chinese_word};
 use chime_phonetics::{
-    FuzzyConfig, ShuangpinScheme, SyllableId, expand_shuangpin_pair, lookup_syllable,
+    FuzzyConfig, ShuangpinScheme, SyllableId, expand_shuangpin_pair_with_fuzzy, lookup_syllable,
 };
 use smallvec::SmallVec;
 
@@ -93,6 +93,14 @@ pub(crate) fn extract_greedy_syllables(
     lower: &str,
     scheme: ShuangpinScheme,
 ) -> Option<SmallVec<[SyllableId; 8]>> {
+    extract_greedy_syllables_with_fuzzy(lower, scheme, &FuzzyConfig::default())
+}
+
+pub(crate) fn extract_greedy_syllables_with_fuzzy(
+    lower: &str,
+    scheme: ShuangpinScheme,
+    fuzzy: &FuzzyConfig,
+) -> Option<SmallVec<[SyllableId; 8]>> {
     if lower.is_empty() {
         return None;
     }
@@ -104,9 +112,10 @@ pub(crate) fn extract_greedy_syllables(
         }
         let mut i = 0usize;
         while i < bytes.len() {
-            let first = expand_shuangpin_pair(scheme, bytes[i], bytes[i + 1])
+            let first = expand_shuangpin_pair_with_fuzzy(scheme, bytes[i], bytes[i + 1], fuzzy)
                 .into_iter()
-                .next()?;
+                .next()?
+                .0;
             out.push(first);
             i += 2;
         }

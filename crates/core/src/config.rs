@@ -214,6 +214,10 @@ pub struct ChimeConfig {
     /// Preedit behavior when tapping `Shift` during active Pinyin input.
     #[serde(default)]
     pub shift_commit_mode: ShiftCommitMode,
+    /// Automatically restore Chinese mode whenever switching back to Chime from another macOS
+    /// input source (e.g. ABC / system IME; GitHub #117).
+    #[serde(default)]
+    pub reset_to_chinese_on_activate: bool,
     /// Treat words starting with an uppercase letter (`Hello`, `Mac`) as direct English input.
     #[serde(default = "default_true")]
     pub uppercase_triggers_english: bool,
@@ -409,6 +413,7 @@ impl Default for ChimeConfig {
             chinese_punctuation: true,
             english_toggle_key: EnglishToggleKey::BothShift,
             shift_commit_mode: ShiftCommitMode::CommitAndToggle,
+            reset_to_chinese_on_activate: false,
             uppercase_triggers_english: true,
             english_auto_correct: true,
             show_status_toast: true,

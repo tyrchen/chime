@@ -1216,4 +1216,21 @@ final class ClientInputTests: XCTestCase {
         XCTAssertFalse(state.processFlagsChanged(toggleRule: "both_shift", keyCode: 0x38, flags: leftShiftFlags, now: 104.20))
         XCTAssertTrue(state.processFlagsChanged(toggleRule: "both_shift", keyCode: 0x38, flags: [], now: 104.28))
     }
+
+    func testIssue117InputSourceSwitchResetsToChineseOnlyWhenReturningFromOtherIME() {
+        // 1. Exact repro (#117): user left Chime in inline English, switched to ABC, then switched
+        //    back to Chime with `reset_to_chinese_on_activate == true` -> resets to Chinese!
+        var policy = ChimeInputSourceActivationPolicy(initiallySelected: true)
+        XCTAssertFalse(policy.shouldResetToChinese(isChimeNowSelected: false, resetEnabled: true, isInlineEnglish: true))
+        XCTAssertTrue(policy.shouldResetToChinese(isChimeNowSelected: true, resetEnabled: true, isInlineEnglish: true))
+
+        // 2. Sibling: window/app focus change while staying on Chime does NOT override English mode.
+        XCTAssertFalse(policy.shouldResetToChinese(isChimeNowSelected: true, resetEnabled: true, isInlineEnglish: true))
+
+        // 3. Boundary counter-examples: disabled option or already Chinese never triggers a toggle.
+        XCTAssertFalse(policy.shouldResetToChinese(isChimeNowSelected: false, resetEnabled: false, isInlineEnglish: true))
+        XCTAssertFalse(policy.shouldResetToChinese(isChimeNowSelected: true, resetEnabled: false, isInlineEnglish: true))
+        XCTAssertFalse(policy.shouldResetToChinese(isChimeNowSelected: false, resetEnabled: true, isInlineEnglish: false))
+        XCTAssertFalse(policy.shouldResetToChinese(isChimeNowSelected: true, resetEnabled: true, isInlineEnglish: false))
+    }
 }

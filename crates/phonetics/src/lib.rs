@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 pub use crate::{
-    shuangpin::{ShuangpinScheme, expand_shuangpin_initial, expand_shuangpin_pair},
+    shuangpin::{
+        ShuangpinScheme, expand_shuangpin_initial, expand_shuangpin_pair,
+        expand_shuangpin_pair_with_fuzzy, shuangpin_initial_mask_with_fuzzy,
+    },
     syllables::{
         SyllableId, canonical_syllable, char_tone_mask, char_tone_mask_for_syllable,
         is_pinyin_initial, is_proper_syllable_prefix, is_valid_syllable, lookup_syllable,
@@ -287,7 +290,38 @@ impl FuzzyConfig {
         out
     }
 
-    fn expand_final<'a>(&self, rest: &'a str) -> SmallVec<[(&'a str, u32); 2]> {
+    /// Expands a Mandarin initial (`"z"`, `"zh"`, `"f"`, `"h"`, `"n"`, `"l"`, `"r"`, …) into its
+    /// enabled fuzzy variants and edit counts. Shared by Full Pinyin [`Self::expand`] and
+    /// Shuangpin [`crate::shuangpin::expand_shuangpin_pair_with_fuzzy`].
+    #[must_use]
+    pub(crate) fn expand_initial<'a>(&self, init: &'a str) -> SmallVec<[(&'a str, u32); 3]> {
+        let mut out = SmallVec::new();
+        out.push((init, 0));
+        match init {
+            "zh" if self.z_zh => out.push(("z", 1)),
+            "z" if self.z_zh => out.push(("zh", 1)),
+            "ch" if self.c_ch => out.push(("c", 1)),
+            "c" if self.c_ch => out.push(("ch", 1)),
+            "sh" if self.s_sh => out.push(("s", 1)),
+            "s" if self.s_sh => out.push(("sh", 1)),
+            "n" if self.n_l => out.push(("l", 1)),
+            "l" => {
+                if self.n_l {
+                    out.push(("n", 1));
+                }
+                if self.r_l {
+                    out.push(("r", 1));
+                }
+            }
+            "r" if self.r_l => out.push(("l", 1)),
+            "f" if self.f_h => out.push(("h", 1)),
+            "h" if self.f_h => out.push(("f", 1)),
+            _ => {}
+        }
+        out
+    }
+
+    pub(crate) fn expand_final<'a>(&self, rest: &'a str) -> SmallVec<[(&'a str, u32); 2]> {
         let mut out = SmallVec::new();
         out.push((rest, 0));
 

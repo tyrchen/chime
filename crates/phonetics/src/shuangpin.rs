@@ -3,7 +3,10 @@
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
-use crate::syllables::{SyllableId, lookup_syllable};
+use crate::{
+    FuzzyConfig,
+    syllables::{SyllableId, lookup_syllable},
+};
 
 /// Supported Pinyin keyboard schemes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,11 +59,91 @@ pub fn expand_shuangpin_pair(scheme: ShuangpinScheme, c1: u8, c2: u8) -> SmallVe
     out
 }
 
+/// Expands a 2-letter ASCII key pair under the given Shuangpin scheme into valid [`SyllableId`]s
+/// together with fuzzy penalties `(id, penalty, is_fuzzy)`.
+///
+/// Unlike post-hoc syllable expansion, this expands enabled fuzzy initials (`z/zh`, `c/ch`, `s/sh`,
+/// `n/l`, `f/h`, `r/l`) and finals (`an/ang`, `en/eng`, `in/ing`, `ian/iang`, `uan/uang`, `ue/ve`)
+/// **before** syllable lookup so Shuangpin fuzzy pairs whose raw pre-fuzzy combination is not a
+/// valid Mandarin syllable (e.g. Xiaohe `f+l` -> `fuang` -> `huang`, `s+l` -> `suang` -> `shuang`,
+/// `d+b` -> `din` -> `ding`, `l+f` -> `len` -> `leng`, `r+d` -> `rai` -> `lai`) work seamlessly
+/// across all Shuangpin schemes (GitHub #115).
+#[must_use]
+pub fn expand_shuangpin_pair_with_fuzzy(
+    scheme: ShuangpinScheme,
+    c1: u8,
+    c2: u8,
+    fuzzy: &FuzzyConfig,
+) -> SmallVec<[(SyllableId, f32, bool); 6]> {
+    let mut out: SmallVec<[(SyllableId, f32, bool); 6]> = SmallVec::new();
+    if scheme == ShuangpinScheme::Full
+        || !c1.is_ascii_lowercase()
+        || !(c2.is_ascii_lowercase() || (scheme == ShuangpinScheme::Microsoft && c2 == b';'))
+    {
+        return out;
+    }
+
+    let mut push_unique = |id: SyllableId, pen: f32, is_fuzzy: bool| {
+        if let Some(existing) = out.iter_mut().find(|(eid, _, _)| *eid == id) {
+            if pen < existing.1 || (!is_fuzzy && existing.2) {
+                *existing = (id, pen, is_fuzzy);
+            }
+        } else {
+            out.push((id, pen, is_fuzzy));
+        }
+    };
+
+    // Zero-initial two-key vowel rules shared across Xiaohe & Ziranma (e.g. `aa`->`a`, `an`->`an`).
+    if let Some(zero_syl) = zero_initial_pair(scheme, c1, c2)
+        && let Some(id) = lookup_syllable(zero_syl)
+    {
+        push_unique(id, 0.0, false);
+        for (fid, pen) in fuzzy.expand(zero_syl) {
+            push_unique(fid, pen, true);
+        }
+        return out;
+    }
+
+    let raw_initial = map_initial(scheme, c1);
+    if raw_initial.is_empty() {
+        return out;
+    }
+
+    let initial_variants = fuzzy.expand_initial(raw_initial);
+    for fin in map_finals(scheme, c2) {
+        for (fin_var, fin_edits) in fuzzy.expand_final(fin) {
+            for &(init_var, init_edits) in &initial_variants {
+                let composed = compose_initial_final(init_var, fin_var);
+                if let Some(id) = lookup_syllable(&composed) {
+                    let total_edits = init_edits + fin_edits;
+                    #[allow(clippy::cast_precision_loss)]
+                    let pen = (total_edits as f32) * fuzzy.fuzzy_penalty;
+                    push_unique(id, pen, total_edits > 0);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Positions where a one-key syllable participates in a parse with the fewest omitted finals.
 /// Keep *all* tied segmentations for language-model scoring. A valid sequence of complete
 /// pairs therefore never sprouts abbreviation candidates. Apostrophes are hard boundaries.
 #[must_use]
 pub fn shuangpin_initial_mask(scheme: ShuangpinScheme, keys: &[u8]) -> Vec<bool> {
+    shuangpin_initial_mask_with_fuzzy(scheme, keys, &FuzzyConfig::default())
+}
+
+/// Fuzzy-aware variant of [`shuangpin_initial_mask`]: recognizes 2-key Shuangpin pairs that become
+/// valid Mandarin syllables via enabled fuzzy rules (`f+l -> huang`, `d+b -> ding`, `s+l ->
+/// shuang`) as complete pairs instead of splitting them into two single-key abbreviations (GitHub
+/// #115).
+#[must_use]
+pub fn shuangpin_initial_mask_with_fuzzy(
+    scheme: ShuangpinScheme,
+    keys: &[u8],
+    fuzzy: &FuzzyConfig,
+) -> Vec<bool> {
     let n = keys.len();
     let mut singles = vec![false; n];
     if scheme == ShuangpinScheme::Full || n == 0 {
@@ -68,7 +151,7 @@ pub fn shuangpin_initial_mask(scheme: ShuangpinScheme, keys: &[u8]) -> Vec<bool>
     }
     let pairs: Vec<bool> = keys
         .windows(2)
-        .map(|p| !expand_shuangpin_pair(scheme, p[0], p[1]).is_empty())
+        .map(|p| !expand_shuangpin_pair_with_fuzzy(scheme, p[0], p[1], fuzzy).is_empty())
         .collect();
     let initial = |i: usize| {
         !map_initial(scheme, keys[i]).is_empty()
@@ -330,5 +413,84 @@ mod tests {
 
         let xt = expand_shuangpin_pair(ShuangpinScheme::Xiaohe, b'x', b't');
         assert_eq!(canonical_syllable(xt[0]), "xue");
+    }
+
+    #[test]
+    fn issue115_shuangpin_fuzzy_expands_invalid_pre_fuzzy_pairs_and_guards_disabled() {
+        let classic = FuzzyConfig::classic();
+        let off = FuzzyConfig::default();
+
+        // 1. Exact repros (Xiaohe): raw pair is NOT a valid Mandarin syllable without fuzzy!
+        let fl: Vec<&str> =
+            expand_shuangpin_pair_with_fuzzy(ShuangpinScheme::Xiaohe, b'f', b'l', &classic)
+                .into_iter()
+                .map(|(id, _, _)| canonical_syllable(id))
+                .collect();
+        assert!(
+            fl.contains(&"huang"),
+            "f+l with f_h should expand to huang: {fl:?}"
+        );
+        assert!(
+            expand_shuangpin_pair_with_fuzzy(ShuangpinScheme::Xiaohe, b'f', b'l', &off).is_empty()
+        );
+
+        let sl: Vec<&str> =
+            expand_shuangpin_pair_with_fuzzy(ShuangpinScheme::Xiaohe, b's', b'l', &classic)
+                .into_iter()
+                .map(|(id, _, _)| canonical_syllable(id))
+                .collect();
+        assert!(
+            sl.contains(&"shuang"),
+            "s+l with s_sh should expand to shuang: {sl:?}"
+        );
+
+        let db: Vec<&str> =
+            expand_shuangpin_pair_with_fuzzy(ShuangpinScheme::Xiaohe, b'd', b'b', &classic)
+                .into_iter()
+                .map(|(id, _, _)| canonical_syllable(id))
+                .collect();
+        assert!(
+            db.contains(&"ding"),
+            "d+b with in_ing should expand to ding: {db:?}"
+        );
+
+        let lf: Vec<&str> =
+            expand_shuangpin_pair_with_fuzzy(ShuangpinScheme::Xiaohe, b'l', b'f', &classic)
+                .into_iter()
+                .map(|(id, _, _)| canonical_syllable(id))
+                .collect();
+        assert!(
+            lf.contains(&"leng"),
+            "l+f with en_eng should expand to leng: {lf:?}"
+        );
+
+        // 2. Sibling schemes: Ziranma `f+d -> huang`, `d+n -> ding`; `r_l` `r+d -> lai`.
+        let zd: Vec<&str> =
+            expand_shuangpin_pair_with_fuzzy(ShuangpinScheme::Ziranma, b'f', b'd', &classic)
+                .into_iter()
+                .map(|(id, _, _)| canonical_syllable(id))
+                .collect();
+        assert!(
+            zd.contains(&"huang"),
+            "Ziranma f+d should expand to huang: {zd:?}"
+        );
+
+        let mut rl = FuzzyConfig::default();
+        rl.r_l = true;
+        let rd: Vec<&str> =
+            expand_shuangpin_pair_with_fuzzy(ShuangpinScheme::Xiaohe, b'r', b'd', &rl)
+                .into_iter()
+                .map(|(id, _, _)| canonical_syllable(id))
+                .collect();
+        assert!(
+            rd.contains(&"lai"),
+            "Xiaohe r+d with r_l should expand to lai: {rd:?}"
+        );
+
+        // 3. Initial mask treats valid fuzzy pair `db` as a complete pair (NOT 2 abbreviations!).
+        let mask_on = shuangpin_initial_mask_with_fuzzy(ShuangpinScheme::Xiaohe, b"db", &classic);
+        assert_eq!(mask_on, vec![false, false]);
+        let mask_off = shuangpin_initial_mask_with_fuzzy(ShuangpinScheme::Xiaohe, b"db", &off);
+        assert_eq!(mask_off, vec![true, true]);
     }
 }

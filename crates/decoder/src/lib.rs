@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use chime_lexicon::{Lexicon, UserStore, WordEntry};
 use chime_phonetics::{
     CodeSwitchSignal, FuzzyConfig, ShuangpinScheme, SyllableId, TouchKeyHint, classify_code_switch,
-    expand_shuangpin_initial, expand_shuangpin_pair, generate_touch_typo_variants,
-    generate_typo_variants, lookup_syllable,
+    expand_shuangpin_initial, expand_shuangpin_pair, expand_shuangpin_pair_with_fuzzy,
+    generate_touch_typo_variants, generate_typo_variants, lookup_syllable,
+    shuangpin_initial_mask_with_fuzzy,
 };
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -24,10 +25,11 @@ pub use crate::linguistics::{
 use crate::linguistics::{
     combine_beam_kind, compute_canonical_boundary_masks, cross_boundary_compound_chars,
     expand_fuzzy_prefix_queries, extract_context_anchors, extract_greedy_syllables,
-    format_corrected_english_surface, has_explicit_feminine_antecedent, has_feminine_or_neuter_cue,
-    is_grammatical_affix, is_transparent_particle, matches_expected_clause_prefix,
-    merge_match_kind, promote_or_synthesize_pronoun_twin, prosodic_clitic_cohesion,
-    select_neural_checkpoints, starts_with_tech_acronym_plus_pinyin, syntactic_transition_penalty,
+    extract_greedy_syllables_with_fuzzy, format_corrected_english_surface,
+    has_explicit_feminine_antecedent, has_feminine_or_neuter_cue, is_grammatical_affix,
+    is_transparent_particle, matches_expected_clause_prefix, merge_match_kind,
+    promote_or_synthesize_pronoun_twin, prosodic_clitic_cohesion, select_neural_checkpoints,
+    starts_with_tech_acronym_plus_pinyin, syntactic_transition_penalty,
 };
 
 /// Provenance of a decoded candidate span, used for UI hints (e.g. subtle typo underline).
@@ -913,12 +915,16 @@ impl LatticeDecoder {
         } else {
             None
         };
-        let shuangpin_single_syls = if ctx.scheme != ShuangpinScheme::Full
+        let shuangpin_single_syls: SmallVec<[SyllableId; 6]> = if ctx.scheme
+            != ShuangpinScheme::Full
             && lower_all.len() == 2
             && !raw_input.contains('\'')
         {
             let b = lower_all.as_bytes();
-            expand_shuangpin_pair(ctx.scheme, b[0], b[1])
+            expand_shuangpin_pair_with_fuzzy(ctx.scheme, b[0], b[1], &ctx.fuzzy)
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect()
         } else {
             SmallVec::new()
         };
@@ -1121,7 +1127,8 @@ impl LatticeDecoder {
         // syllables are typed — kept strictly as `MatchKind::Completion` for Tab-only triggering
         // (never promoted into numbered candidate bar slots, and never matching 3-syllable everyday
         // phrases like `wozhengchang` into obscure opera lines).
-        if let Some(exact_syls) = extract_greedy_syllables(&lower_all, ctx.scheme)
+        if let Some(exact_syls) =
+            extract_greedy_syllables_with_fuzzy(&lower_all, ctx.scheme, &ctx.fuzzy)
             && exact_syls.len() >= 4
         {
             for (q_syls, fz_pen) in expand_fuzzy_prefix_queries(&exact_syls, &ctx.fuzzy) {
@@ -1576,7 +1583,9 @@ impl LatticeDecoder {
                 }
             } else if lead.end == 2 {
                 let b = lower_all.as_bytes();
-                for sid in expand_shuangpin_pair(ctx.scheme, b[0], b[1]) {
+                for (sid, _, _) in
+                    expand_shuangpin_pair_with_fuzzy(ctx.scheme, b[0], b[1], &ctx.fuzzy)
+                {
                     full_tail_syls.push((sid, 2));
                 }
             }
@@ -2024,19 +2033,29 @@ impl LatticeDecoder {
             ctx.touch_hints.len() == n && ctx.touch_hints.iter().any(|h| !h.neighbors.is_empty());
 
         let initial_mask = (ctx.scheme != ShuangpinScheme::Full)
-            .then(|| chime_phonetics::shuangpin::shuangpin_initial_mask(ctx.scheme, bytes));
+            .then(|| shuangpin_initial_mask_with_fuzzy(ctx.scheme, bytes, &ctx.fuzzy));
         for i in start_from..n {
             if bytes[i] == b'\'' {
                 continue;
             }
             if let Some(mask) = &initial_mask {
                 if i + 2 <= n {
-                    for id in expand_shuangpin_pair(ctx.scheme, bytes[i], bytes[i + 1]) {
-                        spans[i].push((i + 2, id, 0.0, MatchKind::Exact));
-                        let canonical = chime_phonetics::canonical_syllable(id);
-                        for (fid, pen) in ctx.fuzzy.expand(canonical) {
-                            spans[i].push((i + 2, fid, -pen, MatchKind::Fuzzy));
-                        }
+                    for (id, pen, is_fuzzy) in expand_shuangpin_pair_with_fuzzy(
+                        ctx.scheme,
+                        bytes[i],
+                        bytes[i + 1],
+                        &ctx.fuzzy,
+                    ) {
+                        spans[i].push((
+                            i + 2,
+                            id,
+                            -pen,
+                            if is_fuzzy {
+                                MatchKind::Fuzzy
+                            } else {
+                                MatchKind::Exact
+                            },
+                        ));
                     }
                     if has_touch_hints {
                         // 2D touch neighbor recovery for Shuangpin pairs.
@@ -3860,5 +3879,68 @@ mod tests {
              Frame-0: {:?}",
             cands.iter().take(5).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_issue115_xiaohe_shuangpin_fuzzy_decodes_single_and_multi_syllable_words() {
+        let mut lex = Lexicon::new();
+        lex.insert_pinyin_word("定", "ding", -3.0, false);
+        lex.insert_pinyin_word("双", "shuang", -3.0, false);
+        lex.insert_pinyin_word("黄", "huang", -3.0, false);
+        lex.insert_pinyin_word("冷", "leng", -3.0, false);
+        lex.insert_pinyin_word("定时", "ding shi", -2.5, false);
+        lex.insert_pinyin_word("双拼", "shuang pin", -2.5, false);
+        lex.insert_pinyin_word("黄河", "huang he", -2.5, false);
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+        let ctx_fuzzy = DecodeContext {
+            scheme: ShuangpinScheme::Xiaohe,
+            fuzzy: chime_phonetics::FuzzyConfig::classic(),
+            ..DecodeContext::default()
+        };
+        let ctx_off = DecodeContext {
+            scheme: ShuangpinScheme::Xiaohe,
+            fuzzy: chime_phonetics::FuzzyConfig::default(),
+            ..DecodeContext::default()
+        };
+
+        // 1. Single-syllable & multi-syllable fuzzy pairs whose pre-fuzzy syllables do NOT exist
+        //    (`db` -> `din` -> `ding`, `sl` -> `suang` -> `shuang`, `fl` -> `fuang` -> `huang`).
+        for (query, expected) in [
+            ("db", "定"),
+            ("sl", "双"),
+            ("fl", "黄"),
+            ("lf", "冷"),
+            ("dbui", "定时"),
+            ("slpb", "双拼"),
+            ("flhe", "黄河"),
+        ] {
+            let on_cands = dec.decode(query, &lex, &store, &ctx_fuzzy);
+            assert!(
+                on_cands
+                    .iter()
+                    .take(3)
+                    .any(|c| c.text == expected && c.consumed_bytes == query.len()),
+                "expected full-span `{expected}` for Xiaohe fuzzy `{query}`, got {:?}",
+                on_cands
+                    .iter()
+                    .take(5)
+                    .map(|c| (&c.text, c.consumed_bytes, c.kind))
+                    .collect::<Vec<_>>()
+            );
+            let off_cands = dec.decode(query, &lex, &store, &ctx_off);
+            assert!(
+                !off_cands
+                    .iter()
+                    .any(|c| c.text == expected && c.consumed_bytes == query.len()),
+                "fuzzy-off must NOT emit full-span `{expected}` for `{query}`: {:?}",
+                off_cands
+                    .iter()
+                    .take(5)
+                    .map(|c| (&c.text, c.consumed_bytes, c.kind))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 }

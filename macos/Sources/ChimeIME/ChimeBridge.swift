@@ -346,6 +346,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
     public var chinese_punctuation: Bool
     public var english_toggle_key: String
     public var shift_commit_mode: String
+    public var reset_to_chinese_on_activate: Bool
     public var uppercase_triggers_english: Bool
     public var english_auto_correct: Bool
     public var show_status_toast: Bool
@@ -389,6 +390,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         chinese_punctuation: true,
         english_toggle_key: "both_shift",
         shift_commit_mode: "commit_and_toggle",
+        reset_to_chinese_on_activate: false,
         uppercase_triggers_english: true,
         english_auto_correct: true,
         show_status_toast: true,
@@ -433,6 +435,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         chinese_punctuation: Bool,
         english_toggle_key: String,
         shift_commit_mode: String,
+        reset_to_chinese_on_activate: Bool = false,
         uppercase_triggers_english: Bool,
         english_auto_correct: Bool,
         show_status_toast: Bool,
@@ -475,6 +478,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.chinese_punctuation = chinese_punctuation
         self.english_toggle_key = english_toggle_key
         self.shift_commit_mode = shift_commit_mode
+        self.reset_to_chinese_on_activate = reset_to_chinese_on_activate
         self.uppercase_triggers_english = uppercase_triggers_english
         self.english_auto_correct = english_auto_correct
         self.show_status_toast = show_status_toast
@@ -520,6 +524,7 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.chinese_punctuation = try c.decodeIfPresent(Bool.self, forKey: .chinese_punctuation) ?? true
         self.english_toggle_key = try c.decodeIfPresent(String.self, forKey: .english_toggle_key) ?? "both_shift"
         self.shift_commit_mode = try c.decodeIfPresent(String.self, forKey: .shift_commit_mode) ?? "commit_and_toggle"
+        self.reset_to_chinese_on_activate = try c.decodeIfPresent(Bool.self, forKey: .reset_to_chinese_on_activate) ?? false
         self.uppercase_triggers_english = try c.decodeIfPresent(Bool.self, forKey: .uppercase_triggers_english) ?? true
         self.english_auto_correct = try c.decodeIfPresent(Bool.self, forKey: .english_auto_correct) ?? true
         self.show_status_toast = try c.decodeIfPresent(Bool.self, forKey: .show_status_toast) ?? true
@@ -907,6 +912,29 @@ public struct ChimeCapsLockToggleState: Sendable {
     }
 }
 
+/// Pure, unit-testable policy deciding whether switching input sources back to Chime should
+/// automatically restore Chinese mode (GitHub #117).
+///
+/// Only triggers on an actual input-source transition (`other IME -> Chime`), never on normal
+/// window/app focus changes while Chime remained the active input source.
+public struct ChimeInputSourceActivationPolicy: Sendable {
+    public private(set) var wasChimeSelected: Bool
+
+    public init(initiallySelected: Bool = true) {
+        self.wasChimeSelected = initiallySelected
+    }
+
+    public mutating func shouldResetToChinese(
+        isChimeNowSelected: Bool,
+        resetEnabled: Bool,
+        isInlineEnglish: Bool
+    ) -> Bool {
+        let switchedBackToChime = !wasChimeSelected && isChimeNowSelected
+        wasChimeSelected = isChimeNowSelected
+        return switchedBackToChime && resetEnabled && isInlineEnglish
+    }
+}
+
 /// Pure, unit-testable modifier-tap state machine for toggling inline Chinese/English mode
 /// (`both_shift`, `left_shift`, `right_shift`, `both_control`, `left_control`, `right_control`,
 /// `caps_lock`, `none`, GitHub #106).
@@ -1113,6 +1141,7 @@ public final class ChimeEngineBridge {
     // Engine-wide modifier tap & English mode state (shared across windows like Sogou / Doubao)
     private var cachedConfig: ChimeConfigDTO = .default
     private var inlineEnglishModeGlobal: Bool = false
+    private var inputSourcePolicy = ChimeInputSourceActivationPolicy(initiallySelected: true)
     private var modifierToggleState = ChimeModifierToggleState()
     private var capsLockToggleState = ChimeCapsLockToggleState()
     private var capsLockClearSweepTask: Task<Void, Never>?
@@ -1255,7 +1284,7 @@ public final class ChimeEngineBridge {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.syncMenuBarEnBadge()
+                self?.handleTISInputSourceChanged()
             }
         }
     }
@@ -1290,6 +1319,25 @@ public final class ChimeEngineBridge {
             }
             presentModeChangeFeedback(resp: resp, controllerKey: activeControllerKey)
         }
+    }
+
+    private func handleTISInputSourceChanged() {
+        let nowSelected = Self.isChimeSelectedInTIS()
+        if inputSourcePolicy.shouldResetToChinese(
+            isChimeNowSelected: nowSelected,
+            resetEnabled: cachedConfig.reset_to_chinese_on_activate,
+            isInlineEnglish: inlineEnglishModeGlobal
+        ) {
+            ensureChineseMode(controllerKey: activeControllerKey)
+        }
+        syncMenuBarEnBadge()
+    }
+
+    private func ensureChineseMode(controllerKey: ObjectIdentifier?) {
+        guard inlineEnglishModeGlobal, let handle else { return }
+        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        let resp = decodeAndFree(chime_toggle_english(handle, sid))
+        inlineEnglishModeGlobal = resp.inline_english_mode
     }
 
     public nonisolated static func currentTISInputSourceID() -> String? {
@@ -1981,7 +2029,7 @@ public final class ChimeEngineBridge {
 
     public func activate(controllerKey: ObjectIdentifier, appBundleId: String, client: AnyObject?) {
         activeControllerKey = controllerKey
-        syncMenuBarEnBadge()
+        handleTISInputSourceChanged()
         if var existing = slots[controllerKey] {
             existing.lastClientObject = client
             slots[controllerKey] = existing

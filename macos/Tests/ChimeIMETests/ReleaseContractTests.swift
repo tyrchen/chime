@@ -54,6 +54,7 @@ final class ReleaseContractTests: XCTestCase {
         cfg.page_size = 7
         cfg.network_proxy = "http://127.0.0.1:7890"
         cfg.date_time_shortcuts = false
+        cfg.reset_to_chinese_on_activate = true
         cfg.single_letter_shortcuts = true
         cfg.voice.allow_clipboard_fallback = true
         cfg.voice.auto_unload_idle = true
@@ -83,6 +84,7 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertEqual(cfg2.page_size, 7)
         XCTAssertEqual(cfg2.network_proxy, "http://127.0.0.1:7890")
         XCTAssertFalse(cfg2.date_time_shortcuts)
+        XCTAssertTrue(cfg2.reset_to_chinese_on_activate)
         XCTAssertTrue(cfg2.single_letter_shortcuts)
         XCTAssertTrue(cfg2.voice.allow_clipboard_fallback)
         XCTAssertTrue(cfg2.voice.auto_unload_idle)
