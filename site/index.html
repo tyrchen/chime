@@ -155,7 +155,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.43.0 · 全栈零 MLX 原生 Metal 3.1 + Liquid Glass 外观 + 双模语音 + 异形词规范 + 夜间自进化飞轮）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.43.1 · 全栈零 MLX 原生 Metal 3.1 + 统一中文数字 ITN + Liquid Glass 外观 + 双模语音 + 夜间自进化飞轮）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -247,7 +247,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.36.0–v0.43.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 异形词规范 + 全拼单字母简拼 + 个人词/词典保底 + 端侧夜间自进化 <code>BI-12L</code> Micro-LoRA + 三阶段正交语音管线 + <code>Rewrite-LoRA v16</code> + Tier-2 · 0 C++ 依赖）</strong></td>
+                <td><code>v0.36.0–v0.43.1</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 异形词规范 + 全拼单字母简拼 + 个人词/词典保底 + 端侧夜间自进化 <code>BI-12L</code> Micro-LoRA + 三阶段正交语音管线 + 统一数字 ITN 引擎 + <code>Rewrite-LoRA v16</code> + Tier-2 · 0 C++ 依赖）</strong></td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
                 <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
@@ -262,9 +262,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.43.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
+                <th>v0.43.1 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.43.0 全栈零 MLX Metal 3.1</th>
+                <th class="num">v0.43.1 全栈零 MLX Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -429,12 +429,12 @@
                 <td class="num"><strong>短句 35 ms 极速 · 长句 &lt;=50% 占空比</strong></td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.43.0</code> · <strong>Typeless 混合双模免提语音 + 大陆异形词规范化 + 安全 IMK 语境读取</strong></td>
+                <td><code>v0.43.0–v0.43.1</code> · <strong>Typeless 混合双模免提语音 + 异形词规范化 + 第一性原理统一中文数字 ITN 与数字守恒校验</strong></td>
                 <td class="num"><strong>0 额外权重</strong></td>
                 <td class="num"><strong>100 条门禁 100/100</strong></td>
                 <td class="num"><strong>反误伤 0.00% (0/27)</strong></td>
-                <td class="num"><strong>12 组规范词 + variants.tsv</strong></td>
-                <td class="num"><strong>免提再按即时收尾（跳过 180 ms 拖尾）</strong></td>
+                <td class="num"><strong>1 词法器 + 3 原语 &lt;0.1 ms</strong></td>
+                <td class="num"><strong>算术/比例/SI/多位数零漏转零丢数</strong></td>
               </tr>
             </tbody>
           </table>
@@ -625,8 +625,25 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.43.0</span>
+                <span class="release-tag">v0.43.1</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-22</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.43.1" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>macOS 15 重复输入法根治、Homebrew Cask、“另存为”防误切英文与第一性原理统一中文数字 ITN</h3>
+            <ul class="release-list">
+              <li><strong>根治 macOS 15 升级后重复 Chime 条目（<code>#111</code>）</strong>：将自动更新暂存目录迁出 <code>~/Library/Input Methods/</code>，识别 macOS 15 规范的 <code>com.apple.inputsources.plist</code>，健康启动跳过冗余注册并通过 <code>CFPreferences</code> 自动去重旧版 <code>HIToolbox.plist</code> 残留项，重启后自动恢复活跃输入源。</li>
+              <li><strong>Homebrew Cask 官方支持（<code>#112</code>）</strong>：同步发布 <code>tyrchen/homebrew-tap</code>，支持 <code>brew install --cask tyrchen/tap/chime</code> 一键安装与升级。</li>
+              <li><strong>修复“另存为”组合键误切英文与弹窗候选栏层级</strong>：在 <code>ChimeModifierToggleState</code> 中追踪 <code>wasTargetDown</code> 与 <code>chordTainted</code>，防止 <code>Cmd+Shift+S</code> 先抬 <code>Cmd</code> 后抬 <code>Shift</code> 误切英文，并提升候选栏与状态浮层层级至 <code>popUpMenuWindow + 2</code>。</li>
+              <li><strong>第一性原理统一中文数字 ITN 与数字守恒校验（<code>numeric_itn</code>）</strong>：以单一中文位值词法器 + 三原语取代 6 套碎片扫描，确定性覆盖算术/尺寸/等式（<code>8×14</code>、<code>3+5=8</code>、<code>满300减50</code>）、比例（<code>16:9</code>）、零下/负数（<code>-5度</code>）、百分/千分比（<code>5‰</code>）、公历月日、ASCII/复合 SI 单位（<code>8厘米</code>）与保尺度规范多位数（<code>一千元 → 1000元</code>、<code>三万五 → 3.5万</code>），Pass 2 <code>Keep</code> 路径等值生效且全局强制校验表达式操作数守恒。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.43.0</span>
                 <span class="release-date">2026-12-20</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.43.0" target="_blank" rel="noopener">GitHub ↗</a>

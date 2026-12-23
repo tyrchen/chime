@@ -12,8 +12,13 @@
 
 **Chime** 是一款专为 **macOS 14+（Apple Silicon）** 打造的 **100% 本地离线、零遥测**中文神经拼音与离线双语语音输入法，使用 **Rust**、**全栈零 MLX 原生 Metal 3.1 推理引擎（0 C++ 依赖）** 与 **Swift 6** 原生 `InputMethodKit` 编写。
 
-在 **`v0.43.0`**（**Liquid Glass 候选栏材质/同心圆角/边距自定义 + 全拼单字母高频简拼 + Typeless 风格轻按免提/长按松手双模语音 + 大陆标准异形词规范化 + 多编码个人词库导入加固**，叠加 `v0.42.0` IMK 加固、长语音节能与蓝牙自恢复）中：
-- **外观定制、拼音效率与语音双模全面升级（`v0.43.0` · 合并社区 PR `#61` / `#108` 并收口 `#56` / `#71` / `#76` / `#87`）**：
+在 **`v0.43.1`**（**macOS 15 升级重复输入法条目根治 + Homebrew Cask 官方一键安装 + “另存为”组合键松键防误切英文与候选栏层级提升 + 语音中文数字第一性原理统一确定性 ITN 引擎与数字守恒校验**，叠加 `v0.43.0` Liquid Glass 外观、双模语音与异形词规范化）中：
+- **macOS 15 升级可靠性、组合键稳健性与第一性原理中文数字 ITN（`v0.43.1` · 合并 `PR #114` 并收口 `#111` / `#112`）**：
+  - **根治 macOS 15 升级后「键盘输入法列表出现两个 Chime」问题（`#111`）**：将自动更新临时暂存目录迁移出 `~/Library/Input Methods/`（改至 `~/Library/Application Support/Chime/.update-staging/`），在 `postinstall` 中识别 macOS 15 规范的 `com.apple.inputsources.plist`，健康启动时跳过冗余 `TISRegisterInputSource` 并通过 `CFPreferences` 自动去重旧版 `com.apple.HIToolbox.plist` 残留项，同时在重启后自动恢复活跃输入源。
+  - **Homebrew Cask 一键安装与升级（`#112`）**：正式维护 `tyrchen/homebrew-tap`，支持 `brew install --cask tyrchen/tap/chime` / `brew upgrade --cask tyrchen/tap/chime` 一键安装、静默升级与干净卸载。
+  - **修复“另存为”(`Cmd+Shift+S`) 误切英文模式与模态弹窗候选栏遮挡**：为 `ChimeModifierToggleState` 增加 `wasTargetDown` 与 `chordTainted` 状态追踪，修复先抬 `Cmd` 再抬 `Shift`/`Ctrl` 时误触发单击切换英文的问题，并将候选栏与状态浮层层级提升至 `popUpMenuWindow + 2`，避免被系统保存弹窗压住。
+  - **第一性原理统一中文数字确定性 ITN 引擎与全局数字序列守恒律（`chime-rewrite::numeric_itn`）**：以唯一位值词法器（`scan_zh_int_end`）取代 6 套割裂扫描逻辑，以三原语体系确定性覆盖算术/尺寸/等式（`8×14`、`3+5=8`、`100÷4=25`、`满300减50`）、比例（`16:9`）、百分/千分比（`98.8%`、`5‰`）、零下/负数（`-5度`、`±0.5`）、公历月日（`3月8号`）、ASCII/复合 SI 物理量纲（`64GB`、`8厘米`）及保尺度规范多位数（`一千元 → 1000元`、`第三十七个 → 第37个`、`三万五 → 3.5万`、`四零二 → 402`），并在 Pass 2 `Keep` 分支保持等值格式化、在 `numeric_guard` 中强制校验表达式操作数守恒（彻底杜绝 Pass 2 漏转与丢数幻觉）。
+- **延续 `v0.43.0` 外观定制、拼音效率与语音双模全面升级（合并社区 PR `#61` / `#108` 并收口 `#56` / `#71` / `#76` / `#87`）**：
   - **候选栏 Liquid Glass / 毛玻璃材质、同心圆角与边距自定义（`PR #61`）**：支持在 **偏好设置 → 排版与外观** 中自由切换系统毛玻璃（Vibrancy）与 macOS 26 原生 Liquid Glass 材质（macOS 14/15 自动优雅降级），精细调节面板圆角（0–24 pt 同心圆角几何自动夹紧）及垂直/水平内边距，实时预览所见即所得。
   - **全拼单字母高频简拼（`#56` / `PR #108`）**：新增可选开关「全拼单字母简拼」，在全拼下输入单个声母（如 `d`、`h`、`m`、`n`）即可直接列出该声母下高频常用字（`的`、`好`、`吗`、`你`），并接入常规个人习惯词频学习，关闭后零残留。
   - **Typeless 风格语音热键双模（`#87`）**：新增 **按住说话（默认）/ 混合双模（轻按免提、长按松手）/ 单击切换** 三种触发方式；轻按语音热键（`< 0.32 s` 无组合键）即可进入免提录音（再按即刻收尾跳过拖尾延迟、按 `Esc` 取消），长按仍维持松手即上屏。
@@ -37,11 +42,11 @@
 
 - **在线交互体验与下载中心**：[https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
 - **学术论文预印本（PDF）**：[*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf)（Typst 源码位于 [`paper/`](paper/)）
-- **最新发布版本（`v0.43.0`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **最新发布版本（`v0.43.1`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## 下载与安装（`v0.43.0`）
+## 下载与安装（`v0.43.1`）
 
 系统要求：**macOS 14.0（Sonoma）/ macOS 15（Sequoia）/ macOS 26（Tahoe）及以上**，搭载 **Apple Silicon（`M1` / `M2` / `M3` / `M4` / `M5`）** 的 Mac。
 
@@ -62,9 +67,9 @@ brew uninstall --cask tyrchen/tap/chime
 
 | 发布产物 | 下载直链 | 体积 | 说明 |
 | :--- | :--- | ---: | :--- |
-| **macOS 全功能安装包（`.pkg`）** | [**`Chime-v0.43.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `153 MB` | 内置 **全栈零 MLX 原生 Metal 3.1 引擎（`11 MB` 零 C++ 主二进制）** + `v0.30.0` BI-12L SNLM + **Liquid Glass 候选栏外观自定义 + 全拼单字母简拼 + Typeless 混合双模语音 + 异形词规范化 + 多编码个人词库导入加固** + 端侧夜间自进化飞轮 + Apple Notes/DOIT IMK 加固 + 蓝牙耳麦自恢复 + 长语音节能 + 三阶段正交语音管线（`entity_guard` / `numeric_guard`）+ `EAGLE-1L` + 智能标点头 + `78 KB` 增量流式因果神经 VAD v2（兼容 `M1–M5` / `macOS 14.0+`）；安装至 `~/Library/Input Methods/Chime.app`，此后升级走 **`13.7 MB` 瘦身差分包**，**无需密码/指纹、静默完成且自动同步更新已安装模型与卡带** |
-| **便携版应用包（`.zip`）** | [**`Chime-v0.43.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `153 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
-| **瘦身增量应用包（自动更新）** | [**`Chime-app-v0.43.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.43.0/Chime-app-v0.43.0-macos-arm64.zip) | `13.7 MB` | 仅包含 App 二进制与资源，供内置更新器静默差分升级使用 |
+| **macOS 全功能安装包（`.pkg`）** | [**`Chime-v0.43.1-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `153 MB` | 内置 **全栈零 MLX 原生 Metal 3.1 引擎（`11 MB` 零 C++ 主二进制）** + `v0.30.0` BI-12L SNLM + **macOS 15 重复输入法根治 + “另存为”防误切英文 + 第一性原理统一中文数字 ITN 引擎** + Liquid Glass 外观自定义 + 全拼单字母简拼 + Typeless 混合双模语音 + 异形词规范化 + 端侧夜间自进化飞轮 + Apple Notes/DOIT IMK 加固 + 蓝牙耳麦自恢复 + 长语音节能 + 三阶段正交语音管线（`entity_guard` / `numeric_guard`）+ `EAGLE-1L` + 智能标点头 + `78 KB` 增量流式因果神经 VAD v2（兼容 `M1–M5` / `macOS 14.0+`）；安装至 `~/Library/Input Methods/Chime.app`，此后升级走 **`13.7 MB` 瘦身差分包**，**无需密码/指纹、静默完成且自动同步更新已安装模型与卡带** |
+| **便携版应用包（`.zip`）** | [**`Chime-v0.43.1-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `153 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
+| **瘦身增量应用包（自动更新）** | [**`Chime-app-v0.43.1-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.43.1/Chime-app-v0.43.1-macos-arm64.zip) | `13.7 MB` | 仅包含 App 二进制与资源，供内置更新器静默差分升级使用 |
 | **双向语音润色引擎（`v0.28.4`）** | [**`chime-voice-edit-tagger-v0.28.4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.28.4/chime-voice-edit-tagger-v0.28.4.zip) | `74.4 MB` | 6 层双向 `Qwen3-0.6B` 51K 无损词表 4-bit 原生 Metal 3.1 编辑标注引擎，Pass 2 耗时 **`~4.3 ms`**、数学零幻觉/零截断；可在 **偏好设置 → 语音输入** 一键按需安装 |
 | **统一润色 & 改写 LoRA（`v0.40.0` · `v16`）** | [**`chime-rewrite-lora-qwen3-1.7b-r16-v16.zip`**](https://github.com/tyrchen/chime/releases/download/v0.40.0/chime-rewrite-lora-qwen3-1.7b-r16-v16.zip) | `15.3 MB` | Rank-16 `v16` 通用中文数字 ITN + 开放域同音/吞音纠错统一语音润色 LoRA，挂载于单一常驻 `Qwen3-1.7B` 改写进程（数字 ITN 语义 `93.3%`、双负样本 `0%` 误改、`KEEP p50 23 ms`） |
 | **标准版离线语音包（0.6B · 默认推荐）** | [**`chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.23.0/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip) | `456 MB` | 默认推荐：`Wave 15` 联合编解码 QAT（`a4e8d4-g64`），结合 `v0.38.0` 零额外内存 `BI-12L` 同音贝叶斯救援，双语技术词偏置 + 自动 ITN 与句首重说回退、零静音回声；推荐在 **偏好设置 → 语音输入** 一键安装 |
@@ -151,11 +156,11 @@ brew uninstall --cask tyrchen/tap/chime
 | **`v0.18.0–v0.22.0` · 动态个人实体 + Route-A 混合简拼 + 混输纠错 + `.chimesync` 跨端同步（纯单模型）** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (`MRR 0.9707`) | **`94.06%`** (**`MRR 0.9530`**, `code_switch +5.08%`) | — | **`82.07%`** (`Hit@5 91.25%`) |
 | **`v0.18.0–v0.22.0` · + 可选 `<500 MB` `14B-BI-16L` Tier-2（门控 14.5%）** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.10%`** (`MRR 0.9746`) | **`94.55%`** (`MRR 0.9560`) | — | — |
 | **`v0.35.0` · `v0.30.0` BI-12L + 融合权重校准 + Shared Prefix KV + 多音字先验（MLX）** | **`139.6 MB`** | **`95.0%+`** | **`95.47%`** (`MRR 0.9711`) | **`95.54%`** (`p50 88.0 ms`, `polyphone 100%`) | — | **`82.07%`** (`Hit@5 91.25%`) |
-| **`v0.36.0–v0.43.0` · 全栈零 MLX 原生 Metal 3.1（键盘 + 异形词规范 + 全拼单字母简拼 + 个人词/词典保底 + 端侧夜间自进化 `BI-12L` Micro-LoRA + 三阶段正交语音管线 + `Rewrite-LoRA v16` + Tier-2 · 0 C++ 依赖）** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (**`p50 40.7 ms`**) | **`95.35%`** (**`p50 67.5 ms`**, **`-89.7%` CPU**) | — | **`82.07%`** (`Hit@5 91.25%`) |
+| **`v0.36.0–v0.43.1` · 全栈零 MLX 原生 Metal 3.1（键盘 + 异形词规范 + 全拼单字母简拼 + 个人词/词典保底 + 端侧夜间自进化 `BI-12L` Micro-LoRA + 三阶段正交语音管线 + 统一数字 ITN 引擎 + `Rewrite-LoRA v16` + Tier-2 · 0 C++ 依赖）** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (**`p50 40.7 ms`**) | **`95.35%`** (**`p50 67.5 ms`**, **`-89.7%` CPU**) | — | **`82.07%`** (`Hit@5 91.25%`) |
 
-### `v0.43.0` 全栈零 MLX 原生 Metal 3.1 vs `v0.35.0` MLX 实测对比（Apple M5 Pro 本机）
+### `v0.43.1` 全栈零 MLX 原生 Metal 3.1 vs `v0.35.0` MLX 实测对比（Apple M5 Pro 本机）
 
-| 评测维度 | `v0.35.0` MLX 基线 | `v0.43.0` 全栈零 MLX Metal 3.1 | 改善幅度 |
+| 评测维度 | `v0.35.0` MLX 基线 | `v0.43.1` 全栈零 MLX Metal 3.1 | 改善幅度 |
 | :--- | ---: | ---: | :--- |
 | **盲测 `test_holdout` (1,010 条, `beam=6`) Acc@1 / Hit@3** | `95.25% / 97.23%` | **`95.35% / 97.43%`** | **`+0.10% / +0.20%`**（`MRR 0.9627 → 0.9640`） |
 | **盲测 `test_holdout` 延迟 `p50 / p95 / p99`** | `83.8 / 302.2 / 383.8 ms` | **`67.5 / 226.3 / 264.1 ms`** | **`-19.4% / -25.1% / -31.2%`**（`dev_suite p50 40.7 ms`） |
@@ -164,7 +169,7 @@ brew uninstall --cask tyrchen/tap/chime
 | **`Chime.app` 主二进制 / 瘦身更新包 / `mlx.metallib`** | `28 MB` / `18.2 MB` / `1.4 MB` | **`11 MB` / `13.2 MB` / `0 B`** | **主二进制 `-61%`、零 `libc++` 依赖、全量构建提速 `~6.7×`** |
 | **离线语音（`Pro 1.7B` + 流式 VAD + Pass 2 `SPEC_K=7`）** | VAD `25 ms` · P1 `229 ms` · P2 `173 ms` | **VAD `0.05 ms` · P1 `47–119 ms` · P2 `93–152 ms`** | **VAD `300×+`、语音全链路提速 `2–3×`（100% 数学无损）** |
 
-### 离线双语语音 ASR & Chime Deliver Protocol v1 演进（`v0.19.0 → v0.43.0` · Wave 5 → 三阶段正交语音管线 + 双模免提触发 & 异形词规范 + `Rewrite-LoRA v16`）
+### 离线双语语音 ASR & Chime Deliver Protocol v1 演进（`v0.19.0 → v0.43.1` · Wave 5 → 三阶段正交语音管线 + 统一中文数字 ITN 引擎 + 双模免提触发 & 异形词规范 + `Rewrite-LoRA v16`）
 
 | 版本与模型配置（120K 词表 `Qwen3-ASR`） | 模型体积 | `FLEURS` CER ↓ | `ASCEND` 实声混说 ↓ | 技术词有偏置 CER / 召回 | `Deliver-75` (`Act` / `FR` / `Sil`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -182,7 +187,7 @@ brew uninstall --cask tyrchen/tap/chime
 | **`v0.41.0` · 端侧夜间自进化飞轮（个人混淆图 + 个人重排器 + `BI-12L` Micro-LoRA）+ `entity_guard` + 5,686 词 `tech-developer` + 缓存 `HotwordBiasTrie`** | **`+65 KB Micro-LoRA`** | **60 条金丝雀 `60/60`** | **端侧增量增益 `+8.1%`** | **`tech-developer` `5,686` 词** | **短句 `~105 ms` · `< 650 ms` 夜间收敛** |
 | **`v0.41.1` · 语音管线纯减法三阶段正交重构（`-2,090` 行）+ `chime replay-gate` 四维门禁** | **`-2,090` 行代码** | **100 条门禁 `100/100`** | **反误伤 `0.00%` (`0/27`)** | **DB 挖掘 `100%` (`36/36`)** | **实声温态 `P50 108 ms` · 长句 `P95 192 ms`** |
 | `v0.42.0` · 静音 0% GPU 休眠 + 长语音占空比节流 + 蓝牙 HFP/SCO 自恢复 + IMK 兼容加固 | 0 额外权重 | 100 条门禁 `100/100` | 反误伤 `0.00%` (`0/27`) | 尾静音预览 `0%` GPU | 短句 `<8s` 保持 `35 ms` 节拍 · 长句 `<=50%` 占空比 |
-| **`v0.43.0` · Typeless 混合双模（轻按免提 + 长按松手）+ 大陆异形词规范化 + 安全 IMK 语境读取** | **0 额外权重** | **100 条门禁 `100/100`** | **反误伤 `0.00%` (`0/27`)** | **12 组规范词 + `variants.tsv`** | **免提再按跳过 180 ms 拖尾即时收尾** |
+| **`v0.43.0–v0.43.1` · Typeless 混合双模 + 异形词规范化 + 统一确定性中文数字 ITN 与数字守恒律** | **0 额外权重** | **100 条门禁 `100/100`** | **反误伤 `0.00%` (`0/27`)** | **1 词法器 + 3 原语 `<0.1 ms`** | **算术/比例/SI/多位数零漏转零丢数** |
 
 - **`v0.22.0` 实测亮点（Apple Silicon Metal 纯 Rust）**：
   - **双档离线语音自由切换（460 MB 标准版 vs 853 MB Mac Pro 旗舰版）**：在「偏好设置 → 语音输入」中支持一键切换两档模型；`Wave 15 0.6B` 经 `Pro 1.7B` 教师知识蒸馏后比 `v0.21` 体积缩小 `90 MB`（`550 → 460 MB`），同时真实人声中英混说（`ASCEND`）CER 从 `17.22%` 暴降 **2.1×** 至 **`8.10%`**、`Deliver-75` 达 **`75/75 (100%)`**、`Deliver CER` 降至 **`5.58%`**；Mac 旗舰 **`Pro 1.7B`** 进一步压至 `FLEURS 4.71%`、`ASCEND 5.79%`、`Deliver CER 5.04%`（`24/24` 毕业测试满分）。
