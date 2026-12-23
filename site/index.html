@@ -155,7 +155,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.43.1 · 全栈零 MLX 原生 Metal 3.1 + 统一中文数字 ITN + Liquid Glass 外观 + 双模语音 + 夜间自进化飞轮）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.44.0 · 全栈零 MLX 原生 Metal 3.1 + 无冲突 Caps Lock + 双拼模糊音 + 统一中文数字 ITN + Liquid Glass）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -247,7 +247,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.36.0–v0.43.1</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 异形词规范 + 全拼单字母简拼 + 个人词/词典保底 + 端侧夜间自进化 <code>BI-12L</code> Micro-LoRA + 三阶段正交语音管线 + 统一数字 ITN 引擎 + <code>Rewrite-LoRA v16</code> + Tier-2 · 0 C++ 依赖）</strong></td>
+                <td><code>v0.36.0–v0.44.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 双拼模糊音/日期防闪烁 + 无冲突 Caps Lock + 异形词规范 + 全拼单字母简拼 + 端侧夜间自进化 <code>BI-12L</code> Micro-LoRA + 三阶段正交语音管线 + 统一数字 ITN 引擎 + <code>Rewrite-LoRA v16</code> + Tier-2 · 0 C++ 依赖）</strong></td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
                 <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
@@ -262,9 +262,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.43.1 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
+                <th>v0.44.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.43.1 全栈零 MLX Metal 3.1</th>
+                <th class="num">v0.44.0 全栈零 MLX Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -429,7 +429,7 @@
                 <td class="num"><strong>短句 35 ms 极速 · 长句 &lt;=50% 占空比</strong></td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.43.0–v0.43.1</code> · <strong>Typeless 混合双模免提语音 + 异形词规范化 + 第一性原理统一中文数字 ITN 与数字守恒校验</strong></td>
+                <td><code>v0.43.0–v0.44.0</code> · <strong>Typeless 混合双模免提语音 + 异形词规范化 + 第一性原理统一中文数字 ITN 与数字守恒校验</strong></td>
                 <td class="num"><strong>0 额外权重</strong></td>
                 <td class="num"><strong>100 条门禁 100/100</strong></td>
                 <td class="num"><strong>反误伤 0.00% (0/27)</strong></td>
@@ -625,8 +625,25 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.43.1</span>
+                <span class="release-tag">v0.44.0</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-23</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.44.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>零权限 Caps Lock 无冲突切中英、自定义菜单栏英文徽章、双拼模糊音根治、日期候选防闪烁与切回恢复中文</h3>
+            <ul class="release-list">
+              <li><strong>零权限 Caps Lock 无冲突瞬切中英（<code>PR #118</code>）</strong>：单按 <code>Caps Lock</code> 瞬切中英文并经由 IOKit 自动清灯（串行队列 + 退出自动还原系统延迟），<code>Shift + Caps Lock</code> 保留真正的大写锁定，零辅助功能权限。</li>
+              <li><strong>自定义菜单栏英文徽章与 <code>中 / 英</code> 浮窗（<code>PR #118</code>）</strong>：支持开关菜单栏英文图标并在方框「英」/ 经典 <code>En</code> / 方框「A」/ 自定义 1–2 字符间自由切换（含控制符/BiDi 净化与等比裁剪缓存），光标浮窗统一为 <code>中 / 英</code>。</li>
+              <li><strong>双拼模式模糊音彻底修复（<code>#115</code>）</strong>：在查音节表前执行声母/韵母前置模糊展开（<code>f+l → huang</code>、<code>s+l → shuang</code>、<code>d+b → ding</code>、<code>l+f → leng</code>、<code>r+d → lai</code>），小鹤、自然码与微软双拼全链路生效。</li>
+              <li><strong>日期候选防闪烁与切回自动恢复中文（<code>#116</code>、<code>#117</code>）</strong>：异步 Route A / 二阶段重排前先剥离临时日期候选再锚定第 2–4 位并支持双拼 <code>日期/时间/星期</code>；新增「从其他输入法切回 Chime 时默认恢复中文模式」可选开关。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.43.1</span>
                 <span class="release-date">2026-12-22</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.43.1" target="_blank" rel="noopener">GitHub ↗</a>
