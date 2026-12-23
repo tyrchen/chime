@@ -1739,3 +1739,250 @@ fn test_issue71_import_external_asset_handles_encodings_formats_and_chimesync() 
     std::fs::write(&bad_sync, "{not valid json").unwrap();
     assert!(engine.import_external_asset(&bad_sync).is_err());
 }
+
+#[test]
+fn recent_oov_personal_names_are_remembered_immediately_across_partial_and_char_by_char_input() {
+    let mut lex = Lexicon::new();
+    lex.insert_pinyin_word("联好城", "lian hao cheng", -3.0, false);
+    lex.insert_pinyin_word("连", "lian", -4.0, false);
+    lex.insert_pinyin_word("联", "lian", -3.5, false);
+    lex.insert_pinyin_word("浩", "hao", -4.2, false);
+    lex.insert_pinyin_word("好", "hao", -2.5, false);
+    lex.insert_pinyin_word("程", "cheng", -4.1, false);
+    lex.insert_pinyin_word("城", "cheng", -3.8, false);
+    lex.insert_pinyin_word("王", "wang", -3.2, false);
+    lex.insert_pinyin_word("小", "xiao", -2.8, false);
+    lex.insert_pinyin_word("明", "ming", -3.1, false);
+    lex.insert_pinyin_word("我", "wo", -1.5, false);
+    lex.insert_pinyin_word("去", "qu", -2.0, false);
+
+    let mut engine = ChimeEngine::with_custom_assets(
+        ChimeConfig::default(),
+        lex,
+        UserStore::new(),
+        #[cfg(feature = "neural-mlx")]
+        None,
+        TuningConfig::default(),
+    );
+    let sid = engine.create_session("com.apple.Notes");
+    let now = 1_720_000_000_u64;
+
+    // 1. Step-by-step partial composition of an OOV 3-char name (`lian'hao'cheng` -> `连` + `浩` + `程`)
+    //    must normalize away apostrophes, record negative feedback against the rejected full-span
+    //    `#1` (`联好城`), and surface `连浩程` at `#1` immediately on the very next input!
+    let mut resp = EngineResponse::default();
+    for &b in b"lian'hao'cheng" {
+        resp = engine.process_key(sid, key(b, 0), now);
+    }
+    assert_eq!(
+        resp.candidates.first().map(|c| c.text.as_str()),
+        Some("联好城")
+    );
+    let idx_lian = engine
+        .candidates_slice(sid, 0, 20)
+        .candidates
+        .iter()
+        .position(|c| c.text == "连")
+        .expect("partial `连` must exist");
+    let _ = engine.select_candidate_global(sid, idx_lian, now + 1);
+    let idx_hao = engine
+        .candidates_slice(sid, 0, 20)
+        .candidates
+        .iter()
+        .position(|c| c.text == "浩")
+        .expect("partial `浩` must exist");
+    let _ = engine.select_candidate_global(sid, idx_hao, now + 2);
+    let idx_cheng = engine
+        .candidates_slice(sid, 0, 20)
+        .candidates
+        .iter()
+        .position(|c| c.text == "程")
+        .expect("tail `程` must exist");
+    let commit = engine.select_candidate_global(sid, idx_cheng, now + 3);
+    assert_eq!(commit.committed_text, "连浩程");
+
+    let auth = engine
+        .user_store()
+        .candidate_authority("lianhaocheng", "连浩程", now + 4);
+    assert_eq!(auth.commit_count, 1);
+    assert!(auth.is_custom_phrase);
+    assert!(
+        auth.neg_pref_count >= 1,
+        "step-by-step override must record negative feedback against rejected `#1` `联好城`"
+    );
+
+    // Retype without apostrophes: Stage-1 immediately ranks `连浩程` at `#1`.
+    let mut next_resp = EngineResponse::default();
+    for &b in b"lianhaocheng" {
+        next_resp = engine.process_key(sid, key(b, 0), now + 10);
+    }
+    assert_eq!(
+        next_resp.candidates.first().map(|c| c.text.as_str()),
+        Some("连浩程"),
+        "remembered OOV name must surface at #1 immediately on next typing: {:?}",
+        next_resp.candidates
+    );
+    let _ = engine.process_key(sid, key(0, 53), now + 11); // Esc
+
+    // 2. Character-by-character consecutive commits (`wang`->`王`, `xiao`->`小`, `ming`->`明`)
+    //    must automatically stitch `("wangxiaoming", "王小明")` as a remembered OOV phrase!
+    for (py, target, dt) in [
+        ("wang", "王", 20_u64),
+        ("xiao", "小", 22),
+        ("ming", "明", 24),
+    ] {
+        let mut r = EngineResponse::default();
+        for &b in py.as_bytes() {
+            r = engine.process_key(sid, key(b, 0), now + dt);
+        }
+        let pos = r
+            .candidates
+            .iter()
+            .position(|c| c.text == target)
+            .expect("single char candidate must exist");
+        let c = engine.select_candidate(sid, pos, now + dt + 1);
+        assert_eq!(c.committed_text, target);
+    }
+    let stitched_auth = engine
+        .user_store()
+        .candidate_authority("wangxiaoming", "王小明", now + 26);
+    assert_eq!(
+        stitched_auth.commit_count, 1,
+        "char-by-char OOV name must be stitched into user_habits"
+    );
+    assert!(stitched_auth.is_custom_phrase);
+
+    // 3. Stop-word sequences (`我` + `去`) must NEVER be stitched into compound habits.
+    for (py, target, dt) in [("wo", "我", 40_u64), ("qu", "去", 41)] {
+        let mut r = EngineResponse::default();
+        for &b in py.as_bytes() {
+            r = engine.process_key(sid, key(b, 0), now + dt);
+        }
+        let pos = r.candidates.iter().position(|c| c.text == target).unwrap();
+        let _ = engine.select_candidate(sid, pos, now + dt);
+    }
+    assert_eq!(
+        engine
+            .user_store()
+            .candidate_authority("woqu", "我去", now + 42)
+            .commit_count,
+        0,
+        "stop-word sequences must not be auto-stitched"
+    );
+}
+
+#[cfg(feature = "neural-mlx")]
+#[test]
+fn route_a_merge_promotes_single_commit_oov_name_and_never_banishes_slot2_protected_candidate() {
+    use chime_decoder::{Candidate, MatchKind};
+    use chime_neural::NeuralBeamCandidate;
+
+    let mut lex = Lexicon::new();
+    lex.insert_pinyin_word("联好城", "lian hao cheng", -3.0, false);
+    lex.insert_pinyin_word("连", "lian", -4.0, false);
+    lex.insert_pinyin_word("浩", "hao", -4.2, false);
+    lex.insert_pinyin_word("程", "cheng", -4.1, false);
+    lex.insert_pinyin_word("测试词", "ce shi ci", -3.2, false);
+
+    let mut engine = ChimeEngine::with_custom_assets(
+        ChimeConfig::default(),
+        lex,
+        UserStore::new(),
+        #[cfg(feature = "neural-mlx")]
+        None,
+        TuningConfig::default(),
+    );
+    let now = 1_720_000_000_u64;
+
+    // 1. Fresh 1-commit OOV name (`连浩程`, zero negative feedback yet — e.g. from char-by-char
+    //    stitching) must still beat `BI-12L` default homophone `联好城` on the very next query.
+    engine
+        .user_store
+        .record_commit("lianhaocheng", "连浩程", "com.apple.Notes", now);
+    let stage1 = vec![
+        Candidate {
+            text: "连浩程".into(),
+            score: -0.9,
+            kind: MatchKind::Exact,
+            consumed_bytes: 12,
+        },
+        Candidate {
+            text: "连".into(),
+            score: -4.0,
+            kind: MatchKind::Exact,
+            consumed_bytes: 4,
+        },
+    ];
+    let ncands = vec![NeuralBeamCandidate {
+        text: "联好城".into(),
+        score: -7.5,
+        lm_log_prob: -7.5,
+        channel_cost: 0.0,
+        consumed_bytes: 12,
+        is_exact: true,
+    }];
+    let merged = engine.merge_route_a_candidates(
+        "com.apple.Notes",
+        "",
+        "lianhaocheng",
+        now + 5,
+        &stage1,
+        ncands,
+    );
+    assert_eq!(
+        merged[0].text,
+        "连浩程",
+        "1-commit OOV personal name must rank #1 after Route A merge: {:?}",
+        merged.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 2. Regression for `protected_lead` (`take_while`): an in-dictionary 1-commit habit at
+    //    index 1 (`测试词`, behind an unprotected neural Top-1 `测视词`) on a long query (`len > 6`)
+    //    with `lead_full_count == 1` must stay at index 1 ahead of single-char partials!
+    engine
+        .user_store
+        .record_commit("ceshici", "测试词", "com.apple.Notes", now);
+    let stage1_in_dict = vec![
+        Candidate {
+            text: "测视词".into(),
+            score: -2.0,
+            kind: MatchKind::Exact,
+            consumed_bytes: 7,
+        },
+        Candidate {
+            text: "测".into(),
+            score: -3.0,
+            kind: MatchKind::Exact,
+            consumed_bytes: 2,
+        },
+        Candidate {
+            text: "测试词".into(),
+            score: -3.5,
+            kind: MatchKind::Exact,
+            consumed_bytes: 7,
+        },
+    ];
+    let ncands_in_dict = vec![NeuralBeamCandidate {
+        text: "测视词".into(),
+        score: -6.0,
+        lm_log_prob: -6.0,
+        channel_cost: 0.0,
+        consumed_bytes: 7,
+        is_exact: true,
+    }];
+    let merged_in_dict = engine.merge_route_a_candidates(
+        "com.apple.Notes",
+        "",
+        "ceshici",
+        now + 5,
+        &stage1_in_dict,
+        ncands_in_dict,
+    );
+    assert_eq!(merged_in_dict[0].text, "测视词");
+    assert_eq!(
+        merged_in_dict[1].text,
+        "测试词",
+        "protected slot #2 candidate must never be banished past partial single chars: {:?}",
+        merged_in_dict.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+}

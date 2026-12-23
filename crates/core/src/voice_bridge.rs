@@ -1021,6 +1021,22 @@ fn entity_information_score(lexicon: &Lexicon, surface: &str) -> f32 {
     lexicon_cjk_unigram_log_prob(lexicon, trimmed).map_or(7.5, |lp| (-lp).clamp(1.0, 9.0))
 }
 
+/// Returns `true` when `surface` is a concise (`2..=6` char) pure-CJK phrase absent from the
+/// static lexicon (`core.imedict`), such as a personal name (`王小明`, `连浩程`, `张聚夫`) even
+/// when its individual characters are common.
+pub(crate) fn is_oov_cjk_phrase(lexicon: &Lexicon, surface: &str) -> bool {
+    let trimmed = surface.trim();
+    let char_count = trimmed.chars().count();
+    if !(2..=6).contains(&char_count)
+        || !trimmed
+            .chars()
+            .all(|c| ('\u{4E00}'..='\u{9FA5}').contains(&c))
+    {
+        return false;
+    }
+    lexicon_cjk_unigram_log_prob(lexicon, trimmed).is_none()
+}
+
 pub(crate) fn is_high_information_entity(lexicon: &Lexicon, surface: &str) -> bool {
     const COMMON_THREE_CHAR_LOG_PROB: f32 = -5.10;
     const COMMON_FOUR_PLUS_CHAR_LOG_PROB: f32 = -5.50;

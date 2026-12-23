@@ -202,6 +202,58 @@ pub struct EngineStatus {
     pub pack_details: Vec<InstalledPackSummary>,
 }
 
+const fn is_compound_stitch_stop_char(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '地'
+            | '得'
+            | '了'
+            | '在'
+            | '是'
+            | '有'
+            | '和'
+            | '不'
+            | '也'
+            | '就'
+            | '都'
+            | '我'
+            | '你'
+            | '他'
+            | '她'
+            | '它'
+            | '们'
+            | '这'
+            | '那'
+            | '个'
+            | '一'
+            | '么'
+            | '什'
+            | '可'
+            | '以'
+            | '要'
+            | '会'
+            | '能'
+            | '到'
+            | '上'
+            | '下'
+            | '里'
+            | '去'
+            | '来'
+            | '对'
+            | '说'
+            | '看'
+            | '好'
+            | '很'
+            | '把'
+            | '被'
+            | '给'
+            | '吗'
+            | '呢'
+            | '吧'
+            | '啊'
+    )
+}
+
 #[derive(Debug, Clone)]
 struct EnAutoCorrectUndo {
     original_word: String,
@@ -218,6 +270,14 @@ struct InputSession {
     partial_prefix: String,
     /// Full original raw keys accumulated for the current sentence (for habit learning).
     full_sentence_keys: String,
+    /// Full-span `#1` candidate rejected when the user enters step-by-step partial selection
+    /// (e.g. picking `连` -> `浩` -> `程` under `lianhaocheng`), so negative feedback is recorded
+    /// against the full reading once composition finishes.
+    initial_rejected_top1: Option<String>,
+    /// Short consecutive pure-CJK commits `(reading, surface, manual_pick, epoch_secs)` for
+    /// automatically stitching character-by-character OOV names (`lian`->`连`, `hao`->`浩`,
+    /// `cheng`->`程` => `lianhaocheng`->`连浩程`). Cleared on punctuation/navigation/Delete/breaks.
+    recent_short_commits: Vec<(String, String, bool, u64)>,
     /// Remaining unconsumed raw ASCII keys.
     raw_buffer: String,
     /// Per-byte 2D touch-zone neighbor hints aligned 1:1 with `raw_buffer`.
@@ -293,6 +353,8 @@ impl InputSession {
             inline_english_mode: false,
             partial_prefix: String::new(),
             full_sentence_keys: String::new(),
+            initial_rejected_top1: None,
+            recent_short_commits: Vec::new(),
             raw_buffer: String::new(),
             touch_hints: Vec::new(),
             left_context: String::new(),
@@ -355,6 +417,7 @@ impl InputSession {
     fn clear_composing(&mut self) {
         self.partial_prefix.clear();
         self.full_sentence_keys.clear();
+        self.initial_rejected_top1 = None;
         self.raw_buffer.clear();
         self.touch_hints.clear();
         self.all_candidates.clear();
@@ -1240,6 +1303,7 @@ impl ChimeEngine {
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
             sess.clear_composing();
             sess.clear_en_tracking();
+            sess.recent_short_commits.clear();
             sess.ghost_suggestion = None;
         }
     }
@@ -1635,6 +1699,7 @@ impl ChimeEngine {
         }
         let sess = &mut self.sessions[idx];
         sess.ghost_suggestion = None;
+        sess.recent_short_commits.clear();
         sess.clear_en_tracking();
         let mut raw_commit = std::mem::take(&mut sess.partial_prefix);
         raw_commit.push_str(&std::mem::take(&mut sess.raw_buffer));
@@ -2196,6 +2261,7 @@ impl ChimeEngine {
                     {
                         self.user_store.revert_commit(&prev_keys, &prev_surf);
                     }
+                    self.sessions[idx].recent_short_commits.clear();
                     self.sessions[idx].ghost_suggestion = None;
                     return EngineResponse {
                         handled: false,
@@ -2209,6 +2275,7 @@ impl ChimeEngine {
                     let rolling_app = self.sessions[idx].app_bundle_id.clone();
                     self.record_app_rolling_context(&rolling_app, "\n");
                     self.sessions[idx].last_auto_committed = None;
+                    self.sessions[idx].recent_short_commits.clear();
                     self.sessions[idx].ghost_suggestion = None;
                 }
                 VirtualKey::Left
@@ -2223,6 +2290,7 @@ impl ChimeEngine {
                     // English/whitespace.
                     self.sessions[idx].left_context.clear();
                     self.sessions[idx].last_committed_char = None;
+                    self.sessions[idx].recent_short_commits.clear();
                     self.sessions[idx].ghost_suggestion = None;
                     self.sessions[idx].ghost_dismissed = false;
                 }
@@ -2273,6 +2341,7 @@ impl ChimeEngine {
                 if let Some(mapped) = self.sessions[idx].punctuation.map_punctuation(ch, prev_ch) {
                     resp.committed_text.push_str(mapped);
                     self.sessions[idx].record_emitted_text(mapped);
+                    self.sessions[idx].recent_short_commits.clear();
                     self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
                     resp.ghost_text = self.sessions[idx]
                         .ghost_suggestion
@@ -2286,6 +2355,7 @@ impl ChimeEngine {
                 let prev_ch = self.sessions[idx].last_committed_char;
                 if let Some(mapped) = self.sessions[idx].punctuation.map_punctuation(ch, prev_ch) {
                     self.sessions[idx].record_emitted_text(mapped);
+                    self.sessions[idx].recent_short_commits.clear();
                     let next_ghost = self.compute_ghost_for_session(idx);
                     self.sessions[idx].ghost_suggestion.clone_from(&next_ghost);
                     return EngineResponse {
@@ -2559,6 +2629,7 @@ impl ChimeEngine {
                 let mut raw_out = std::mem::take(&mut self.sessions[idx].partial_prefix);
                 raw_out.push_str(&std::mem::take(&mut self.sessions[idx].raw_buffer));
                 self.sessions[idx].clear_composing();
+                self.sessions[idx].recent_short_commits.clear();
                 let out = apply_boundary_pangu_spacing(
                     &self.sessions[idx].left_context,
                     &raw_out,
@@ -2589,6 +2660,7 @@ impl ChimeEngine {
                     return Some(self.build_snapshot(idx, true, String::new()));
                 }
                 self.sessions[idx].clear_composing();
+                self.sessions[idx].recent_short_commits.clear();
                 return Some(EngineResponse {
                     handled: true,
                     chinese_punctuation: self.config.chinese_punctuation,
@@ -3267,6 +3339,14 @@ impl ChimeEngine {
             .consumed_bytes
             .min(self.sessions[idx].raw_buffer.len());
         if consume > 0 && consume < self.sessions[idx].raw_buffer.len() {
+            if self.sessions[idx].partial_prefix.is_empty()
+                && self.sessions[idx].initial_rejected_top1.is_none()
+                && let Some(top0) = self.sessions[idx].all_candidates.first()
+                && top0.consumed_bytes == self.sessions[idx].raw_buffer.len()
+                && !matches!(top0.kind, MatchKind::CodeSwitch | MatchKind::Emoji)
+            {
+                self.sessions[idx].initial_rejected_top1 = Some(top0.text.clone());
+            }
             let prefix_keys = self.sessions[idx].raw_buffer[..consume].to_ascii_lowercase();
             let app_id = self.sessions[idx].app_bundle_id.clone();
             self.user_store
@@ -3276,6 +3356,12 @@ impl ChimeEngine {
             self.sessions[idx].raw_buffer.drain(..consume);
             let hint_consume = consume.min(self.sessions[idx].touch_hints.len());
             self.sessions[idx].touch_hints.drain(..hint_consume);
+            while self.sessions[idx].raw_buffer.starts_with('\'') {
+                self.sessions[idx].raw_buffer.remove(0);
+                if !self.sessions[idx].touch_hints.is_empty() {
+                    self.sessions[idx].touch_hints.remove(0);
+                }
+            }
             return self.recompute_session(idx, now_epoch_secs);
         }
 
@@ -3287,6 +3373,8 @@ impl ChimeEngine {
         let tail_reading = std::mem::take(&mut self.sessions[idx].raw_buffer);
         let full_keys = std::mem::take(&mut self.sessions[idx].full_sentence_keys);
         let partial_prefix = std::mem::take(&mut self.sessions[idx].partial_prefix);
+        let initial_rejected = self.sessions[idx].initial_rejected_top1.take();
+        let had_partial_prefix = !partial_prefix.is_empty();
 
         // Emoji & Kaomoji commits stay 100% clean: never penalize #1 Chinese word, never record
         // SQLite habits/bigrams, and never pollute the neural LM left context!
@@ -3303,6 +3391,7 @@ impl ChimeEngine {
             }
             output.push_str(&chosen.text);
             self.sessions[idx].clear_composing();
+            self.sessions[idx].recent_short_commits.clear();
             self.sessions[idx].ghost_suggestion = None;
             return self.build_snapshot(idx, true, output);
         }
@@ -3311,14 +3400,36 @@ impl ChimeEngine {
         final_text.push_str(&chosen.text);
         let app_id = self.sessions[idx].app_bundle_id.clone();
 
-        let learn_key = if full_keys.is_empty() {
-            &tail_reading
+        let raw_learn_key = if full_keys.is_empty() {
+            tail_reading.as_str()
         } else {
-            &full_keys
+            full_keys.as_str()
+        };
+        let is_all_cjk = !final_text.is_empty()
+            && final_text
+                .chars()
+                .all(|c| ('\u{4E00}'..='\u{9FA5}').contains(&c));
+        let learn_key: String = if is_all_cjk {
+            raw_learn_key
+                .chars()
+                .filter(|&c| c != '\'')
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        } else {
+            raw_learn_key.to_ascii_lowercase()
         };
         let is_ephemeral_dt =
             datetime::is_ephemeral_date_time_expansion(&tail_reading, &chosen.text);
-        let top_rejected_pair = if !is_ephemeral_dt
+        let top_rejected_pair = if !is_ephemeral_dt && had_partial_prefix {
+            if (2..=6).contains(&final_text.chars().count())
+                && let Some(rej) = initial_rejected
+                && rej != final_text
+            {
+                Some(rej)
+            } else {
+                None
+            }
+        } else if !is_ephemeral_dt
             && global_idx > 0
             && let Some(top_rejected) = self.sessions[idx].all_candidates.first()
             && top_rejected.consumed_bytes == chosen.consumed_bytes
@@ -3330,13 +3441,17 @@ impl ChimeEngine {
         let auto_commit_override = if !is_ephemeral_dt
             && top_rejected_pair.is_none()
             && let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
-            && *prev_reading == full_keys
+            && *prev_reading == learn_key
             && *prev_word != final_text
         {
             Some(prev_word.clone())
         } else {
             None
         };
+        let is_oov_personal_cjk = !is_ephemeral_dt
+            && is_all_cjk
+            && (had_partial_prefix || global_idx > 0)
+            && voice_bridge::is_oov_cjk_phrase(&self.lexicon, &final_text);
         let high_info_entity = !is_ephemeral_dt
             && (top_rejected_pair.is_some() || auto_commit_override.is_some())
             && voice_bridge::is_high_information_entity(&self.lexicon, &final_text);
@@ -3364,19 +3479,19 @@ impl ChimeEngine {
         self.user_store.with_batch_transaction(|store| {
             if !is_ephemeral_dt {
                 if let Some(ref rejected) = top_rejected_pair {
-                    store.record_negative_feedback(&tail_reading, rejected, &chosen.text);
+                    store.record_negative_feedback(&learn_key, rejected, &final_text);
                 } else if let Some(ref prev_word_rej) = auto_commit_override {
-                    store.record_negative_feedback(&full_keys, prev_word_rej, &final_text);
+                    store.record_negative_feedback(&learn_key, prev_word_rej, &final_text);
                 }
-                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_commit(&learn_key, &final_text, &app_id, now_epoch_secs);
             }
 
             if let Some(ref wrong_span) = voice_repair_span {
                 if let Some(ref wrong_reading) = voice_repair_wrong_reading {
                     store.demote_or_purge_misrecognition(wrong_reading, wrong_span);
                 }
-                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_commit(&learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_commit(&learn_key, &final_text, &app_id, now_epoch_secs);
                 store.record_timeline_event(
                     now_ms,
                     "keyboard_repair",
@@ -3407,9 +3522,62 @@ impl ChimeEngine {
             }
         });
 
-        if high_info_entity || voice_repair_span.is_some() {
+        if high_info_entity || is_oov_personal_cjk || voice_repair_span.is_some() {
             let _ = self.promote_live_entity(&final_text);
         }
+
+        // Auto-stitch consecutive short pure-CJK commits (e.g. `lian`->`连`, `hao`->`浩`,
+        // `cheng`->`程` typed one character at a time) into a remembered OOV personal phrase!
+        let mut stitched_compounds: Vec<(String, String)> = Vec::new();
+        let final_char_cnt = final_text.chars().count();
+        if !is_ephemeral_dt
+            && is_all_cjk
+            && (1..=2).contains(&final_char_cnt)
+            && !learn_key.is_empty()
+            && learn_key.bytes().all(|b| b.is_ascii_lowercase())
+            && !final_text.chars().any(is_compound_stitch_stop_char)
+        {
+            let chunks = &mut self.sessions[idx].recent_short_commits;
+            chunks.retain(|(_, _, _, ts)| now_epoch_secs.saturating_sub(*ts) <= 15);
+            if chunks.len() >= 3 {
+                let excess = chunks.len() - 2;
+                chunks.drain(..excess);
+            }
+            chunks.push((
+                learn_key.clone(),
+                final_text.clone(),
+                global_idx > 0 || had_partial_prefix,
+                now_epoch_secs,
+            ));
+            let chunk_len = chunks.len();
+            for win_len in 2..=3usize {
+                if chunk_len < win_len {
+                    continue;
+                }
+                let slice = &chunks[chunk_len - win_len..];
+                let comp_key: String = slice.iter().map(|(k, _, _, _)| k.as_str()).collect();
+                let comp_surf: String = slice.iter().map(|(_, s, _, _)| s.as_str()).collect();
+                let surf_chars = comp_surf.chars().count();
+                let any_manual = slice.iter().any(|(_, _, m, _)| *m);
+                let all_single = slice.iter().all(|(_, s, _, _)| s.chars().count() == 1);
+                if (2..=4).contains(&surf_chars)
+                    && comp_key.len() >= 4
+                    && (any_manual || all_single)
+                    && voice_bridge::is_oov_cjk_phrase(&self.lexicon, &comp_surf)
+                {
+                    stitched_compounds.push((comp_key, comp_surf));
+                }
+            }
+        } else {
+            self.sessions[idx].recent_short_commits.clear();
+        }
+        for (comp_key, comp_surf) in stitched_compounds {
+            self.user_store
+                .record_commit(&comp_key, &comp_surf, &app_id, now_epoch_secs);
+            let _ = self.promote_live_entity(&comp_surf);
+            self.record_session_entity(&comp_surf);
+        }
+
         self.sessions[idx]
             .last_committed_word
             .clone_from(&final_text);
@@ -3420,7 +3588,7 @@ impl ChimeEngine {
             &final_text,
             self.config.pangu_spacing,
         );
-        self.sessions[idx].last_auto_committed = Some((learn_key.clone(), final_text));
+        self.sessions[idx].last_auto_committed = Some((learn_key, final_text));
         self.sessions[idx].record_emitted_text(&spaced_output);
         let rolling_app = self.sessions[idx].app_bundle_id.clone();
         self.record_app_rolling_context(&rolling_app, &spaced_output);
