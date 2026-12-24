@@ -344,9 +344,22 @@ public final class ChimeInputController: IMKInputController {
             }
         }
 
-        let observedSurrounding: (left: String, right: String)? = shouldQueryLeftContext
-            ? ChimeSafeIMK.safeReadSurroundingContext(of: client)
-            : nil
+        let observedSurrounding: (left: String, right: String)?
+        if shouldQueryLeftContext {
+            var syncState = MainActor.assumeIsolated {
+                ChimeEngineBridge.shared.surroundingSyncState(for: key)
+            }
+            observedSurrounding = ChimeSafeIMK.safeReadSurroundingContext(
+                of: client,
+                syncState: &syncState
+            )
+            let updatedSyncState = syncState
+            MainActor.assumeIsolated {
+                ChimeEngineBridge.shared.setSurroundingSyncState(updatedSyncState, for: key)
+            }
+        } else {
+            observedSurrounding = nil
+        }
 
         var isModeToggleToast = false
         var isPunctToggleToast = false
@@ -402,6 +415,20 @@ public final class ChimeInputController: IMKInputController {
 
         guard let resp = response else {
             return false
+        }
+        if type == .keyDown {
+            let isNavigationKey = (0x7B...0x7E).contains(keyCode)
+                || keyCode == 0x73 || keyCode == 0x77
+                || keyCode == 0x74 || keyCode == 0x79
+            MainActor.assumeIsolated {
+                if (isNavigationKey && resp.preedit_text.isEmpty) || hasCmdOrCtrl {
+                    ChimeEngineBridge.shared.noteSurroundingContextInvalidated(controllerKey: key)
+                } else if !resp.committed_text.isEmpty
+                    || (!hasCmdOrCtrl && input.ascii >= 0x20 && input.ascii <= 0x7E && resp.preedit_text.isEmpty)
+                {
+                    ChimeEngineBridge.shared.noteLocalEmission(controllerKey: key)
+                }
+            }
         }
         // In English mode (or unhandled shortcuts), never clobber the client's text state with an
         // unnecessary `setMarkedText("")` when there was no active preedit!

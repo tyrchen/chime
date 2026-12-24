@@ -1126,6 +1126,7 @@ public final class ChimeEngineBridge {
         var hasObservedCaret: Bool
         var hadMarkedPreedit: Bool
         var inInlineEnglishWord: Bool
+        var surroundingSync: ChimeSurroundingSyncState
         weak var lastClientObject: AnyObject?
     }
 
@@ -1293,8 +1294,14 @@ public final class ChimeEngineBridge {
         if type == .leftMouseDown || type == .rightMouseDown {
             ChimeVoiceController.shared.noteMouseDown()
             modifierToggleState.noteNonModifierActivity()
-            if inlineEnglishModeGlobal, let key = activeControllerKey {
-                reset(controllerKey: key)
+            if let key = activeControllerKey {
+                if inlineEnglishModeGlobal {
+                    reset(controllerKey: key)
+                }
+                if !hadMarkedPreedit(for: key) && !CandidatePanel.shared.isVisible {
+                    noteSurroundingContextInvalidated(controllerKey: key)
+                    syncSurroundingContext(controllerKey: key, leftContext: "")
+                }
             }
             return
         }
@@ -2046,6 +2053,7 @@ public final class ChimeEngineBridge {
             hasObservedCaret: false,
             hadMarkedPreedit: false,
             inInlineEnglishWord: false,
+            surroundingSync: ChimeSurroundingSyncState(),
             lastClientObject: client
         )
     }
@@ -2086,6 +2094,34 @@ public final class ChimeEngineBridge {
         }
     }
 
+    public func surroundingSyncState(for controllerKey: ObjectIdentifier) -> ChimeSurroundingSyncState {
+        slots[controllerKey]?.surroundingSync ?? ChimeSurroundingSyncState()
+    }
+
+    public func setSurroundingSyncState(
+        _ state: ChimeSurroundingSyncState,
+        for controllerKey: ObjectIdentifier
+    ) {
+        if var slot = slots[controllerKey] {
+            slot.surroundingSync = state
+            slots[controllerKey] = slot
+        }
+    }
+
+    public func noteLocalEmission(controllerKey: ObjectIdentifier) {
+        if var slot = slots[controllerKey] {
+            slot.surroundingSync.noteLocalEmission()
+            slots[controllerKey] = slot
+        }
+    }
+
+    public func noteSurroundingContextInvalidated(controllerKey: ObjectIdentifier) {
+        if var slot = slots[controllerKey] {
+            slot.surroundingSync.noteContextInvalidated()
+            slots[controllerKey] = slot
+        }
+    }
+
     /// Tears down any active composition before passing a `Command` shortcut straight to the host.
     /// Returns `true` only if the caller must also clear marked text on the `IMKTextInput` client;
     /// when idle, performs ZERO IMK client IPC so non-native shortcut dispatchers (e.g. Qt/Telegram
@@ -2094,6 +2130,7 @@ public final class ChimeEngineBridge {
         setInInlineEnglishWord(controllerKey: controllerKey, value: false)
         // Pure in-process Rust call (zero IMK IPC): clear stale `left_context` so Cmd+A/V/X/Z
         // never leaks a prior Chinese character into Pangu auto-spacing on the next English key.
+        noteSurroundingContextInvalidated(controllerKey: controllerKey)
         syncSurroundingContext(controllerKey: controllerKey, leftContext: "")
         let hadMarked = hadMarkedPreedit(for: controllerKey)
         let panelVisible = CandidatePanel.shared.isVisible
@@ -2111,6 +2148,9 @@ public final class ChimeEngineBridge {
         guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return nil }
         let rawPtr = chime_commit_composition(handle, slot.sessionId)
         let resp = decodeAndFree(rawPtr)
+        if !resp.committed_text.isEmpty {
+            noteLocalEmission(controllerKey: controllerKey)
+        }
         if resp.candidates.isEmpty && resp.ghost_text.isEmpty {
             CandidatePanel.shared.hide()
         } else {
@@ -2229,6 +2269,9 @@ public final class ChimeEngineBridge {
         let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
         let resp = decodeAndFree(chime_toggle_english(handle, sid))
         inlineEnglishModeGlobal = resp.inline_english_mode
+        if !resp.committed_text.isEmpty, let targetKey = controllerKey ?? activeControllerKey {
+            noteLocalEmission(controllerKey: targetKey)
+        }
         return resp
     }
 
@@ -2313,6 +2356,9 @@ public final class ChimeEngineBridge {
         }
         let rawPtr = chime_select_candidate(handle, slot.sessionId, index)
         let resp = decodeAndFree(rawPtr)
+        if !resp.committed_text.isEmpty {
+            noteLocalEmission(controllerKey: controllerKey)
+        }
         if !resp.committed_text.isEmpty && resp.ghost_text.isEmpty {
             scheduleAsyncRerankPoll(controllerKey: controllerKey, sessionId: slot.sessionId)
         }
