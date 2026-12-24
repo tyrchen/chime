@@ -420,12 +420,19 @@ public final class ChimeInputController: IMKInputController {
             let isNavigationKey = (0x7B...0x7E).contains(keyCode)
                 || keyCode == 0x73 || keyCode == 0x77
                 || keyCode == 0x74 || keyCode == 0x79
+            let isUnhandledReturnOrTab = (keyCode == 0x24 || keyCode == 0x4C || keyCode == 0x30)
+                && !resp.handled
+                && resp.committed_text.isEmpty
+                && resp.preedit_text.isEmpty
             MainActor.assumeIsolated {
-                if (isNavigationKey && resp.preedit_text.isEmpty) || hasCmdOrCtrl {
+                if (isNavigationKey && resp.preedit_text.isEmpty) || hasCmdOrCtrl || isUnhandledReturnOrTab {
                     ChimeEngineBridge.shared.noteSurroundingContextInvalidated(controllerKey: key)
-                } else if !resp.committed_text.isEmpty
-                    || (!hasCmdOrCtrl && input.ascii >= 0x20 && input.ascii <= 0x7E && resp.preedit_text.isEmpty)
-                {
+                    if isUnhandledReturnOrTab {
+                        ChimeEngineBridge.shared.syncSurroundingContext(controllerKey: key, leftContext: "")
+                    }
+                } else if !resp.committed_text.isEmpty {
+                    ChimeEngineBridge.shared.recordCommittedText(resp.committed_text, controllerKey: key)
+                } else if !hasCmdOrCtrl && input.ascii >= 0x20 && input.ascii <= 0x7E && resp.preedit_text.isEmpty {
                     ChimeEngineBridge.shared.noteLocalEmission(controllerKey: key)
                 }
             }

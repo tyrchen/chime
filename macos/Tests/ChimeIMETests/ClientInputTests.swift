@@ -654,6 +654,18 @@ final class ClientInputTests: XCTestCase {
         ) { _ in nil }
         XCTAssertEqual(afterInvalidate?.left, "")
         XCTAssertEqual(afterInvalidate?.right, "")
+
+        // 6. Unrecorded symbols (emoji / kaomoji) must be distinguished from recorded text.
+        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol(""))
+        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("你好"))
+        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("Rust"))
+        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("你好。"))
+        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("等等，"))
+        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("省略…"))
+        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("破折—"))
+        XCTAssertTrue(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("😂"))
+        XCTAssertTrue(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("你好😂"))
+        XCTAssertTrue(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("ヽ(✿ﾟ▽ﾟ)ノ"))
     }
 
     func testKeyInputAsciiFallbackHandlesEmptyOrNonAsciiCharactersFromSandboxedClients() {

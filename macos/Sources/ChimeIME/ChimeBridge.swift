@@ -1266,15 +1266,27 @@ public final class ChimeEngineBridge {
             let type = event.type
             let input = ChimeKeyInput(event)
             Task { @MainActor [weak self] in
-                self?.handleMonitoredEvent(type: type, input: input, source: "global")
+                self?.handleMonitoredEvent(
+                    type: type,
+                    input: input,
+                    source: "global",
+                    isCandidatePanelClick: false
+                )
             }
         }
 
         localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             let type = event.type
             let input = ChimeKeyInput(event)
+            let isCandidatePanelClick = (type == .leftMouseDown || type == .rightMouseDown)
+                && MainActor.assumeIsolated { event.window === CandidatePanel.shared }
             Task { @MainActor [weak self] in
-                self?.handleMonitoredEvent(type: type, input: input, source: "local")
+                self?.handleMonitoredEvent(
+                    type: type,
+                    input: input,
+                    source: "local",
+                    isCandidatePanelClick: isCandidatePanelClick
+                )
             }
             return event
         }
@@ -1290,18 +1302,21 @@ public final class ChimeEngineBridge {
         }
     }
 
-    private func handleMonitoredEvent(type: NSEvent.EventType, input: ChimeKeyInput?, source: String) {
+    private func handleMonitoredEvent(
+        type: NSEvent.EventType,
+        input: ChimeKeyInput?,
+        source: String,
+        isCandidatePanelClick: Bool
+    ) {
         if type == .leftMouseDown || type == .rightMouseDown {
             ChimeVoiceController.shared.noteMouseDown()
             modifierToggleState.noteNonModifierActivity()
-            if let key = activeControllerKey {
+            if !isCandidatePanelClick, let key = activeControllerKey {
                 if inlineEnglishModeGlobal {
                     reset(controllerKey: key)
                 }
-                if !hadMarkedPreedit(for: key) && !CandidatePanel.shared.isVisible {
-                    noteSurroundingContextInvalidated(controllerKey: key)
-                    syncSurroundingContext(controllerKey: key, leftContext: "")
-                }
+                noteSurroundingContextInvalidated(controllerKey: key)
+                syncSurroundingContext(controllerKey: key, leftContext: "")
             }
             return
         }
@@ -2122,6 +2137,18 @@ public final class ChimeEngineBridge {
         }
     }
 
+    public func recordCommittedText(_ text: String, controllerKey: ObjectIdentifier) {
+        guard !text.isEmpty else { return }
+        if ChimeSurroundingSyncState.endsWithUnrecordedSymbol(text) {
+            // Emoji/kaomoji commits are intentionally omitted from the Rust engine's rolling
+            // `left_context`, so invalidate instead of preserving stale CJK/ASCII behind them.
+            noteSurroundingContextInvalidated(controllerKey: controllerKey)
+            syncSurroundingContext(controllerKey: controllerKey, leftContext: "")
+        } else {
+            noteLocalEmission(controllerKey: controllerKey)
+        }
+    }
+
     /// Tears down any active composition before passing a `Command` shortcut straight to the host.
     /// Returns `true` only if the caller must also clear marked text on the `IMKTextInput` client;
     /// when idle, performs ZERO IMK client IPC so non-native shortcut dispatchers (e.g. Qt/Telegram
@@ -2148,9 +2175,7 @@ public final class ChimeEngineBridge {
         guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return nil }
         let rawPtr = chime_commit_composition(handle, slot.sessionId)
         let resp = decodeAndFree(rawPtr)
-        if !resp.committed_text.isEmpty {
-            noteLocalEmission(controllerKey: controllerKey)
-        }
+        recordCommittedText(resp.committed_text, controllerKey: controllerKey)
         if resp.candidates.isEmpty && resp.ghost_text.isEmpty {
             CandidatePanel.shared.hide()
         } else {
@@ -2191,7 +2216,7 @@ public final class ChimeEngineBridge {
         eventTimestamp: TimeInterval = 0,
         source: String = "unknown"
     ) -> ChimeResponse? {
-        guard let handle else { return nil }
+        guard handle != nil else { return nil }
         if ChimeVoiceController.shared.isActive
             || (cachedConfig.voice.enabled
                 && cachedConfig.english_toggle_key == cachedConfig.voice.hotkey)
@@ -2214,7 +2239,6 @@ public final class ChimeEngineBridge {
             #if DEBUG
             capsLockLog.debug("caps_lock src=\(source, privacy: .private) capsOn=\(flags.contains(.capsLock), privacy: .private) hwLock=\(String(describing: hwLock), privacy: .private) action=\(String(describing: action), privacy: .private)")
             #endif
-            let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
             switch action {
             case .none:
                 return nil
@@ -2235,9 +2259,7 @@ public final class ChimeEngineBridge {
                         }
                     }
                 }
-                let resp = decodeAndFree(chime_toggle_english(handle, sid))
-                inlineEnglishModeGlobal = resp.inline_english_mode
-                return resp
+                return performToggleEnglish(controllerKey: controllerKey)
             case .engagedRealCapsLockDirectly:
                 capsLockClearSweepTask?.cancel()
                 capsLockClearSweepTask = nil
@@ -2266,20 +2288,23 @@ public final class ChimeEngineBridge {
         ) else {
             return nil
         }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        return performToggleEnglish(controllerKey: controllerKey)
+    }
+
+    private func performToggleEnglish(controllerKey: ObjectIdentifier?) -> ChimeResponse {
+        guard let handle else { return .unhandled }
+        let targetKey = controllerKey ?? activeControllerKey
+        let sid = targetKey.flatMap { slots[$0]?.sessionId } ?? 0
         let resp = decodeAndFree(chime_toggle_english(handle, sid))
         inlineEnglishModeGlobal = resp.inline_english_mode
-        if !resp.committed_text.isEmpty, let targetKey = controllerKey ?? activeControllerKey {
-            noteLocalEmission(controllerKey: targetKey)
+        if let targetKey {
+            recordCommittedText(resp.committed_text, controllerKey: targetKey)
         }
         return resp
     }
 
     public func toggleEnglish(controllerKey: ObjectIdentifier?) -> ChimeResponse {
-        guard let handle else { return .unhandled }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
-        let resp = decodeAndFree(chime_toggle_english(handle, sid))
-        inlineEnglishModeGlobal = resp.inline_english_mode
+        let resp = performToggleEnglish(controllerKey: controllerKey)
         syncMenuBarEnBadge()
         return resp
     }
@@ -2356,9 +2381,7 @@ public final class ChimeEngineBridge {
         }
         let rawPtr = chime_select_candidate(handle, slot.sessionId, index)
         let resp = decodeAndFree(rawPtr)
-        if !resp.committed_text.isEmpty {
-            noteLocalEmission(controllerKey: controllerKey)
-        }
+        recordCommittedText(resp.committed_text, controllerKey: controllerKey)
         if !resp.committed_text.isEmpty && resp.ghost_text.isEmpty {
             scheduleAsyncRerankPoll(controllerKey: controllerKey, sessionId: slot.sessionId)
         }
