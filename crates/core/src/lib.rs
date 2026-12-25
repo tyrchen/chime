@@ -218,6 +218,10 @@ struct InputSession {
     partial_prefix: String,
     /// Full original raw keys accumulated for the current sentence (for habit learning).
     full_sentence_keys: String,
+    /// Full-span `#1` candidate rejected when the user enters step-by-step partial selection
+    /// (e.g. picking `张` -> `小` -> `三` under `zhangxiaosan`), so negative feedback is recorded
+    /// against the full reading once composition finishes without edits.
+    initial_rejected_top1: Option<String>,
     /// Remaining unconsumed raw ASCII keys.
     raw_buffer: String,
     /// Per-byte 2D touch-zone neighbor hints aligned 1:1 with `raw_buffer`.
@@ -293,6 +297,7 @@ impl InputSession {
             inline_english_mode: false,
             partial_prefix: String::new(),
             full_sentence_keys: String::new(),
+            initial_rejected_top1: None,
             raw_buffer: String::new(),
             touch_hints: Vec::new(),
             left_context: String::new(),
@@ -355,6 +360,7 @@ impl InputSession {
     fn clear_composing(&mut self) {
         self.partial_prefix.clear();
         self.full_sentence_keys.clear();
+        self.initial_rejected_top1 = None;
         self.raw_buffer.clear();
         self.touch_hints.clear();
         self.all_candidates.clear();
@@ -2255,6 +2261,11 @@ impl ChimeEngine {
 
         if starts_composing || continues_composing {
             let c = char::from(ch);
+            // Appending new keys after a partial prefix changes the full reading, so any
+            // previously captured full-span `#1` rejection no longer matches this reading.
+            if !self.sessions[idx].partial_prefix.is_empty() {
+                self.sessions[idx].initial_rejected_top1 = None;
+            }
             self.sessions[idx].raw_buffer.push(c);
             self.sessions[idx].touch_hints.push(touch_hint);
             self.sessions[idx].full_sentence_keys.push(c);
@@ -2576,6 +2587,8 @@ impl ChimeEngine {
                 });
             }
             VirtualKey::Delete => {
+                // Modifying the composing keys invalidates any initial full-span `#1` rejection.
+                self.sessions[idx].initial_rejected_top1 = None;
                 if self.sessions[idx].raw_buffer.is_empty() {
                     self.sessions[idx].partial_prefix.pop();
                 } else {
@@ -3269,6 +3282,15 @@ impl ChimeEngine {
             .consumed_bytes
             .min(self.sessions[idx].raw_buffer.len());
         if consume > 0 && consume < self.sessions[idx].raw_buffer.len() {
+            if self.sessions[idx].partial_prefix.is_empty()
+                && self.sessions[idx].initial_rejected_top1.is_none()
+                && let Some(top0) = self.sessions[idx].all_candidates.first()
+                && top0.consumed_bytes == self.sessions[idx].raw_buffer.len()
+                && !matches!(top0.kind, MatchKind::CodeSwitch | MatchKind::Emoji)
+                && (2..=6).contains(&top0.text.chars().count())
+            {
+                self.sessions[idx].initial_rejected_top1 = Some(top0.text.clone());
+            }
             let prefix_keys = self.sessions[idx].raw_buffer[..consume].to_ascii_lowercase();
             let app_id = self.sessions[idx].app_bundle_id.clone();
             self.user_store
@@ -3278,6 +3300,12 @@ impl ChimeEngine {
             self.sessions[idx].raw_buffer.drain(..consume);
             let hint_consume = consume.min(self.sessions[idx].touch_hints.len());
             self.sessions[idx].touch_hints.drain(..hint_consume);
+            while self.sessions[idx].raw_buffer.starts_with('\'') {
+                self.sessions[idx].raw_buffer.remove(0);
+                if !self.sessions[idx].touch_hints.is_empty() {
+                    self.sessions[idx].touch_hints.remove(0);
+                }
+            }
             return self.recompute_session(idx, now_epoch_secs);
         }
 
@@ -3289,6 +3317,8 @@ impl ChimeEngine {
         let tail_reading = std::mem::take(&mut self.sessions[idx].raw_buffer);
         let full_keys = std::mem::take(&mut self.sessions[idx].full_sentence_keys);
         let partial_prefix = std::mem::take(&mut self.sessions[idx].partial_prefix);
+        let initial_rejected = self.sessions[idx].initial_rejected_top1.take();
+        let had_partial_prefix = !partial_prefix.is_empty();
 
         // Emoji & Kaomoji commits stay 100% clean: never penalize #1 Chinese word, never record
         // SQLite habits/bigrams, and never pollute the neural LM left context!
@@ -3318,14 +3348,51 @@ impl ChimeEngine {
         final_text.push_str(&chosen.text);
         let app_id = self.sessions[idx].app_bundle_id.clone();
 
-        let learn_key = if full_keys.is_empty() {
-            &tail_reading
+        let raw_learn_key = if full_keys.is_empty() {
+            tail_reading.as_str()
         } else {
-            &full_keys
+            full_keys.as_str()
         };
+        let lower_learn_key = raw_learn_key.to_ascii_lowercase();
+        let final_char_cnt = final_text.chars().count();
+        let is_all_cjk = final_char_cnt > 0
+            && final_text
+                .chars()
+                .all(|c| ('\u{4E00}'..='\u{9FA5}').contains(&c));
         let is_ephemeral_dt =
             datetime::is_ephemeral_date_time_expansion(&tail_reading, &chosen.text);
-        let top_rejected_pair = if !is_ephemeral_dt
+        // Only classify OOV personal phrases when the result is actually needed (non-#1 / partial
+        // composition or Full Pinyin apostrophe folding), keeping regular Top-1 commits zero-cost.
+        let needs_oov_check = !is_ephemeral_dt
+            && is_all_cjk
+            && (2..=6).contains(&final_char_cnt)
+            && (had_partial_prefix
+                || global_idx > 0
+                || (self.config.scheme == ShuangpinScheme::Full && lower_learn_key.contains('\'')));
+        let is_oov_personal =
+            needs_oov_check && voice_bridge::is_oov_personal_cjk_phrase(&self.lexicon, &final_text);
+        let learn_key: String = if is_oov_personal
+            && let Some(folded) =
+                chime_phonetics::fold_oov_apostrophes(&lower_learn_key, self.config.scheme)
+        {
+            folded
+        } else {
+            lower_learn_key
+        };
+        let top_rejected_pair = if !is_ephemeral_dt && had_partial_prefix {
+            if is_all_cjk
+                && (2..=6).contains(&final_char_cnt)
+                && !final_text
+                    .chars()
+                    .any(chime_lexicon::is_personal_entity_particle)
+                && let Some(rej) = initial_rejected
+                && rej != final_text
+            {
+                Some(rej)
+            } else {
+                None
+            }
+        } else if !is_ephemeral_dt
             && global_idx > 0
             && let Some(top_rejected) = self.sessions[idx].all_candidates.first()
             && top_rejected.consumed_bytes == chosen.consumed_bytes
@@ -3337,7 +3404,7 @@ impl ChimeEngine {
         let auto_commit_override = if !is_ephemeral_dt
             && top_rejected_pair.is_none()
             && let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
-            && *prev_reading == full_keys
+            && *prev_reading == learn_key
             && *prev_word != final_text
         {
             Some(prev_word.clone())
@@ -3371,19 +3438,19 @@ impl ChimeEngine {
         self.user_store.with_batch_transaction(|store| {
             if !is_ephemeral_dt {
                 if let Some(ref rejected) = top_rejected_pair {
-                    store.record_negative_feedback(&tail_reading, rejected, &chosen.text);
+                    store.record_negative_feedback(&learn_key, rejected, &final_text);
                 } else if let Some(ref prev_word_rej) = auto_commit_override {
-                    store.record_negative_feedback(&full_keys, prev_word_rej, &final_text);
+                    store.record_negative_feedback(&learn_key, prev_word_rej, &final_text);
                 }
-                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_commit(&learn_key, &final_text, &app_id, now_epoch_secs);
             }
 
             if let Some(ref wrong_span) = voice_repair_span {
                 if let Some(ref wrong_reading) = voice_repair_wrong_reading {
                     store.demote_or_purge_misrecognition(wrong_reading, wrong_span);
                 }
-                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_commit(&learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_commit(&learn_key, &final_text, &app_id, now_epoch_secs);
                 store.record_timeline_event(
                     now_ms,
                     "keyboard_repair",
@@ -3416,7 +3483,10 @@ impl ChimeEngine {
 
         if high_info_entity || voice_repair_span.is_some() {
             let _ = self.promote_live_entity(&final_text);
+        } else if is_oov_personal && (had_partial_prefix || global_idx > 0) {
+            let _ = self.promote_live_entity_scoped(&final_text, &app_id, true);
         }
+
         self.sessions[idx]
             .last_committed_word
             .clone_from(&final_text);
@@ -3427,7 +3497,7 @@ impl ChimeEngine {
             &final_text,
             self.config.pangu_spacing,
         );
-        self.sessions[idx].last_auto_committed = Some((learn_key.clone(), final_text));
+        self.sessions[idx].last_auto_committed = Some((learn_key, final_text));
         self.sessions[idx].record_emitted_text(&spaced_output);
         let rolling_app = self.sessions[idx].app_bundle_id.clone();
         self.record_app_rolling_context(&rolling_app, &spaced_output);

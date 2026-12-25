@@ -158,7 +158,8 @@ impl ChimeEngine {
         }
         for (surface, _) in consolidated {
             if !self.user_store.is_suppressed_entity(&surface)
-                && is_high_information_entity(&self.lexicon, &surface)
+                && (is_high_information_entity(&self.lexicon, &surface)
+                    || is_oov_personal_cjk_phrase(&self.lexicon, &surface))
             {
                 push_canonical_entity(&mut memory_terms, &mut memory_ascii_idx, surface, 450);
             }
@@ -827,20 +828,7 @@ fn is_ordinary_english_prose_or_typo(lexicon: &Lexicon, tok: &str) -> bool {
 }
 
 fn lexicon_cjk_unigram_log_prob(lexicon: &Lexicon, surface: &str) -> Option<f32> {
-    let empty_overrides: HashMap<&str, &str> = HashMap::new();
-    let py = chime_lexicon::annotate_chinese_word(surface, &empty_overrides)?;
-    let syls: Vec<chime_phonetics::SyllableId> = py
-        .split_whitespace()
-        .filter_map(chime_phonetics::lookup_syllable)
-        .collect();
-    if syls.len() != surface.chars().count() {
-        return None;
-    }
-    lexicon
-        .lookup_exact(&syls)
-        .into_iter()
-        .find(|e| e.surface == surface)
-        .map(|e| e.log_prob)
+    lexicon.lookup_cjk_static_log_prob(surface)
 }
 
 fn is_common_cjk_discourse_stopword(s: &str) -> bool {
@@ -1019,6 +1007,56 @@ fn entity_information_score(lexicon: &Lexicon, surface: &str) -> f32 {
     // Higher Shannon surprisal (`-log_prob`) = rarer, more valuable domain entity (`瘦金体`,
     // `基座`, `苹方`). OOV personal words receive a strong 7.5 surprisal score.
     lexicon_cjk_unigram_log_prob(lexicon, trimmed).map_or(7.5, |lp| (-lp).clamp(1.0, 9.0))
+}
+
+/// Returns `true` when `surface` is a concise (`2..=6` char) pure-CJK phrase absent from the
+/// static lexicon (`core.imedict`, checked across all heteronym readings), free of grammatical
+/// particles/pronouns, and (for `4..=6` chars) not trivially decomposable into everyday
+/// high-frequency multi-char dictionary words. Runs with zero heap allocations.
+pub(crate) fn is_oov_personal_cjk_phrase(lexicon: &Lexicon, surface: &str) -> bool {
+    const COMMON_WORD_LOG_PROB: f32 = -5.20;
+    let trimmed = surface.trim();
+    let mut bounds = [0usize; 7];
+    let mut char_count = 0usize;
+    for (byte_idx, ch) in trimmed.char_indices() {
+        if char_count >= 6
+            || !('\u{4E00}'..='\u{9FA5}').contains(&ch)
+            || chime_lexicon::is_personal_entity_particle(ch)
+        {
+            return false;
+        }
+        bounds[char_count] = byte_idx;
+        char_count += 1;
+    }
+    if char_count < 2 || is_common_cjk_discourse_stopword(trimmed) {
+        return false;
+    }
+    bounds[char_count] = trimmed.len();
+    if lexicon.lookup_cjk_static_log_prob(trimmed).is_some() {
+        return false;
+    }
+    if char_count >= 4 {
+        let mut dp = [false; 7];
+        dp[0] = true;
+        for i in 0..char_count {
+            if !dp[i] {
+                continue;
+            }
+            for len in 2..=4.min(char_count - i) {
+                let span = &trimmed[bounds[i]..bounds[i + len]];
+                if lexicon
+                    .lookup_cjk_static_log_prob(span)
+                    .is_some_and(|lp| lp >= COMMON_WORD_LOG_PROB)
+                {
+                    dp[i + len] = true;
+                }
+            }
+        }
+        if dp[char_count] {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn is_high_information_entity(lexicon: &Lexicon, surface: &str) -> bool {
