@@ -6,9 +6,9 @@ use std::collections::HashMap;
 #[cfg(feature = "neural-mlx")]
 use std::time::Duration;
 
-use chime_lexicon::Lexicon;
 #[cfg(feature = "neural-mlx")]
 use chime_lexicon::UserStore;
+use chime_lexicon::{Lexicon, StaticLexiconLookup};
 #[cfg(feature = "neural-mlx")]
 use chime_neural::AsyncRerankHandle;
 
@@ -39,10 +39,11 @@ impl ChimeEngine {
         if !self.config.voice.context_biasing {
             return String::new();
         }
+        let sid = crate::domain::SessionId(session_id);
         let app_id = self
             .sessions
             .iter()
-            .find(|s| s.id == session_id)
+            .find(|s| s.id == sid)
             .map_or("", |s| s.app_bundle_id.as_str());
         // 1. Pre-speech Pass 1 context (Line 1): ONLY high-information entities currently visible
         //    in the focused document (`surrounding_text`) — or, when AX returns empty (terminals /
@@ -52,9 +53,7 @@ impl ChimeEngine {
         //    unconditional pre-speech acoustic prompt (#131/#132).
         let mut terms = extract_surrounding_entities(&self.lexicon, surrounding_text, 8);
         if terms.is_empty()
-            && !app_id.is_empty()
-            && let Some((rolling, ts)) = self.app_rolling_context.get(app_id)
-            && ts.elapsed() < std::time::Duration::from_mins(20)
+            && let Some(rolling) = self.entity_bus.active_app_rolling_context(app_id)
         {
             terms = extract_surrounding_entities(&self.lexicon, rolling, 8);
         }
@@ -281,10 +280,11 @@ impl ChimeEngine {
         let Ok(p) = serde_json::from_str::<VoiceDebugPayload>(payload_json) else {
             return;
         };
+        let sid = crate::domain::SessionId(session_id);
         let app_id = self
             .sessions
             .iter()
-            .find(|s| s.id == session_id)
+            .find(|s| s.id == sid)
             .map_or_default(|s| s.app_bundle_id.clone());
 
         let row_id = self.user_store.record_voice_debug_event(
@@ -311,10 +311,10 @@ impl ChimeEngine {
         let mut repaired_old = String::new();
         let mut repaired_new = String::new();
         let mut prior_log_id = 0i64;
-        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) {
             // Detect cross-modal voice-after-delete repair (user deleted a wrong word in the
             // prior voice utterance and immediately re-spoke the corrected 2..=6 char entity).
-            if let Some((prev_voice, prev_ts)) = sess.last_voice_commit.as_ref()
+            if let Some((prev_voice, prev_ts)) = sess.voice.last_voice_commit.as_ref()
                 && now_secs.saturating_sub(*prev_ts) <= 60
                 && !final_trimmed.is_empty()
                 && final_trimmed.chars().count() <= 8
@@ -322,10 +322,10 @@ impl ChimeEngine {
             {
                 repaired_old = wrong_span;
                 repaired_new = final_trimmed.to_string();
-                prior_log_id = sess.last_voice_log_id;
+                prior_log_id = sess.voice.last_voice_log_id;
             }
             if row_id > 0 {
-                sess.last_voice_log_id = row_id;
+                sess.voice.last_voice_log_id = row_id;
             }
         }
         if repaired_new.is_empty() {
@@ -394,10 +394,11 @@ impl ChimeEngine {
         // Keep unverified ASR text out of `app_rolling_context` and `user_habits` so OOV ASR
         // hallucinations (`cineapps`, `IFC`) can never self-loop back into Pass 1's pre-speech
         // acoustic prompt, while recording it into Pass 2's read-only `[HISTORY]` discourse stream.
+        let sid = crate::domain::SessionId(session_id);
         let mut discourse_app = String::new();
-        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) {
             sess.record_emitted_text(trimmed);
-            sess.last_voice_commit = Some((trimmed.to_string(), now_epoch_secs));
+            sess.voice.last_voice_commit = Some((trimmed.to_string(), now_epoch_secs));
             discourse_app.clone_from(&sess.app_bundle_id);
         }
         if !discourse_app.is_empty() {
@@ -417,18 +418,19 @@ impl ChimeEngine {
         new_text: &str,
         now_epoch_secs: u64,
     ) -> Option<String> {
+        let sid = crate::domain::SessionId(session_id);
         let app_id = self
             .sessions
             .iter()
-            .find(|s| s.id == session_id)
+            .find(|s| s.id == sid)
             .map_or_default(|s| s.app_bundle_id.clone());
         let new_trimmed = new_text.trim();
-        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) {
             if new_trimmed.is_empty() {
-                sess.last_voice_commit = None;
+                sess.voice.last_voice_commit = None;
             } else {
                 sess.record_emitted_text(new_trimmed);
-                sess.last_voice_commit = Some((new_trimmed.to_string(), now_epoch_secs));
+                sess.voice.last_voice_commit = Some((new_trimmed.to_string(), now_epoch_secs));
             }
         }
         if !new_trimmed.is_empty() && !app_id.is_empty() {
@@ -481,7 +483,7 @@ impl ChimeEngine {
                 );
             }
         }
-        self.record_session_entity(&new_span);
+        self.entity_bus.record_recent_entity(&new_span);
         let _ = self.promote_live_entity(&new_span);
         Some(new_span)
     }
@@ -546,11 +548,12 @@ impl ChimeEngine {
                 return apply_variants(text);
             };
 
+            let sid = crate::domain::SessionId(session_id);
             let mut running_ctx = self
                 .sessions
                 .iter()
-                .find(|s| s.id == session_id)
-                .map_or_default(|s| s.left_context.clone());
+                .find(|s| s.id == sid)
+                .map_or_default(|s| s.context.left().to_string());
 
             let run_legacy_filler_pruner = self.config.voice.output_style == "written_polish";
             let sentences = split_voice_sentences(&text);
@@ -827,7 +830,10 @@ fn is_ordinary_english_prose_or_typo(lexicon: &Lexicon, tok: &str) -> bool {
     false
 }
 
-fn lexicon_cjk_unigram_log_prob(lexicon: &Lexicon, surface: &str) -> Option<f32> {
+fn lexicon_cjk_unigram_log_prob<L: StaticLexiconLookup + ?Sized>(
+    lexicon: &L,
+    surface: &str,
+) -> Option<f32> {
     lexicon.lookup_cjk_static_log_prob(surface)
 }
 
@@ -1013,7 +1019,10 @@ fn entity_information_score(lexicon: &Lexicon, surface: &str) -> f32 {
 /// static lexicon (`core.imedict`, checked across all heteronym readings), free of grammatical
 /// particles/pronouns, and (for `4..=6` chars) not trivially decomposable into everyday
 /// high-frequency multi-char dictionary words. Runs with zero heap allocations.
-pub(crate) fn is_oov_personal_cjk_phrase(lexicon: &Lexicon, surface: &str) -> bool {
+pub(crate) fn is_oov_personal_cjk_phrase<L: StaticLexiconLookup + ?Sized>(
+    lexicon: &L,
+    surface: &str,
+) -> bool {
     const COMMON_WORD_LOG_PROB: f32 = -5.20;
     let trimmed = surface.trim();
     let mut bounds = [0usize; 7];

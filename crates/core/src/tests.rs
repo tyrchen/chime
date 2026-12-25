@@ -677,10 +677,10 @@ fn test_should_suggest_offline_emoji_and_kaomoji_cleanly() {
     let pos = engine
         .sessions
         .iter()
-        .position(|s| s.id == chat_sid)
+        .position(|s| s.id == SessionId(chat_sid))
         .unwrap_or_else(|| std::process::abort());
     assert!(
-        !engine.sessions[pos].left_context.contains(&emoji_text),
+        !engine.sessions[pos].context.left().contains(&emoji_text),
         "Emoji commit must not pollute neural LM left_context"
     );
 
@@ -1167,7 +1167,7 @@ fn test_block_sliding_discourse_history_preserves_kv_prefix_and_app_isolation() 
         let prev = store
             .get("com.apple.Terminal")
             .map_or_default(|(s, _)| s.clone());
-        append_block_sliding_window(&mut store, "com.apple.Terminal", &line);
+        context_bus::append_block_sliding_window(&mut store, "com.apple.Terminal", &line);
         let cur = &store["com.apple.Terminal"].0;
         assert!(
             cur.starts_with(&prev),
@@ -1178,7 +1178,7 @@ fn test_block_sliding_discourse_history_preserves_kv_prefix_and_app_isolation() 
     let mut compacted = false;
     for _ in 0..50 {
         let prev_len = store["com.apple.Terminal"].0.chars().count();
-        append_block_sliding_window(&mut store, "com.apple.Terminal", turn_str);
+        context_bus::append_block_sliding_window(&mut store, "com.apple.Terminal", turn_str);
         let cur_len = store["com.apple.Terminal"].0.chars().count();
         if cur_len < prev_len {
             compacted = true;
@@ -1231,13 +1231,17 @@ fn rfc64_p4_effective_left_supplements_short_ax_and_tracks_right_context() {
     engine.record_app_rolling_context("com.apple.Notes", "昨天讨论了重构方案。");
     engine.sync_surrounding_context_with_right(sid, "今天准备", "上线测试");
 
-    let idx = engine.sessions.iter().position(|s| s.id == sid).unwrap();
+    let idx = engine
+        .sessions
+        .iter()
+        .position(|s| s.id == SessionId(sid))
+        .unwrap();
     let eff = engine.effective_left_context(idx);
     assert!(
         eff.contains("昨天讨论了重构方案。") && eff.ends_with("今天准备"),
         "short AX left_context must be supplemented by rolling app context, got: {eff}"
     );
-    assert_eq!(engine.sessions[idx].right_context, "上线测试");
+    assert_eq!(engine.sessions[idx].context.right(), "上线测试");
 
     // When AX text already matches the rolling tail, do not duplicate it.
     engine.sync_surrounding_context_with_right(sid, "昨天讨论了重构方案。", "");
@@ -1247,7 +1251,7 @@ fn rfc64_p4_effective_left_supplements_short_ax_and_tracks_right_context() {
         1,
         "overlapping rolling tail must not be duplicated: {eff_dedup}"
     );
-    assert!(engine.sessions[idx].right_context.is_empty());
+    assert!(engine.sessions[idx].context.right().is_empty());
 }
 
 #[test]
@@ -2276,4 +2280,120 @@ fn native_oov_route_a_preserves_in_dict_context_and_decays_single_commit_oov() {
         merged_decayed[1].text, "张小三",
         "decayed OOV phrase must stay at #2 ahead of partials: {merged_decayed:?}"
     );
+}
+
+#[test]
+fn full_lifecycle_closure_idle_backspace_symmetrically_reverts_habits_and_app_affinity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("user_store.db");
+    let store = UserStore::open_sqlite(&db_path).unwrap();
+    let mut lex = Lexicon::new();
+    lex.insert_pinyin_word("你好", "ni hao", -2.0, false);
+
+    let mut engine = ChimeEngine::with_custom_assets(
+        ChimeConfig::default(),
+        lex,
+        store,
+        #[cfg(feature = "neural-mlx")]
+        None,
+        TuningConfig::default(),
+    );
+    let app = "com.apple.Notes";
+    let sid = engine.create_session(app);
+    let now = 1_720_000_000_u64;
+
+    // 1. Commit `你好` via Space — writes to `user_habits`, `custom_words`, AND `app_affinity`.
+    for &b in b"nihao" {
+        let _ = engine.process_key(sid, key(b, 0), now);
+    }
+    let committed = engine.process_key(sid, key(b' ', 49), now);
+    assert_eq!(committed.committed_text, "你好");
+    assert_eq!(
+        engine
+            .user_store()
+            .candidate_authority("nihao", "你好", now + 1)
+            .commit_count,
+        1
+    );
+    assert_eq!(engine.user_store().app_affinity_count(app, "你好"), 1);
+
+    // 2. Immediate idle Backspace (`Delete`) must symmetrically revert BOTH `user_habits` AND
+    //    `app_affinity` in RAM and on disk (SQLite WAL), leaving zero ghost entries.
+    let _ = engine.process_key(sid, key(0, 0x33), now + 2);
+    assert_eq!(
+        engine
+            .user_store()
+            .candidate_authority("nihao", "你好", now + 3)
+            .commit_count,
+        0
+    );
+    assert_eq!(
+        engine.user_store().app_affinity_count(app, "你好"),
+        0,
+        "idle Backspace revert must symmetrically roll back app_affinity in RAM"
+    );
+
+    // 3. Reopen SQLite from disk and verify zero ghost rows persisted.
+    drop(engine);
+    let reopened = UserStore::open_sqlite(&db_path).unwrap();
+    assert_eq!(
+        reopened
+            .candidate_authority("nihao", "你好", now + 4)
+            .commit_count,
+        0
+    );
+    assert_eq!(
+        reopened.app_affinity_count(app, "你好"),
+        0,
+        "idle Backspace revert must symmetrically delete app_affinity row in SQLite"
+    );
+}
+
+#[test]
+fn static_lexicon_lookup_trait_decouples_oov_classifier_for_unit_stubs() {
+    struct StubLexicon;
+    impl StaticLexiconLookup for StubLexicon {
+        fn lookup_exact(
+            &self,
+            _syllables: &[chime_phonetics::SyllableId],
+        ) -> Vec<chime_lexicon::WordEntry> {
+            Vec::new()
+        }
+
+        fn lookup_exact_static_surface_log_prob(
+            &self,
+            _syllables: &[chime_phonetics::SyllableId],
+            _surface: &str,
+        ) -> Option<f32> {
+            None
+        }
+
+        fn lookup_cjk_static_log_prob(&self, surface: &str) -> Option<f32> {
+            match surface {
+                "银行" => Some(-2.8),
+                "今天" => Some(-2.5),
+                "开会" => Some(-3.1),
+                _ => None,
+            }
+        }
+
+        fn is_user_dict_match(
+            &self,
+            _raw_lower: &str,
+            _surface: &str,
+            _scheme: ShuangpinScheme,
+        ) -> bool {
+            false
+        }
+
+        fn bigram_bonus(&self, _prev: &str, _next: &str) -> f32 {
+            0.0
+        }
+    }
+
+    let stub = StubLexicon;
+    assert!(!voice_bridge::is_oov_personal_cjk_phrase(&stub, "银行"));
+    assert!(!voice_bridge::is_oov_personal_cjk_phrase(&stub, "今天开会"));
+    assert!(!voice_bridge::is_oov_personal_cjk_phrase(&stub, "他很好"));
+    assert!(voice_bridge::is_oov_personal_cjk_phrase(&stub, "张小三"));
 }

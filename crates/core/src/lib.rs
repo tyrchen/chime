@@ -5,9 +5,12 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+mod context_bus;
 pub mod datetime;
+pub mod domain;
 pub mod emoji;
 pub mod evolution;
+mod inline_english;
 pub mod key;
 pub mod metrics;
 pub mod personalize;
@@ -15,11 +18,14 @@ pub mod punctuation;
 #[cfg(feature = "neural-mlx")]
 mod route_a;
 pub mod sanitize;
+mod session;
 pub mod tuning;
 mod voice_bridge;
 
+#[cfg(feature = "neural-mlx")]
+use std::collections::HashMap;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -28,13 +34,13 @@ use std::{
 #[cfg(feature = "neural-mlx")]
 use chime_decoder::apply_anti_jitter_freeze_window;
 pub use chime_decoder::{Candidate, NeuralReranker};
-use chime_decoder::{DecodeContext, IncrementalDecodeCache, LatticeDecoder, MatchKind};
+use chime_decoder::{DecodeContext, LatticeDecoder, MatchKind};
 use chime_lexicon::{
-    CompiledDictBuilder, EnglishEditKind, Lexicon, TypingSample, UserStore, VariantNormalizer,
+    CompiledDictBuilder, Lexicon, TypingSample, UserStore, VariantNormalizer,
     decode_dict_text_bytes, import_macos_text_replacements, parse_bdict_bytes,
     parse_rime_dict_yaml, parse_scel_bytes, parse_tsv_dict,
 };
-pub use chime_lexicon::{UserSyncImportReport, UserSyncSnapshot};
+pub use chime_lexicon::{StaticLexiconLookup, UserSyncImportReport, UserSyncSnapshot};
 #[cfg(feature = "neural-mlx")]
 use chime_neural::{AsyncRerankHandle, LoraMountSpec, Tier2Config};
 #[cfg(feature = "neural-mlx")]
@@ -46,12 +52,12 @@ pub use chime_phonetics::{TouchKeyAlt, TouchKeyHint};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::voice_bridge::find_phonetic_repair_span;
 pub use crate::{
     config::{
         CandidateLayout, CandidateMaterial, CandidateTheme, ChimeConfig, ConfigError,
         EnglishToggleKey, ShiftCommitMode, VoiceConfig,
     },
+    domain::{EntityScope, GenerationId, KeyStrokeBuffer, RollingContext, SessionId},
     key::{KeyEvent, VirtualKey},
     metrics::{RuntimeCounters, RuntimeCountersSnapshot},
     personalize::{
@@ -65,6 +71,11 @@ pub use crate::{
         EntityTuningConfig, FusionWeightsConfig, MergeTuningConfig, TimingBudgetConfig,
         TuningConfig,
     },
+};
+use crate::{
+    context_bus::EntityContextBus,
+    session::{InputSession, LastAutoCommit},
+    voice_bridge::find_phonetic_repair_span,
 };
 
 /// Maximum concurrent sessions retained in Rust regardless of leaked `IMKInputController` shells.
@@ -202,256 +213,6 @@ pub struct EngineStatus {
     pub pack_details: Vec<InstalledPackSummary>,
 }
 
-#[derive(Debug, Clone)]
-struct EnAutoCorrectUndo {
-    original_word: String,
-    emitted_chars: usize,
-}
-
-#[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
-struct InputSession {
-    id: u64,
-    app_bundle_id: String,
-    inline_english_mode: bool,
-    /// Already-selected prefix words during step-by-step sentence composition.
-    partial_prefix: String,
-    /// Full original raw keys accumulated for the current sentence (for habit learning).
-    full_sentence_keys: String,
-    /// Full-span `#1` candidate rejected when the user enters step-by-step partial selection
-    /// (e.g. picking `张` -> `小` -> `三` under `zhangxiaosan`), so negative feedback is recorded
-    /// against the full reading once composition finishes without edits.
-    initial_rejected_top1: Option<String>,
-    /// Remaining unconsumed raw ASCII keys.
-    raw_buffer: String,
-    /// Per-byte 2D touch-zone neighbor hints aligned 1:1 with `raw_buffer`.
-    touch_hints: Vec<TouchKeyHint>,
-    left_context: String,
-    /// Trailing text immediately after the cursor (`clade:RFC-64` M2.6) used to switch mid-line
-    /// insertion into `ScoringMode::OpenContextual`.
-    right_context: String,
-    last_committed_char: Option<char>,
-    punctuation: PunctuationState,
-    all_candidates: Vec<Candidate>,
-    selected_global_idx: usize,
-    grid_expanded: bool,
-    /// True once the user explicitly interacts with the candidate bar (arrow keys, Tab, paging,
-    /// grid expansion, or picking a partial prefix) in the current composition — locks candidates
-    /// so background neural rerankers NEVER rewrite or swap out a manually selected word.
-    user_touched_candidates: bool,
-    ghost_suggestion: Option<String>,
-    ghost_dismissed: bool,
-    /// Optional untyped prefix/verse completion (`MatchKind::Completion`) extracted strictly OUT
-    /// of `all_candidates` so Space / `1..9` / mouse selection NEVER commit untyped characters;
-    /// accepted exclusively when the user explicitly presses `Tab`.
-    tab_completion: Option<Candidate>,
-    last_committed_word: String,
-    typo_rollback_prev_idx: Option<usize>,
-    last_auto_committed: Option<(String, String)>,
-    en_word_buffer: String,
-    en_token_tainted: bool,
-    en_last_autocorrect: Option<EnAutoCorrectUndo>,
-    en_suppressed_words: Vec<String>,
-    decode_cache: IncrementalDecodeCache,
-    generation_id: u64,
-    /// Timestamp of the previous keystroke recompute in the current composition (for burst-typing
-    /// CPU throttling).
-    #[cfg(feature = "neural-mlx")]
-    last_recompute_at: Option<Instant>,
-    /// Exponential moving average of inter-keystroke gaps (ms) within the current continuous
-    /// sentence, adapting the Route-A coalesce window to each user's real typing cadence.
-    #[cfg(feature = "neural-mlx")]
-    ema_key_gap_ms: f32,
-    /// Raw buffer length at the last un-coalesced Route A checkpoint so long continuous sentences
-    /// periodically warm `RouteABeamCache` every ~22 canonical bytes while coalescing intermediate
-    /// burst keystrokes.
-    #[cfg(feature = "neural-mlx")]
-    last_route_a_checkpoint_len: usize,
-    /// Generation ID of an in-flight/coalescing asynchronous Route-A decode that has not yet been
-    /// merged into `all_candidates` (flushed immediately if the user commits candidate #0 via
-    /// Space or punctuation before the coalesce timer expires).
-    #[cfg(feature = "neural-mlx")]
-    pending_route_a_gen: Option<u64>,
-    #[cfg(feature = "neural-mlx")]
-    pending_tier2_gen: Option<u64>,
-    /// Last flushed ASCII word in inline-English mode for 2-token `<word> <num>` phrase capture
-    /// (e.g. typing `phase 1`, `phase 2`, `RFC 121`).
-    en_prev_word: Option<String>,
-    /// Trailing ASCII digit buffer following `en_prev_word` (`"1"`, `"2"`, `"121"`).
-    en_digit_buffer: String,
-    /// Most recent finalized voice dictation commit `(text, epoch_secs)` for passive keyboard
-    /// retype correction learning and unified rolling context.
-    last_voice_commit: Option<(String, u64)>,
-    /// Row ID of the most recent `voice_debug_log` entry for linking cross-modal repairs.
-    last_voice_log_id: i64,
-    /// Deduplication fingerprints `(voice_log_id, slip_norm, canonical)` already captured by
-    /// in-field AX/IMK manual edit observation so 2-second polls never double-count the same edit.
-    observed_voice_edits: Vec<(i64, String, String)>,
-}
-
-impl InputSession {
-    fn new(id: u64, app_bundle_id: String) -> Self {
-        Self {
-            id,
-            app_bundle_id,
-            inline_english_mode: false,
-            partial_prefix: String::new(),
-            full_sentence_keys: String::new(),
-            initial_rejected_top1: None,
-            raw_buffer: String::new(),
-            touch_hints: Vec::new(),
-            left_context: String::new(),
-            right_context: String::new(),
-            last_committed_char: None,
-            punctuation: PunctuationState::default(),
-            all_candidates: Vec::new(),
-            selected_global_idx: 0,
-            grid_expanded: false,
-            user_touched_candidates: false,
-            ghost_suggestion: None,
-            ghost_dismissed: false,
-            tab_completion: None,
-            last_committed_word: String::new(),
-            typo_rollback_prev_idx: None,
-            last_auto_committed: None,
-            en_word_buffer: String::new(),
-            en_token_tainted: false,
-            en_last_autocorrect: None,
-            en_suppressed_words: Vec::new(),
-            en_prev_word: None,
-            en_digit_buffer: String::new(),
-            decode_cache: IncrementalDecodeCache::default(),
-            generation_id: 0,
-            #[cfg(feature = "neural-mlx")]
-            last_recompute_at: None,
-            #[cfg(feature = "neural-mlx")]
-            ema_key_gap_ms: 0.0,
-            #[cfg(feature = "neural-mlx")]
-            last_route_a_checkpoint_len: 0,
-            #[cfg(feature = "neural-mlx")]
-            pending_route_a_gen: None,
-            #[cfg(feature = "neural-mlx")]
-            pending_tier2_gen: None,
-            last_voice_commit: None,
-            last_voice_log_id: 0,
-            observed_voice_edits: Vec::new(),
-        }
-    }
-
-    fn clear_en_tracking(&mut self) {
-        self.en_word_buffer.clear();
-        self.en_token_tainted = false;
-        self.en_last_autocorrect = None;
-        self.en_prev_word = None;
-        self.en_digit_buffer.clear();
-    }
-
-    fn pop_left_context_chars(&mut self, count: usize) {
-        for _ in 0..count {
-            self.left_context.pop();
-        }
-        self.last_committed_char = self.left_context.chars().last();
-    }
-
-    fn is_composing(&self) -> bool {
-        !self.raw_buffer.is_empty() || !self.partial_prefix.is_empty()
-    }
-
-    fn clear_composing(&mut self) {
-        self.partial_prefix.clear();
-        self.full_sentence_keys.clear();
-        self.initial_rejected_top1 = None;
-        self.raw_buffer.clear();
-        self.touch_hints.clear();
-        self.all_candidates.clear();
-        self.tab_completion = None;
-        self.selected_global_idx = 0;
-        self.grid_expanded = false;
-        self.user_touched_candidates = false;
-        self.typo_rollback_prev_idx = None;
-        self.decode_cache.clear();
-        #[cfg(feature = "neural-mlx")]
-        {
-            self.last_recompute_at = None;
-            self.ema_key_gap_ms = 0.0;
-            self.last_route_a_checkpoint_len = 0;
-            self.pending_route_a_gen = None;
-            self.pending_tier2_gen = None;
-        }
-    }
-
-    fn record_emitted_text(&mut self, emitted: &str) {
-        if let Some(last_ch) = emitted.chars().last() {
-            self.last_committed_char = Some(last_ch);
-        }
-        self.left_context.push_str(emitted);
-        if self.left_context.chars().count() > 128 {
-            self.left_context = self
-                .left_context
-                .chars()
-                .rev()
-                .take(128)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-        }
-    }
-}
-
-/// RAM-only live screen/window/clipboard or explicit-correction entity shared across Keyboard
-/// (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
-#[derive(Debug, Clone)]
-struct LiveContextEntity {
-    surface: String,
-    compact_key: String,
-    is_ascii: bool,
-    /// Owning app bundle ID for passive screen/AX captures; empty string for explicit user
-    /// corrections (which remain globally available across apps).
-    app_bundle_id: String,
-    last_seen: Instant,
-}
-
-/// Appends `text` into a per-app RAM-only block-sliding window (`MAX_CHARS = 1200`, `20 min` TTL).
-///
-/// Crucially, this uses **block-sliding compaction** rather than per-turn FIFO trimming: the buffer
-/// grows strictly append-only up to `1200` chars (so downstream GPU KV Prefix Caching hits 100%
-/// LCP on every consecutive turn), and ONLY when exceeding `1200` chars does it drop the oldest
-/// half down to `~600` chars aligned cleanly on a `\n` turn boundary.
-fn append_block_sliding_window(
-    store: &mut HashMap<String, (String, Instant)>,
-    app_bundle_id: &str,
-    text: &str,
-) {
-    const MAX_WINDOW_CHARS: usize = 1200;
-    const COMPACT_TARGET_CHARS: usize = 600;
-    let now = Instant::now();
-    let entry = store
-        .entry(app_bundle_id.to_string())
-        .or_insert_with(|| (String::new(), now));
-    if now.saturating_duration_since(entry.1) >= Duration::from_mins(20) {
-        entry.0.clear();
-    }
-    entry.0.push_str(text);
-    let char_cnt = entry.0.chars().count();
-    if char_cnt > MAX_WINDOW_CHARS {
-        let min_drop_chars = char_cnt.saturating_sub(COMPACT_TARGET_CHARS);
-        let fallback_byte = entry
-            .0
-            .char_indices()
-            .nth(min_drop_chars)
-            .map_or(entry.0.len(), |(b, _)| b);
-        // Prefer cutting cleanly right after a `\n` turn boundary near the midpoint.
-        let cut_byte = entry.0[fallback_byte..]
-            .find('\n')
-            .map(|rel| fallback_byte + rel + 1)
-            .filter(|&b| b < entry.0.len())
-            .unwrap_or(fallback_byte);
-        entry.0.drain(..cut_byte);
-    }
-    entry.1 = now;
-}
-
 #[cfg(feature = "neural-mlx")]
 #[derive(Default)]
 struct AsyncWakeSlot(Option<AsyncWakeCallback>);
@@ -485,22 +246,8 @@ pub struct ChimeEngine {
     inline_english_mode: bool,
     sessions: VecDeque<InputSession>,
     next_session_id: u64,
-    /// RAM-only cross-window entity hot-memory `(entity, last_committed_at)` (max 64 entries,
-    /// 30-min TTL, zero disk persistence).
-    recent_entities: VecDeque<(String, Instant)>,
-    /// RAM-only live screen/window/clipboard context entities shared across Keyboard (Stage-1 +
-    /// Route A) and Voice (`PhoneticRAG` + Pass 1). Strictly 10-min TTL, max 64 entries, sanitized
-    /// against secrets/PII, zero disk writes.
-    live_context_entities: VecDeque<LiveContextEntity>,
-    /// RAM-only per-app verified rolling committed context `(app_bundle_id -> (tail_text,
-    /// last_commit_at))` (20-min TTL, block-sliding 1,200-char cap) used as fallback whenever
-    /// macOS AX returns empty `left_context` (terminals, Electron, canvas apps).
-    app_rolling_context: HashMap<String, (String, Instant)>,
-    /// RAM-only per-app unified cross-modal (keyboard + voice) block-sliding discourse history
-    /// `(app_bundle_id -> (history_text, last_commit_at))` (20-min TTL, append-only up to 1,200
-    /// chars then compacted to ~600 chars on a `\n` turn boundary for GPU KV Prefix Cache reuse).
-    /// Consumed exclusively by Pass 2 `[HISTORY]` (`v13+`); NEVER fed into Pass 1 acoustics.
-    app_discourse_history: HashMap<String, (String, Instant)>,
+    /// Unified RAM-only cross-window/cross-modal entity & per-app sliding context bus.
+    entity_bus: EntityContextBus,
     /// Strongly-typed tuning hyperparameters (loadable from TOML via `CHIME_TUNING_CONFIG` or
     /// [`ChimeEngine::set_tuning_config`], `clade:RFC-64` M5.2).
     tuning: TuningConfig,
@@ -536,10 +283,7 @@ impl ChimeEngine {
             inline_english_mode: false,
             sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
             next_session_id: 1,
-            recent_entities: VecDeque::with_capacity(64),
-            live_context_entities: VecDeque::with_capacity(64),
-            app_rolling_context: HashMap::new(),
-            app_discourse_history: HashMap::new(),
+            entity_bus: EntityContextBus::new(),
             tuning: TuningConfig::load_from_env(),
             counters: RuntimeCounters::default(),
         }
@@ -574,10 +318,7 @@ impl ChimeEngine {
             inline_english_mode: false,
             sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
             next_session_id: 1,
-            recent_entities: VecDeque::with_capacity(64),
-            live_context_entities: VecDeque::with_capacity(64),
-            app_rolling_context: HashMap::new(),
-            app_discourse_history: HashMap::new(),
+            entity_bus: EntityContextBus::new(),
             tuning,
             counters: RuntimeCounters::default(),
         }
@@ -669,10 +410,7 @@ impl ChimeEngine {
             inline_english_mode: false,
             sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
             next_session_id: 1,
-            recent_entities: VecDeque::with_capacity(64),
-            live_context_entities: VecDeque::with_capacity(64),
-            app_rolling_context: HashMap::new(),
-            app_discourse_history: HashMap::new(),
+            entity_bus: EntityContextBus::new(),
             tuning: TuningConfig::load_from_env(),
             counters: RuntimeCounters::default(),
         };
@@ -916,24 +654,10 @@ impl ChimeEngine {
             self.sessions.pop_front();
         }
         for sess in &mut self.sessions {
-            sess.decode_cache.clear();
-            if !sess.is_composing() {
-                sess.all_candidates.clear();
-                sess.all_candidates.shrink_to_fit();
-                sess.touch_hints.clear();
-                sess.touch_hints.shrink_to_fit();
-            }
-            sess.en_suppressed_words.clear();
-            sess.en_suppressed_words.shrink_to_fit();
+            sess.composing.trim_memory();
+            sess.english.trim_memory();
         }
-        self.recent_entities.clear();
-        self.recent_entities.shrink_to_fit();
-        self.live_context_entities.clear();
-        self.live_context_entities.shrink_to_fit();
-        self.app_rolling_context.clear();
-        self.app_rolling_context.shrink_to_fit();
-        self.app_discourse_history.clear();
-        self.app_discourse_history.shrink_to_fit();
+        self.entity_bus.trim_memory();
         self.user_store.trim_memory();
         #[cfg(feature = "neural-mlx")]
         if let Some(worker) = &self.async_reranker {
@@ -1226,7 +950,7 @@ impl ChimeEngine {
         if self.sessions.len() >= MAX_ACTIVE_SESSIONS {
             self.sessions.pop_front();
         }
-        let mut sess = InputSession::new(id, app_bundle_id.into());
+        let mut sess = InputSession::new(SessionId(id), app_bundle_id.into());
         sess.inline_english_mode = self.inline_english_mode;
         self.sessions.push_back(sess);
         id
@@ -1234,7 +958,8 @@ impl ChimeEngine {
 
     /// Destroys a session when `deactivateServer` fires on `macOS`.
     pub fn destroy_session(&mut self, session_id: u64) {
-        self.sessions.retain(|s| s.id != session_id);
+        let sid = SessionId(session_id);
+        self.sessions.retain(|s| s.id != sid);
     }
 
     /// Resets any active preedit buffer in `session_id`.
@@ -1243,10 +968,11 @@ impl ChimeEngine {
         if let Some(worker) = &self.async_reranker {
             worker.cancel_in_flight_route_a();
         }
-        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+        let sid = SessionId(session_id);
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) {
             sess.clear_composing();
             sess.clear_en_tracking();
-            sess.ghost_suggestion = None;
+            sess.ghost.clear();
         }
     }
 
@@ -1279,29 +1005,19 @@ impl ChimeEngine {
         surrounding_left: &str,
         surrounding_right: &str,
     ) {
+        let sid = SessionId(session_id);
         let app_id = self
             .sessions
             .iter()
-            .find(|s| s.id == session_id)
+            .find(|s| s.id == sid)
             .map_or_default(|s| s.app_bundle_id.clone());
-        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id)
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid)
             && !sess.is_composing()
+            && sess
+                .context
+                .sync_surrounding(surrounding_left, surrounding_right)
         {
-            if surrounding_left.is_empty() {
-                sess.left_context.clear();
-                sess.last_committed_char = None;
-                sess.clear_en_tracking();
-            } else {
-                let chars: Vec<char> = surrounding_left.chars().collect();
-                let start = chars.len().saturating_sub(128);
-                sess.left_context = chars[start..].iter().collect();
-                sess.last_committed_char = sess.left_context.chars().last();
-            }
-            if surrounding_right.is_empty() {
-                sess.right_context.clear();
-            } else {
-                sess.right_context = surrounding_right.chars().take(32).collect();
-            }
+            sess.clear_en_tracking();
         }
         if !surrounding_left.is_empty() {
             let combined = if surrounding_right.is_empty() {
@@ -1376,7 +1092,7 @@ impl ChimeEngine {
             {
                 continue;
             }
-            let Some((voice_text, voice_ts)) = sess.last_voice_commit.as_ref() else {
+            let Some((voice_text, voice_ts)) = sess.voice.last_voice_commit.as_ref() else {
                 continue;
             };
             if now_secs > 0 && now_secs.saturating_sub(*voice_ts) > 90 {
@@ -1386,11 +1102,11 @@ impl ChimeEngine {
                 chime_lexicon::extract_in_field_manual_edits(voice_text, observed_field)
             {
                 let slip_norm = chime_lexicon::normalize_confusion_slip(&old_span);
-                let already_seen = sess.observed_voice_edits.iter().any(|(vid, s, c)| {
-                    *vid == sess.last_voice_log_id && s == &slip_norm && c == &new_span
+                let already_seen = sess.voice.observed_voice_edits.iter().any(|(vid, s, c)| {
+                    *vid == sess.voice.last_voice_log_id && s == &slip_norm && c == &new_span
                 });
                 if !already_seen {
-                    candidates.push((idx, sess.last_voice_log_id, old_span, new_span));
+                    candidates.push((idx, sess.voice.last_voice_log_id, old_span, new_span));
                 }
             }
         }
@@ -1401,11 +1117,12 @@ impl ChimeEngine {
         for (sess_idx, voice_log_id, old_span, new_span) in candidates {
             let slip_norm = chime_lexicon::normalize_confusion_slip(&old_span);
             if let Some(sess) = self.sessions.get_mut(sess_idx) {
-                sess.observed_voice_edits
+                sess.voice
+                    .observed_voice_edits
                     .push((voice_log_id, slip_norm, new_span.clone()));
-                if sess.observed_voice_edits.len() > 32 {
-                    let drop_n = sess.observed_voice_edits.len() - 32;
-                    sess.observed_voice_edits.drain(..drop_n);
+                if sess.voice.observed_voice_edits.len() > 32 {
+                    let drop_n = sess.voice.observed_voice_edits.len() - 32;
+                    sess.voice.observed_voice_edits.drain(..drop_n);
                 }
             }
             self.user_store.record_timeline_event(
@@ -1445,45 +1162,27 @@ impl ChimeEngine {
 
     /// Clears all RAM-only live screen/clipboard entities immediately.
     pub fn clear_live_context(&mut self) {
-        self.live_context_entities.clear();
+        self.entity_bus.clear_live();
     }
 
     /// Returns currently active (within 10-min TTL) live screen/clipboard & 1-correction entities
     /// across all apps, newest first (used by Keyboard Stage-1/Route A and Pass 2 Phonetic RAG).
     #[must_use]
     pub fn active_live_entities(&self) -> Vec<String> {
-        let now = Instant::now();
-        self.live_context_entities
-            .iter()
-            .rev()
-            .filter(|e| now.saturating_duration_since(e.last_seen) < Duration::from_mins(10))
-            .map(|e| e.surface.clone())
-            .collect()
+        self.entity_bus.active_live_entities()
     }
 
     /// Returns live entities scoped to `app_bundle_id` plus explicit cross-app user corrections
-    /// (`app_bundle_id.is_empty()`), newest first. Used for Pass 1's unconditional pre-speech
-    /// acoustic prompt so passive text captured in another app (e.g. a browser chat) never
-    /// degrades acoustics in the current app (e.g. a terminal or IDE).
+    /// (`EntityScope::Global`), newest first.
     #[must_use]
     pub(crate) fn active_live_entities_for_app(&self, app_bundle_id: &str) -> Vec<String> {
-        let now = Instant::now();
-        self.live_context_entities
-            .iter()
-            .rev()
-            .filter(|e| {
-                now.saturating_duration_since(e.last_seen) < Duration::from_mins(10)
-                    && (e.app_bundle_id.is_empty()
-                        || (!app_bundle_id.is_empty() && e.app_bundle_id == app_bundle_id))
-            })
-            .map(|e| e.surface.clone())
-            .collect()
+        self.entity_bus.active_live_entities_for_app(app_bundle_id)
     }
 
-    /// Promotes an explicit user correction or verified entity globally across apps (`app_bundle_id
-    /// = ""`).
+    /// Promotes an explicit user correction or verified entity globally across apps.
     pub(crate) fn promote_live_entity(&mut self, surface: &str) -> bool {
-        self.promote_live_entity_scoped(surface, "", true)
+        self.entity_bus
+            .promote_live(&self.lexicon, surface, EntityScope::Global, true)
     }
 
     pub(crate) fn promote_live_entity_scoped(
@@ -1492,73 +1191,12 @@ impl ChimeEngine {
         app_bundle_id: &str,
         is_explicit_correction: bool,
     ) -> bool {
-        let trimmed = surface.trim();
-        if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
-            return false;
-        }
-        // Passive screen/AX captures must pass strict information-theoretic entropy gating so
-        // everyday conversational phrases never poison the cross-modal entity bus.
-        if !is_explicit_correction
-            && !voice_bridge::is_high_information_entity(&self.lexicon, trimmed)
-        {
-            return false;
-        }
-        let is_ascii = trimmed.is_ascii();
-        let compact_key = if is_ascii {
-            let key: String = trimmed
-                .bytes()
-                .filter(u8::is_ascii_alphabetic)
-                .map(|b| char::from(b.to_ascii_lowercase()))
-                .collect();
-            if key.len() < 2 || key.len() > 28 {
-                return false;
-            }
-            key
-        } else {
-            let char_cnt = trimmed.chars().count();
-            if !(2..=6).contains(&char_cnt) {
-                return false;
-            }
-            let overrides: HashMap<&str, &str> = HashMap::new();
-            let Some(py_spaced) = chime_lexicon::annotate_chinese_word(trimmed, &overrides) else {
-                return false;
-            };
-            let key: String = py_spaced.chars().filter(|c| !c.is_whitespace()).collect();
-            if key.len() < 4 {
-                return false;
-            }
-            key
-        };
-
-        let now = Instant::now();
-        let mut upgraded_global = app_bundle_id.is_empty();
-        self.live_context_entities.retain(|e| {
-            let fresh = now.saturating_duration_since(e.last_seen) < Duration::from_mins(10);
-            let same = if e.is_ascii && is_ascii {
-                e.compact_key == compact_key
-            } else {
-                e.surface == trimmed
-            };
-            if fresh && same && e.app_bundle_id.is_empty() {
-                upgraded_global = true;
-            }
-            fresh && !same
-        });
-        if self.live_context_entities.len() >= 64 {
-            self.live_context_entities.pop_front();
-        }
-        self.live_context_entities.push_back(LiveContextEntity {
-            surface: trimmed.to_string(),
-            compact_key,
-            is_ascii,
-            app_bundle_id: if upgraded_global {
-                String::new()
-            } else {
-                app_bundle_id.to_string()
-            },
-            last_seen: now,
-        });
-        true
+        self.entity_bus.promote_live(
+            &self.lexicon,
+            surface,
+            EntityScope::from_bundle_id(app_bundle_id),
+            is_explicit_correction,
+        )
     }
 
     /// Toggles Chinese full-width (`。，`) vs ASCII (`.,`) punctuation, persisting to
@@ -1606,8 +1244,9 @@ impl ChimeEngine {
         let Some(idx) = self.touch_session(session_id) else {
             return EngineResponse::default();
         };
-        if !self.sessions[idx].all_candidates.is_empty() {
-            self.sessions[idx].grid_expanded = !self.sessions[idx].grid_expanded;
+        if !self.sessions[idx].composing.all_candidates.is_empty() {
+            self.sessions[idx].composing.grid_expanded =
+                !self.sessions[idx].composing.grid_expanded;
         }
         self.build_snapshot(idx, true, String::new())
     }
@@ -1640,16 +1279,16 @@ impl ChimeEngine {
             }
         }
         let sess = &mut self.sessions[idx];
-        sess.ghost_suggestion = None;
+        sess.ghost.clear();
         sess.clear_en_tracking();
-        let mut raw_commit = std::mem::take(&mut sess.partial_prefix);
-        raw_commit.push_str(&std::mem::take(&mut sess.raw_buffer));
+        let mut raw_commit = std::mem::take(&mut sess.composing.partial_prefix);
+        raw_commit.push_str(&sess.composing.keys.take_raw());
         sess.clear_composing();
-        let committed = apply_boundary_pangu_spacing(&sess.left_context, &raw_commit, pangu);
+        let committed = apply_boundary_pangu_spacing(sess.context.left(), &raw_commit, pangu);
         if !committed.is_empty() {
             sess.record_emitted_text(&committed);
         }
-        let gen_id = sess.generation_id;
+        let gen_id = sess.composing.generation.raw();
         EngineResponse {
             handled: true,
             committed_text: committed,
@@ -1680,11 +1319,14 @@ impl ChimeEngine {
     pub fn has_pending_async_work(&self, session_id: u64) -> bool {
         #[cfg(feature = "neural-mlx")]
         {
+            let sid = SessionId(session_id);
             self.sessions.iter().any(|s| {
-                s.id == session_id
-                    && !s.user_touched_candidates
-                    && (s.pending_route_a_gen == Some(s.generation_id)
-                        || s.pending_tier2_gen == Some(s.generation_id))
+                s.id == sid
+                    && !s.composing.user_touched_candidates
+                    && (s.composing.async_rerank.pending_route_a_gen
+                        == Some(s.composing.generation)
+                        || s.composing.async_rerank.pending_tier2_gen
+                            == Some(s.composing.generation))
             })
         }
         #[cfg(not(feature = "neural-mlx"))]
@@ -1707,9 +1349,11 @@ impl ChimeEngine {
     #[cfg(feature = "neural-mlx")]
     #[must_use]
     pub fn is_route_a_pending(&self, session_id: u64) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| s.id == session_id && s.pending_route_a_gen == Some(s.generation_id))
+        let sid = SessionId(session_id);
+        self.sessions.iter().any(|s| {
+            s.id == sid
+                && s.composing.async_rerank.pending_route_a_gen == Some(s.composing.generation)
+        })
     }
 
     /// Polls completed asynchronous Stage-2 neural reranks and asynchronous Route A neural beam
@@ -1729,38 +1373,40 @@ impl ChimeEngine {
             return None;
         }
 
+        let target_sid = SessionId(session_id);
         let mut updated_for_target = false;
         let freeze_ms = self.config.anti_jitter_ms;
         for res in results {
-            let Some(sess) = self.sessions.iter_mut().find(|s| s.id == res.session_id) else {
+            let res_sid = SessionId(res.session_id);
+            let res_gen = GenerationId(res.generation_id);
+            let Some(sess) = self.sessions.iter_mut().find(|s| s.id == res_sid) else {
                 continue;
             };
             // Drop stale reranks from earlier keystrokes, or freeze the entire bar once the user
             // has interacted with candidates, moved their cursor, picked a partial prefix, or
             // expanded the 5x5 grid (strict WYSIWYG lock!).
-            if sess.generation_id != res.generation_id
-                || sess.all_candidates.is_empty()
-                || sess.selected_global_idx != 0
-                || sess.grid_expanded
-                || sess.user_touched_candidates
-                || !sess.partial_prefix.is_empty()
+            if sess.composing.generation != res_gen
+                || sess.composing.all_candidates.is_empty()
+                || sess.composing.selected_global_idx != 0
+                || sess.composing.grid_expanded
+                || sess.composing.user_touched_candidates
+                || !sess.composing.partial_prefix.is_empty()
             {
                 continue;
             }
-            let mut displayed = sess.all_candidates.clone();
+            let raw_buf = sess.composing.keys.as_str().to_string();
+            let mut displayed = sess.composing.all_candidates.clone();
             emoji::strip_emoji_candidates(&mut displayed);
-            datetime::strip_date_time_candidates(&mut displayed, &sess.raw_buffer);
+            datetime::strip_date_time_candidates(&mut displayed, &raw_buf);
             let mut rescored = displayed.clone();
             let best_non_comp = displayed
                 .iter()
-                .find(|c| {
-                    c.consumed_bytes == sess.raw_buffer.len() && c.kind != MatchKind::Completion
-                })
+                .find(|c| c.consumed_bytes == raw_buf.len() && c.kind != MatchKind::Completion)
                 .map_or(f32::NEG_INFINITY, |c| c.score);
             for (cand, bonus) in rescored
                 .iter_mut()
                 .filter(|c| {
-                    c.consumed_bytes == sess.raw_buffer.len()
+                    c.consumed_bytes == raw_buf.len()
                         && c.kind != MatchKind::Completion
                         && c.score >= best_non_comp - 5.4
                 })
@@ -1772,8 +1418,8 @@ impl ChimeEngine {
             let lead_full_count = rescored
                 .iter()
                 .take_while(|c| {
-                    c.consumed_bytes == sess.raw_buffer.len()
-                        && !(c.kind == MatchKind::CodeSwitch && c.text == sess.raw_buffer)
+                    c.consumed_bytes == raw_buf.len()
+                        && !(c.kind == MatchKind::CodeSwitch && c.text == raw_buf)
                 })
                 .count();
             let mut full_part = rescored[..lead_full_count].to_vec();
@@ -1781,26 +1427,25 @@ impl ChimeEngine {
             full_part.sort_by(|a, b| b.score.total_cmp(&a.score));
             full_part.extend(rest_part);
 
-            sess.all_candidates =
+            sess.composing.all_candidates =
                 apply_anti_jitter_freeze_window(&displayed, full_part, res.elapsed_ms, freeze_ms);
             Self::normalize_and_dedup_candidates_with(
                 self.config.normalize_variants,
                 &self.variant_normalizer,
-                &mut sess.all_candidates,
+                &mut sess.composing.all_candidates,
             );
             let is_dev = UserStore::is_developer_app(&sess.app_bundle_id);
-            let raw_buf = sess.raw_buffer.clone();
             let now_dt_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
             datetime::inject_date_time_candidates(
-                &mut sess.all_candidates,
+                &mut sess.composing.all_candidates,
                 &raw_buf,
                 now_dt_secs,
                 self.config.date_time_shortcuts,
             );
             emoji::inject_emoji_and_kaomoji(
-                &mut sess.all_candidates,
+                &mut sess.composing.all_candidates,
                 &raw_buf,
                 emoji::EmojiSuggestionOptions {
                     emoji_enabled: self.config.emoji_suggestions,
@@ -1809,7 +1454,7 @@ impl ChimeEngine {
                     is_developer_app: is_dev,
                 },
             );
-            if res.session_id == session_id {
+            if res_sid == target_sid {
                 updated_for_target = true;
             }
         }
@@ -1818,33 +1463,43 @@ impl ChimeEngine {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         for ra in route_a_results {
-            let Some(pos) = self.sessions.iter().position(|s| s.id == ra.session_id) else {
+            let ra_sid = SessionId(ra.session_id);
+            let ra_gen = GenerationId(ra.generation_id);
+            let Some(pos) = self.sessions.iter().position(|s| s.id == ra_sid) else {
                 continue;
             };
-            if self.sessions[pos].generation_id != ra.generation_id
-                || self.sessions[pos].all_candidates.is_empty()
+            if self.sessions[pos].composing.generation != ra_gen
+                || self.sessions[pos].composing.all_candidates.is_empty()
                 || ra.candidates.is_empty()
-                || self.sessions[pos].selected_global_idx != 0
-                || self.sessions[pos].grid_expanded
-                || self.sessions[pos].user_touched_candidates
-                || !self.sessions[pos].partial_prefix.is_empty()
+                || self.sessions[pos].composing.selected_global_idx != 0
+                || self.sessions[pos].composing.grid_expanded
+                || self.sessions[pos].composing.user_touched_candidates
+                || !self.sessions[pos].composing.partial_prefix.is_empty()
             {
                 if ra.is_tier2 {
                     self.counters.inc_tier2_dropped_stale();
-                    if self.sessions[pos].pending_tier2_gen == Some(ra.generation_id) {
-                        self.sessions[pos].pending_tier2_gen = None;
+                    if self.sessions[pos].composing.async_rerank.pending_tier2_gen == Some(ra_gen) {
+                        self.sessions[pos].composing.async_rerank.pending_tier2_gen = None;
                     }
                 }
-                if self.sessions[pos].pending_route_a_gen == Some(ra.generation_id) {
-                    self.sessions[pos].pending_route_a_gen = None;
+                if self.sessions[pos]
+                    .composing
+                    .async_rerank
+                    .pending_route_a_gen
+                    == Some(ra_gen)
+                {
+                    self.sessions[pos]
+                        .composing
+                        .async_rerank
+                        .pending_route_a_gen = None;
                 }
                 continue;
             }
             let app_bundle_id = self.sessions[pos].app_bundle_id.clone();
-            let mut effective_left = self.sessions[pos].left_context.clone();
-            effective_left.push_str(&self.sessions[pos].partial_prefix);
-            let raw_clone = self.sessions[pos].raw_buffer.clone();
-            let mut displayed = self.sessions[pos].all_candidates.clone();
+            let mut effective_left = self.sessions[pos].context.left().to_string();
+            effective_left.push_str(&self.sessions[pos].composing.partial_prefix);
+            let raw_clone = self.sessions[pos].composing.keys.as_str().to_string();
+            let mut displayed = self.sessions[pos].composing.all_candidates.clone();
             emoji::strip_emoji_candidates(&mut displayed);
             datetime::strip_date_time_candidates(&mut displayed, &raw_clone);
 
@@ -1859,12 +1514,15 @@ impl ChimeEngine {
             let merged_top1 = merged.first().map(|c| c.text.clone());
             // Route A (`BI-12L` constrained neural beam) is the authoritative semantic decoder;
             // Stage-1 Frame-0 is only an instant 0.3 ms placeholder while Route A completes.
-            self.sessions[pos].pending_route_a_gen = None;
+            self.sessions[pos]
+                .composing
+                .async_rerank
+                .pending_route_a_gen = None;
             if ra.is_tier2 {
-                self.sessions[pos].pending_tier2_gen = None;
+                self.sessions[pos].composing.async_rerank.pending_tier2_gen = None;
             }
             let exempt_freeze = self.tuning.timing.exempt_uninteracted_freeze
-                && !self.sessions[pos].user_touched_candidates;
+                && !self.sessions[pos].composing.user_touched_candidates;
             let final_cands = if exempt_freeze {
                 self.counters.inc_freeze_exempted();
                 merged
@@ -1898,34 +1556,36 @@ impl ChimeEngine {
             } else {
                 self.counters.inc_route_a_delivered();
             }
-            self.sessions[pos].all_candidates = final_cands;
+            self.sessions[pos].composing.all_candidates = final_cands;
             self.normalize_and_dedup_candidates(pos);
             self.apply_emoji_suggestions(pos);
-            if ra.session_id == session_id {
+            if ra_sid == target_sid {
                 updated_for_target = true;
             }
         }
 
         for ghost in ghost_results {
-            let Some(pos) = self.sessions.iter().position(|s| s.id == ghost.session_id) else {
+            let ghost_sid = SessionId(ghost.session_id);
+            let ghost_gen = GenerationId(ghost.generation_id);
+            let Some(pos) = self.sessions.iter().position(|s| s.id == ghost_sid) else {
                 continue;
             };
             let sess = &mut self.sessions[pos];
-            if sess.generation_id != ghost.generation_id
+            if sess.composing.generation != ghost_gen
                 || sess.is_composing()
-                || sess.ghost_dismissed
-                || sess.ghost_suggestion.is_some()
+                || sess.ghost.dismissed
+                || sess.ghost.suggestion.is_some()
             {
                 continue;
             }
-            sess.ghost_suggestion = Some(ghost.ghost_text);
-            if ghost.session_id == session_id {
+            sess.ghost.suggestion = Some(ghost.ghost_text);
+            if ghost_sid == target_sid {
                 updated_for_target = true;
             }
         }
 
         if updated_for_target {
-            let pos = self.sessions.iter().position(|s| s.id == session_id)?;
+            let pos = self.sessions.iter().position(|s| s.id == target_sid)?;
             Some(self.build_snapshot(pos, true, String::new()))
         } else {
             None
@@ -1980,21 +1640,23 @@ impl ChimeEngine {
             }
         }
 
-        let idx = self.sessions.iter().position(|s| s.id == session_id)?;
+        let sid = SessionId(session_id);
+        let target_gen = GenerationId(generation_id);
+        let idx = self.sessions.iter().position(|s| s.id == sid)?;
         if self.inline_english_mode
-            || self.sessions[idx].generation_id != generation_id
-            || self.sessions[idx].raw_buffer.is_empty()
-            || self.sessions[idx].all_candidates.is_empty()
-            || self.sessions[idx].selected_global_idx != 0
-            || self.sessions[idx].grid_expanded
+            || self.sessions[idx].composing.generation != target_gen
+            || self.sessions[idx].composing.keys.is_empty()
+            || self.sessions[idx].composing.all_candidates.is_empty()
+            || self.sessions[idx].composing.selected_global_idx != 0
+            || self.sessions[idx].composing.grid_expanded
         {
             return None;
         }
 
-        let raw_clone = self.sessions[idx].raw_buffer.clone();
+        let raw_clone = self.sessions[idx].composing.keys.as_str().to_string();
         let app_clone = self.sessions[idx].app_bundle_id.clone();
         let effective_left = self.effective_left_context(idx);
-        let touch_hints_clone = self.sessions[idx].touch_hints.clone();
+        let touch_hints_clone = self.sessions[idx].composing.keys.hints().to_vec();
         let ctx = DecodeContext {
             left_context: &effective_left,
             app_bundle_id: &app_clone,
@@ -2022,11 +1684,11 @@ impl ChimeEngine {
             &mut cands,
         );
 
-        self.sessions[idx].all_candidates = cands;
+        self.sessions[idx].composing.all_candidates = cands;
         self.normalize_and_dedup_candidates(idx);
         self.inject_live_entity_stage1_matches(idx, &raw_clone);
-        self.sessions[idx].tab_completion =
-            extract_tab_only_completion(&mut self.sessions[idx].all_candidates);
+        self.sessions[idx].composing.tab_completion =
+            extract_tab_only_completion(&mut self.sessions[idx].composing.all_candidates);
         self.apply_emoji_suggestions(idx);
 
         Some(self.build_snapshot(idx, true, String::new()))
@@ -2111,13 +1773,14 @@ impl ChimeEngine {
     /// validly continue the active session's trailing syllable (`DES-370 §1.1`).
     #[must_use]
     pub fn valid_next_pinyin_keys(&self, session_id: u64) -> u32 {
-        let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) else {
+        let sid = SessionId(session_id);
+        let Some(sess) = self.sessions.iter().find(|s| s.id == sid) else {
             return 0;
         };
-        if sess.raw_buffer.is_empty() {
+        if sess.composing.keys.is_empty() {
             return 0;
         }
-        chime_decoder::valid_next_pinyin_keys(&sess.raw_buffer, self.config.scheme)
+        chime_decoder::valid_next_pinyin_keys(sess.composing.keys.as_str(), self.config.scheme)
     }
 
     /// Processes a single key event synchronously on the hot path.
@@ -2164,9 +1827,10 @@ impl ChimeEngine {
         // `人有旦夕祸福`)!
         if !is_composing {
             match event.virtual_key() {
-                VirtualKey::Tab if !event.shift && !self.sessions[idx].ghost_dismissed => {
+                VirtualKey::Tab if !event.shift && !self.sessions[idx].ghost.dismissed => {
                     let resolved_ghost = self.sessions[idx]
-                        .ghost_suggestion
+                        .ghost
+                        .suggestion
                         .take()
                         .or_else(|| self.compute_ghost_for_session(idx));
                     if let Some(ghost) = resolved_ghost {
@@ -2177,34 +1841,31 @@ impl ChimeEngine {
                         }
                         self.sessions[idx].last_committed_word.clone_from(&ghost);
                         self.sessions[idx].record_emitted_text(&ghost);
-                        self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
+                        self.sessions[idx].ghost.suggestion = self.compute_ghost_for_session(idx);
                         self.maybe_dispatch_neural_ghost(idx);
                         return self.build_snapshot(idx, true, ghost);
                     }
-                    self.sessions[idx].left_context.clear();
-                    self.sessions[idx].last_committed_char = None;
-                    self.sessions[idx].ghost_suggestion = None;
-                    self.sessions[idx].ghost_dismissed = false;
+                    self.sessions[idx].context.clear_left();
+                    self.sessions[idx].ghost.clear();
                 }
-                VirtualKey::Escape if self.sessions[idx].ghost_suggestion.is_some() => {
+                VirtualKey::Escape if self.sessions[idx].ghost.suggestion.is_some() => {
                     // Dismiss ghost suggestion on Escape without passing Esc to host app!
-                    self.sessions[idx].ghost_suggestion = None;
-                    self.sessions[idx].ghost_dismissed = true;
+                    self.sessions[idx].ghost.dismiss();
                     return self.build_snapshot(idx, true, String::new());
                 }
                 VirtualKey::Delete => {
                     // Idle Backspace: keep sliding `left_context` accurate in terminals AND
-                    // automatically revert any just-auto-committed Top-1 phrase immediately
-                    // deleted!
-                    self.sessions[idx].left_context.pop();
-                    self.sessions[idx].last_committed_char =
-                        self.sessions[idx].left_context.chars().last();
-                    if let Some((prev_keys, prev_surf)) =
-                        self.sessions[idx].last_auto_committed.take()
-                    {
-                        self.user_store.revert_commit(&prev_keys, &prev_surf);
+                    // symmetrically revert any just-auto-committed Top-1 phrase across
+                    // `user_habits`, `custom_words`, and `app_affinity`!
+                    self.sessions[idx].pop_left_context_chars(1);
+                    if let Some(prev) = self.sessions[idx].last_auto_committed.take() {
+                        self.user_store.revert_commit_for_app(
+                            &prev.reading,
+                            &prev.surface,
+                            &prev.app_bundle_id,
+                        );
                     }
-                    self.sessions[idx].ghost_suggestion = None;
+                    self.sessions[idx].ghost.suggestion = None;
                     return EngineResponse {
                         handled: false,
                         chinese_punctuation: self.config.chinese_punctuation,
@@ -2217,7 +1878,7 @@ impl ChimeEngine {
                     let rolling_app = self.sessions[idx].app_bundle_id.clone();
                     self.record_app_rolling_context(&rolling_app, "\n");
                     self.sessions[idx].last_auto_committed = None;
-                    self.sessions[idx].ghost_suggestion = None;
+                    self.sessions[idx].ghost.suggestion = None;
                 }
                 VirtualKey::Left
                 | VirtualKey::Right
@@ -2229,14 +1890,11 @@ impl ChimeEngine {
                     // Cursor moved to an unknown document offset; clear cached `left_context` so
                     // stale trailing CJK never injects a stray Pangu space after
                     // English/whitespace.
-                    self.sessions[idx].left_context.clear();
-                    self.sessions[idx].last_committed_char = None;
-                    self.sessions[idx].ghost_suggestion = None;
-                    self.sessions[idx].ghost_dismissed = false;
+                    self.sessions[idx].context.clear_left();
+                    self.sessions[idx].ghost.clear();
                 }
                 _ => {
-                    self.sessions[idx].ghost_suggestion = None;
-                    self.sessions[idx].ghost_dismissed = false;
+                    self.sessions[idx].ghost.clear();
                 }
             }
         }
@@ -2251,56 +1909,45 @@ impl ChimeEngine {
         // initial!
         let is_ms_ing_semicolon = self.config.scheme == ShuangpinScheme::Microsoft
             && ch == b';'
-            && !self.sessions[idx].raw_buffer.is_empty();
+            && !self.sessions[idx].composing.keys.is_empty();
 
         let starts_composing = ch.is_ascii_alphabetic();
-        let continues_composing = !self.sessions[idx].raw_buffer.is_empty()
+        let continues_composing = !self.sessions[idx].composing.keys.is_empty()
             && (ch.is_ascii_alphanumeric()
                 || is_ms_ing_semicolon
                 || matches!(ch, b'\'' | b'_' | b'.' | b'-' | b'/'));
 
         if starts_composing || continues_composing {
-            let c = char::from(ch);
-            // Appending new keys after a partial prefix changes the full reading, so any
-            // previously captured full-span `#1` rejection no longer matches this reading.
-            if !self.sessions[idx].partial_prefix.is_empty() {
-                self.sessions[idx].initial_rejected_top1 = None;
-            }
-            self.sessions[idx].raw_buffer.push(c);
-            self.sessions[idx].touch_hints.push(touch_hint);
-            self.sessions[idx].full_sentence_keys.push(c);
+            self.sessions[idx].composing.push_key(ch, touch_hint);
             return self.recompute_session(idx, now_epoch_secs);
         }
 
         // Smart Chinese full-width punctuation (auto-commits active candidate if composing!).
         if self.config.chinese_punctuation && ch != 0 {
             if is_composing && PunctuationState::triggers_preedit_commit(ch) {
-                let pick = self.sessions[idx].selected_global_idx;
+                let pick = self.sessions[idx].composing.selected_global_idx;
                 let mut resp = self.commit_candidate_global(idx, pick, now_epoch_secs, true);
                 // If partial commit left remaining chars, flush top-1 of remainder too.
-                if !self.sessions[idx].raw_buffer.is_empty() {
+                if !self.sessions[idx].composing.keys.is_empty() {
                     let tail = self.commit_candidate_global(idx, 0, now_epoch_secs, false);
                     resp.committed_text.push_str(&tail.committed_text);
                 }
-                let prev_ch = self.sessions[idx].last_committed_char;
+                let prev_ch = self.sessions[idx].context.last_char();
                 if let Some(mapped) = self.sessions[idx].punctuation.map_punctuation(ch, prev_ch) {
                     resp.committed_text.push_str(mapped);
                     self.sessions[idx].record_emitted_text(mapped);
-                    self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
-                    resp.ghost_text = self.sessions[idx]
-                        .ghost_suggestion
-                        .clone()
-                        .unwrap_or_default();
+                    self.sessions[idx].ghost.suggestion = self.compute_ghost_for_session(idx);
+                    resp.ghost_text = self.sessions[idx].ghost.text_or_empty();
                 }
                 resp.preedit_text.clear();
                 resp.candidates.clear();
                 return resp;
             } else if !is_composing {
-                let prev_ch = self.sessions[idx].last_committed_char;
+                let prev_ch = self.sessions[idx].context.last_char();
                 if let Some(mapped) = self.sessions[idx].punctuation.map_punctuation(ch, prev_ch) {
                     self.sessions[idx].record_emitted_text(mapped);
                     let next_ghost = self.compute_ghost_for_session(idx);
-                    self.sessions[idx].ghost_suggestion.clone_from(&next_ghost);
+                    self.sessions[idx].ghost.suggestion.clone_from(&next_ghost);
                     return EngineResponse {
                         handled: true,
                         committed_text: mapped.to_string(),
@@ -2320,9 +1967,8 @@ impl ChimeEngine {
             && self.config.pangu_spacing
             && ch.is_ascii_digit()
             && self.sessions[idx]
-                .left_context
-                .chars()
-                .last()
+                .context
+                .last_char()
                 .is_some_and(is_cjk_hanzi)
         {
             let spaced = format!(" {}", char::from(ch));
@@ -2364,15 +2010,15 @@ impl ChimeEngine {
             return EngineResponse::default();
         };
         if !self.sessions[idx].is_composing()
-            && let Some(ghost) = self.sessions[idx].ghost_suggestion.take()
+            && let Some(ghost) = self.sessions[idx].ghost.suggestion.take()
         {
             self.sessions[idx].record_emitted_text(&ghost);
-            self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
+            self.sessions[idx].ghost.suggestion = self.compute_ghost_for_session(idx);
             self.maybe_dispatch_neural_ghost(idx);
             return self.build_snapshot(idx, true, ghost);
         }
         let page_size = self.effective_page_size(idx);
-        let page_start = (self.sessions[idx].selected_global_idx / page_size) * page_size;
+        let page_start = (self.sessions[idx].composing.selected_global_idx / page_size) * page_size;
         let global_idx = page_start + page_relative_index;
         self.commit_candidate_global(idx, global_idx, now_epoch_secs, false)
     }
@@ -2389,10 +2035,10 @@ impl ChimeEngine {
             return EngineResponse::default();
         };
         if !self.sessions[idx].is_composing()
-            && let Some(ghost) = self.sessions[idx].ghost_suggestion.take()
+            && let Some(ghost) = self.sessions[idx].ghost.suggestion.take()
         {
             self.sessions[idx].record_emitted_text(&ghost);
-            self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
+            self.sessions[idx].ghost.suggestion = self.compute_ghost_for_session(idx);
             self.maybe_dispatch_neural_ghost(idx);
             return self.build_snapshot(idx, true, ghost);
         }
@@ -2408,10 +2054,11 @@ impl ChimeEngine {
         offset: usize,
         limit: usize,
     ) -> CandidateSliceResponse {
-        let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) else {
+        let sid = SessionId(session_id);
+        let Some(sess) = self.sessions.iter().find(|s| s.id == sid) else {
             return CandidateSliceResponse::default();
         };
-        let total = sess.all_candidates.len();
+        let total = sess.composing.all_candidates.len();
         if offset >= total || limit == 0 {
             return CandidateSliceResponse {
                 offset: offset.min(total),
@@ -2421,8 +2068,8 @@ impl ChimeEngine {
             };
         }
         let end = offset.saturating_add(limit).min(total);
-        let slice = sess.all_candidates[offset..end].to_vec();
-        let first_syl = Self::first_syllable_hint(&sess.raw_buffer, self.config.scheme);
+        let slice = sess.composing.all_candidates[offset..end].to_vec();
+        let first_syl = Self::first_syllable_hint(sess.composing.keys.as_str(), self.config.scheme);
         let tones = Self::compute_candidate_tones(&slice, &first_syl);
         CandidateSliceResponse {
             offset,
@@ -2443,10 +2090,15 @@ impl ChimeEngine {
         let Some(idx) = self.touch_session(session_id) else {
             return EngineResponse::default();
         };
-        let Some(chosen) = self.sessions[idx].all_candidates.get(global_index).cloned() else {
+        let Some(chosen) = self.sessions[idx]
+            .composing
+            .all_candidates
+            .get(global_index)
+            .cloned()
+        else {
             return self.build_snapshot(idx, false, String::new());
         };
-        let raw_buf = self.sessions[idx].raw_buffer.clone();
+        let raw_buf = self.sessions[idx].composing.keys.as_str().to_string();
         let consumed = chosen.consumed_bytes.min(raw_buf.len());
         let reading_slice = if consumed > 0 && raw_buf.is_char_boundary(consumed) {
             &raw_buf[..consumed]
@@ -2459,6 +2111,7 @@ impl ChimeEngine {
             .map(|c| c.to_ascii_lowercase())
             .collect();
         let replacement_hint = self.sessions[idx]
+            .composing
             .all_candidates
             .iter()
             .enumerate()
@@ -2476,7 +2129,7 @@ impl ChimeEngine {
                 self.user_store
                     .record_negative_feedback(&normalized_reading, &chosen.text, &alt);
             }
-            self.sessions[idx].decode_cache.clear();
+            self.sessions[idx].composing.decode_cache.clear();
         }
         let mut resp = self.recompute_session(idx, now_epoch_secs);
         resp.toast_override = format!("已降低「{}」权重", chosen.text);
@@ -2498,9 +2151,12 @@ impl ChimeEngine {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '\'')
             .collect();
-        self.sessions[idx].raw_buffer = cleaned;
-        self.sessions[idx].touch_hints.clear();
-        self.sessions[idx].decode_cache.clear();
+        self.sessions[idx].composing.initial_rejected_top1 = None;
+        self.sessions[idx]
+            .composing
+            .keys
+            .replace_without_hints(&cleaned);
+        self.sessions[idx].composing.decode_cache.clear();
         self.recompute_session(idx, now_epoch_secs)
     }
 
@@ -2559,21 +2215,21 @@ impl ChimeEngine {
         now_epoch_secs: u64,
     ) -> Option<EngineResponse> {
         let ch = event.ascii_char;
-        let total = self.sessions[idx].all_candidates.len();
+        let total = self.sessions[idx].composing.all_candidates.len();
         let page_size = self.effective_page_size(idx);
-        let grid = self.sessions[idx].grid_expanded;
+        let grid = self.sessions[idx].composing.grid_expanded;
 
         match event.virtual_key() {
             VirtualKey::Space => {
-                let sel = self.sessions[idx].selected_global_idx;
+                let sel = self.sessions[idx].composing.selected_global_idx;
                 return Some(self.commit_candidate_global(idx, sel, now_epoch_secs, true));
             }
             VirtualKey::Return => {
-                let mut raw_out = std::mem::take(&mut self.sessions[idx].partial_prefix);
-                raw_out.push_str(&std::mem::take(&mut self.sessions[idx].raw_buffer));
+                let mut raw_out = std::mem::take(&mut self.sessions[idx].composing.partial_prefix);
+                raw_out.push_str(&self.sessions[idx].composing.keys.take_raw());
                 self.sessions[idx].clear_composing();
                 let out = apply_boundary_pangu_spacing(
-                    &self.sessions[idx].left_context,
+                    self.sessions[idx].context.left(),
                     &raw_out,
                     self.config.pangu_spacing,
                 );
@@ -2587,20 +2243,12 @@ impl ChimeEngine {
                 });
             }
             VirtualKey::Delete => {
-                // Modifying the composing keys invalidates any initial full-span `#1` rejection.
-                self.sessions[idx].initial_rejected_top1 = None;
-                if self.sessions[idx].raw_buffer.is_empty() {
-                    self.sessions[idx].partial_prefix.pop();
-                } else {
-                    self.sessions[idx].raw_buffer.pop();
-                    self.sessions[idx].touch_hints.pop();
-                    self.sessions[idx].full_sentence_keys.pop();
-                }
+                self.sessions[idx].composing.backspace();
                 return Some(self.recompute_session(idx, now_epoch_secs));
             }
             VirtualKey::Escape => {
                 if grid {
-                    self.sessions[idx].grid_expanded = false;
+                    self.sessions[idx].composing.grid_expanded = false;
                     return Some(self.build_snapshot(idx, true, String::new()));
                 }
                 self.sessions[idx].clear_composing();
@@ -2613,11 +2261,14 @@ impl ChimeEngine {
             }
             VirtualKey::Tab if total >= 1 => {
                 if !event.shift {
-                    if let Some(comp) = self.sessions[idx].tab_completion.take() {
+                    if let Some(comp) = self.sessions[idx].composing.tab_completion.take() {
                         return Some(self.commit_candidate_value(idx, &comp, 0, now_epoch_secs));
                     }
-                    let cur = self.sessions[idx].selected_global_idx.min(total - 1);
-                    let cur_text = &self.sessions[idx].all_candidates[cur].text;
+                    let cur = self.sessions[idx]
+                        .composing
+                        .selected_global_idx
+                        .min(total - 1);
+                    let cur_text = &self.sessions[idx].composing.all_candidates[cur].text;
                     if self.lexicon.next_clause_completion(cur_text).is_some()
                         || self.user_store.predict_next_phrase(cur_text).is_some()
                     {
@@ -2625,88 +2276,85 @@ impl ChimeEngine {
                     }
                 }
                 if total > 1 {
-                    let cur = self.sessions[idx].selected_global_idx;
-                    if let Some(prev) = self.sessions[idx].typo_rollback_prev_idx.take() {
-                        self.sessions[idx].selected_global_idx = prev.min(total - 1);
-                    } else if self.sessions[idx].all_candidates[cur].kind
-                        == MatchKind::TypoCorrected
-                    {
-                        if let Some(exact_idx) =
-                            self.sessions[idx].all_candidates.iter().position(|c| {
-                                matches!(c.kind, MatchKind::Exact | MatchKind::CodeSwitch)
-                            })
-                        {
-                            self.sessions[idx].typo_rollback_prev_idx = Some(cur);
-                            self.sessions[idx].selected_global_idx = exact_idx;
+                    let comp = &mut self.sessions[idx].composing;
+                    let cur = comp.selected_global_idx;
+                    if let Some(prev) = comp.typo_rollback_prev_idx.take() {
+                        comp.selected_global_idx = prev.min(total - 1);
+                    } else if comp.all_candidates[cur].kind == MatchKind::TypoCorrected {
+                        if let Some(exact_idx) = comp.all_candidates.iter().position(|c| {
+                            matches!(c.kind, MatchKind::Exact | MatchKind::CodeSwitch)
+                        }) {
+                            comp.typo_rollback_prev_idx = Some(cur);
+                            comp.selected_global_idx = exact_idx;
                         } else {
-                            self.sessions[idx].selected_global_idx = (cur + 1) % total;
+                            comp.selected_global_idx = (cur + 1) % total;
                         }
                     } else {
-                        self.sessions[idx].selected_global_idx = (cur + 1) % total;
+                        comp.selected_global_idx = (cur + 1) % total;
                     }
-                    self.sessions[idx].user_touched_candidates = true;
+                    comp.user_touched_candidates = true;
                     return Some(self.build_snapshot(idx, true, String::new()));
                 }
             }
             VirtualKey::Down if total > 0 => {
-                self.sessions[idx].user_touched_candidates = true;
+                let comp = &mut self.sessions[idx].composing;
+                comp.user_touched_candidates = true;
                 if !grid && total > page_size {
-                    self.sessions[idx].grid_expanded = true;
+                    comp.grid_expanded = true;
                 } else if grid {
-                    let next = self.sessions[idx].selected_global_idx + 5;
-                    self.sessions[idx].selected_global_idx =
-                        if next < total { next } else { total - 1 };
+                    let next = comp.selected_global_idx + 5;
+                    comp.selected_global_idx = if next < total { next } else { total - 1 };
                 } else {
-                    self.sessions[idx].selected_global_idx =
-                        (self.sessions[idx].selected_global_idx + 1) % total;
+                    comp.selected_global_idx = (comp.selected_global_idx + 1) % total;
                 }
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::Up if total > 0 => {
-                self.sessions[idx].user_touched_candidates = true;
-                let cur = self.sessions[idx].selected_global_idx;
+                let comp = &mut self.sessions[idx].composing;
+                comp.user_touched_candidates = true;
+                let cur = comp.selected_global_idx;
                 if grid {
                     if cur < 5 {
-                        self.sessions[idx].grid_expanded = false;
+                        comp.grid_expanded = false;
                     } else {
-                        self.sessions[idx].selected_global_idx = cur - 5;
+                        comp.selected_global_idx = cur - 5;
                     }
                 } else {
-                    self.sessions[idx].selected_global_idx =
-                        if cur == 0 { total - 1 } else { cur - 1 };
+                    comp.selected_global_idx = if cur == 0 { total - 1 } else { cur - 1 };
                 }
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::Right if total > 0 => {
-                self.sessions[idx].user_touched_candidates = true;
-                self.sessions[idx].selected_global_idx =
-                    (self.sessions[idx].selected_global_idx + 1) % total;
+                let comp = &mut self.sessions[idx].composing;
+                comp.user_touched_candidates = true;
+                comp.selected_global_idx = (comp.selected_global_idx + 1) % total;
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::Left if total > 0 => {
-                self.sessions[idx].user_touched_candidates = true;
-                let cur = self.sessions[idx].selected_global_idx;
-                self.sessions[idx].selected_global_idx = if cur == 0 { total - 1 } else { cur - 1 };
+                let comp = &mut self.sessions[idx].composing;
+                comp.user_touched_candidates = true;
+                let cur = comp.selected_global_idx;
+                comp.selected_global_idx = if cur == 0 { total - 1 } else { cur - 1 };
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::PageDown if total > page_size => {
-                self.sessions[idx].user_touched_candidates = true;
+                let comp = &mut self.sessions[idx].composing;
+                comp.user_touched_candidates = true;
                 if !grid && self.config.candidate_layout == CandidateLayout::Horizontal {
-                    self.sessions[idx].grid_expanded = true;
+                    comp.grid_expanded = true;
                 }
-                let next_page =
-                    ((self.sessions[idx].selected_global_idx / page_size) + 1) * page_size;
-                self.sessions[idx].selected_global_idx =
-                    if next_page < total { next_page } else { 0 };
+                let next_page = ((comp.selected_global_idx / page_size) + 1) * page_size;
+                comp.selected_global_idx = if next_page < total { next_page } else { 0 };
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::PageUp if total > page_size => {
-                self.sessions[idx].user_touched_candidates = true;
+                let comp = &mut self.sessions[idx].composing;
+                comp.user_touched_candidates = true;
                 if !grid && self.config.candidate_layout == CandidateLayout::Horizontal {
-                    self.sessions[idx].grid_expanded = true;
+                    comp.grid_expanded = true;
                 }
-                let cur_page = self.sessions[idx].selected_global_idx / page_size;
-                self.sessions[idx].selected_global_idx = cur_page.saturating_sub(1) * page_size;
+                let cur_page = comp.selected_global_idx / page_size;
+                comp.selected_global_idx = cur_page.saturating_sub(1) * page_size;
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             _ => {}
@@ -2720,27 +2368,30 @@ impl ChimeEngine {
             || (self.config.bracket_paging && ch == b'[')
             || (self.config.comma_period_paging && ch == b',');
         if is_next_page_key && total > page_size {
-            self.sessions[idx].user_touched_candidates = true;
+            let comp = &mut self.sessions[idx].composing;
+            comp.user_touched_candidates = true;
             if !grid && self.config.candidate_layout == CandidateLayout::Horizontal {
-                self.sessions[idx].grid_expanded = true;
+                comp.grid_expanded = true;
             }
-            let next_page = ((self.sessions[idx].selected_global_idx / page_size) + 1) * page_size;
-            self.sessions[idx].selected_global_idx = if next_page < total { next_page } else { 0 };
+            let next_page = ((comp.selected_global_idx / page_size) + 1) * page_size;
+            comp.selected_global_idx = if next_page < total { next_page } else { 0 };
             return Some(self.build_snapshot(idx, true, String::new()));
         }
         if is_prev_page_key && total > page_size {
-            self.sessions[idx].user_touched_candidates = true;
+            let comp = &mut self.sessions[idx].composing;
+            comp.user_touched_candidates = true;
             if !grid && self.config.candidate_layout == CandidateLayout::Horizontal {
-                self.sessions[idx].grid_expanded = true;
+                comp.grid_expanded = true;
             }
-            let cur_page = self.sessions[idx].selected_global_idx / page_size;
-            self.sessions[idx].selected_global_idx = cur_page.saturating_sub(1) * page_size;
+            let cur_page = comp.selected_global_idx / page_size;
+            comp.selected_global_idx = cur_page.saturating_sub(1) * page_size;
             return Some(self.build_snapshot(idx, true, String::new()));
         }
 
         // Optional `;` / `'` quick selection of 2nd and 3rd candidates (Sogou/Doubao/Rime style).
         if self.config.semicolon_apostrophe_select && !grid {
-            let page_start = (self.sessions[idx].selected_global_idx / page_size) * page_size;
+            let page_start =
+                (self.sessions[idx].composing.selected_global_idx / page_size) * page_size;
             if ch == b';'
                 && self.config.scheme != ShuangpinScheme::Microsoft
                 && page_size >= 2
@@ -2770,7 +2421,7 @@ impl ChimeEngine {
             let rel = usize::from(ch - b'1');
             if grid {
                 if rel < 5 {
-                    let row_start = (self.sessions[idx].selected_global_idx / 5) * 5;
+                    let row_start = (self.sessions[idx].composing.selected_global_idx / 5) * 5;
                     let global_idx = row_start + rel;
                     if global_idx < total {
                         return Some(self.commit_candidate_global(
@@ -2782,7 +2433,8 @@ impl ChimeEngine {
                     }
                 }
             } else if rel < page_size {
-                let page_start = (self.sessions[idx].selected_global_idx / page_size) * page_size;
+                let page_start =
+                    (self.sessions[idx].composing.selected_global_idx / page_size) * page_size;
                 let global_idx = page_start + rel;
                 if global_idx < total {
                     return Some(self.commit_candidate_global(
@@ -2799,17 +2451,20 @@ impl ChimeEngine {
         if self.config.chinese_punctuation
             && ch == b'.'
             && !self.sessions[idx]
-                .raw_buffer
+                .composing
+                .keys
+                .as_str()
                 .bytes()
                 .any(|b| b.is_ascii_digit())
             && self.sessions[idx]
+                .composing
                 .all_candidates
                 .first()
                 .is_some_and(|c| c.kind != MatchKind::CodeSwitch)
         {
-            let sel = self.sessions[idx].selected_global_idx;
+            let sel = self.sessions[idx].composing.selected_global_idx;
             let mut resp = self.commit_candidate_global(idx, sel, now_epoch_secs, true);
-            if !self.sessions[idx].raw_buffer.is_empty() {
+            if !self.sessions[idx].composing.keys.is_empty() {
                 let tail = self.commit_candidate_global(idx, 0, now_epoch_secs, false);
                 resp.committed_text.push_str(&tail.committed_text);
             }
@@ -2830,42 +2485,42 @@ impl ChimeEngine {
     fn record_recompute_burst(&mut self, idx: usize, raw_clone: &str) -> (u64, bool) {
         let now_inst = Instant::now();
         let raw_len = raw_clone.len();
-        let gap_ms = self.sessions[idx]
+        let ar = &mut self.sessions[idx].composing.async_rerank;
+        let gap_ms = ar
             .last_recompute_at
             .map(|prev| now_inst.saturating_duration_since(prev).as_millis() as f32);
-        self.sessions[idx].last_recompute_at = Some(now_inst);
+        ar.last_recompute_at = Some(now_inst);
 
         if let Some(g) = gap_ms {
             if g < 360.0 {
-                let ema = &mut self.sessions[idx].ema_key_gap_ms;
+                let ema = &mut ar.ema_key_gap_ms;
                 *ema = if *ema <= 0.0 {
                     g
                 } else {
                     0.65 * *ema + 0.35 * g
                 };
             } else if g >= 600.0 {
-                self.sessions[idx].ema_key_gap_ms = 0.0;
+                ar.ema_key_gap_ms = 0.0;
             }
         }
 
         let burst_coalesce_ms = if gap_ms.is_some_and(|g| g < 320.0) && raw_len >= 3 {
-            let ema = self.sessions[idx].ema_key_gap_ms;
-            let adaptive = (ema * 1.30).round() as u64;
+            let adaptive = (ar.ema_key_gap_ms * 1.30).round() as u64;
             adaptive.clamp(95, 215)
         } else {
             0
         };
 
-        if raw_len < self.sessions[idx].last_route_a_checkpoint_len {
-            self.sessions[idx].last_route_a_checkpoint_len = 0;
+        if raw_len < ar.last_route_a_checkpoint_len {
+            ar.last_route_a_checkpoint_len = 0;
         }
         let lower_raw = raw_clone.to_ascii_lowercase();
         let need_cp = burst_coalesce_ms > 0
-            && raw_len.saturating_sub(self.sessions[idx].last_route_a_checkpoint_len) >= 22
+            && raw_len.saturating_sub(ar.last_route_a_checkpoint_len) >= 22
             && (chime_phonetics::can_segment_exact(&lower_raw)
                 || !has_incomplete_syllable_tail(&lower_raw));
         if need_cp {
-            self.sessions[idx].last_route_a_checkpoint_len = raw_len;
+            ar.last_route_a_checkpoint_len = raw_len;
         }
         (burst_coalesce_ms, need_cp)
     }
@@ -2873,19 +2528,16 @@ impl ChimeEngine {
     fn effective_left_context(&self, idx: usize) -> String {
         const MAX_CTX_CHARS: usize = 128;
         let app_id = &self.sessions[idx].app_bundle_id;
-        let direct_left = &self.sessions[idx].left_context;
+        let direct_left = self.sessions[idx].context.left();
         let direct_chars = direct_left.chars().count();
         let mut effective_left = String::new();
         // Always supplement short AX line context with recent per-app rolling commits (not only
         // when AX returns empty, `clade:RFC-64` M2.6), deduplicating any trailing overlap and
         // preserving `\n` turn boundaries within the 128-char window.
         if direct_chars < MAX_CTX_CHARS
-            && !app_id.is_empty()
-            && let Some((rolling, ts)) = self.app_rolling_context.get(app_id)
-            && Instant::now().saturating_duration_since(*ts) < Duration::from_mins(20)
-            && !rolling.trim().is_empty()
+            && let Some(rolling) = self.entity_bus.active_app_rolling_context(app_id)
         {
-            if direct_left.trim().is_empty() || rolling.ends_with(direct_left.as_str()) {
+            if direct_left.trim().is_empty() || rolling.ends_with(direct_left) {
                 let char_cnt = rolling.chars().count();
                 if char_cnt > MAX_CTX_CHARS {
                     effective_left.extend(rolling.chars().skip(char_cnt - MAX_CTX_CHARS));
@@ -2899,7 +2551,7 @@ impl ChimeEngine {
                     let prefix: String = if r_chars > budget {
                         rolling.chars().skip(r_chars - budget).collect()
                     } else {
-                        rolling.clone()
+                        rolling.to_string()
                     };
                     effective_left.push_str(&prefix);
                     if !prefix.ends_with('\n') && !direct_left.starts_with('\n') {
@@ -2911,7 +2563,7 @@ impl ChimeEngine {
         } else {
             effective_left.push_str(direct_left);
         }
-        effective_left.push_str(&self.sessions[idx].partial_prefix);
+        effective_left.push_str(&self.sessions[idx].composing.partial_prefix);
         effective_left
     }
 
@@ -2920,48 +2572,50 @@ impl ChimeEngine {
         if let Some(worker) = &self.async_reranker {
             worker.cancel_in_flight_route_a();
         }
-        if !self.sessions[idx].partial_prefix.is_empty() {
-            let raw_committed = std::mem::take(&mut self.sessions[idx].partial_prefix);
+        if !self.sessions[idx].composing.partial_prefix.is_empty() {
+            let raw_committed = std::mem::take(&mut self.sessions[idx].composing.partial_prefix);
             self.sessions[idx].clear_composing();
             let committed = apply_boundary_pangu_spacing(
-                &self.sessions[idx].left_context,
+                self.sessions[idx].context.left(),
                 &raw_committed,
                 self.config.pangu_spacing,
             );
             self.sessions[idx].record_emitted_text(&committed);
-            self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
+            self.sessions[idx].ghost.suggestion = self.compute_ghost_for_session(idx);
             return self.build_snapshot(idx, true, committed);
         }
-        self.sessions[idx].all_candidates.clear();
+        self.sessions[idx].composing.all_candidates.clear();
         self.build_snapshot(idx, true, String::new())
     }
 
     #[allow(clippy::too_many_lines)]
     fn recompute_session(&mut self, idx: usize, now_epoch_secs: u64) -> EngineResponse {
-        self.sessions[idx].generation_id = self.sessions[idx].generation_id.saturating_add(1);
-        self.sessions[idx].selected_global_idx = 0;
-        self.sessions[idx].grid_expanded = false;
-        self.sessions[idx].ghost_suggestion = None;
-        self.sessions[idx].ghost_dismissed = false;
-        self.sessions[idx].typo_rollback_prev_idx = None;
+        let gen_id = self.sessions[idx].composing.generation.bump();
+        self.sessions[idx].composing.selected_global_idx = 0;
+        self.sessions[idx].composing.grid_expanded = false;
+        self.sessions[idx].ghost.clear();
+        self.sessions[idx].composing.typo_rollback_prev_idx = None;
         #[cfg(feature = "neural-mlx")]
         {
-            self.sessions[idx].pending_route_a_gen = None;
-            self.sessions[idx].pending_tier2_gen = None;
+            self.sessions[idx]
+                .composing
+                .async_rerank
+                .pending_route_a_gen = None;
+            self.sessions[idx].composing.async_rerank.pending_tier2_gen = None;
         }
 
-        if self.sessions[idx].raw_buffer.is_empty() {
+        if self.sessions[idx].composing.keys.is_empty() {
             return self.recompute_empty_buffer(idx);
         }
 
-        let raw_clone = self.sessions[idx].raw_buffer.clone();
+        let raw_clone = self.sessions[idx].composing.keys.as_str().to_string();
         #[cfg(feature = "neural-mlx")]
         let (burst_coalesce_ms, need_cache_checkpoint) =
             self.record_recompute_burst(idx, &raw_clone);
         let app_clone = self.sessions[idx].app_bundle_id.clone();
         let effective_left = self.effective_left_context(idx);
 
-        let touch_hints_clone = self.sessions[idx].touch_hints.clone();
+        let touch_hints_clone = self.sessions[idx].composing.keys.hints().to_vec();
         let ctx = DecodeContext {
             left_context: &effective_left,
             app_bundle_id: &app_clone,
@@ -2980,7 +2634,7 @@ impl ChimeEngine {
             &self.lexicon,
             &self.user_store,
             &ctx,
-            &mut self.sessions[idx].decode_cache,
+            &mut self.sessions[idx].composing.decode_cache,
         );
         #[cfg(not(feature = "neural-mlx"))]
         let cands = self.decoder.decode_incremental(
@@ -2988,21 +2642,21 @@ impl ChimeEngine {
             &self.lexicon,
             &self.user_store,
             &ctx,
-            &mut self.sessions[idx].decode_cache,
+            &mut self.sessions[idx].composing.decode_cache,
         );
 
         #[cfg(feature = "neural-mlx")]
-        if !self.sessions[idx].user_touched_candidates
-            && self.sessions[idx].partial_prefix.is_empty()
+        if !self.sessions[idx].composing.user_touched_candidates
+            && self.sessions[idx].composing.partial_prefix.is_empty()
             && let Some(worker) = &self.async_reranker
         {
             match self.dispatch_route_a(
                 worker,
-                self.sessions[idx].id,
-                self.sessions[idx].generation_id,
+                self.sessions[idx].id.raw(),
+                gen_id.raw(),
                 &app_clone,
                 &effective_left,
-                !self.sessions[idx].right_context.trim().is_empty(),
+                !self.sessions[idx].context.right().trim().is_empty(),
                 &raw_clone,
                 now_epoch_secs,
                 burst_coalesce_ms,
@@ -3012,29 +2666,24 @@ impl ChimeEngine {
                 RouteADispatch::Sync(route_a_cands) => {
                     cands = route_a_cands;
                     if worker.has_tier2() {
-                        self.sessions[idx].pending_tier2_gen =
-                            Some(self.sessions[idx].generation_id);
+                        self.sessions[idx].composing.async_rerank.pending_tier2_gen = Some(gen_id);
                     }
                 }
                 RouteADispatch::PendingAsync => {
-                    // Frame-0 fast return: render Stage-1 immediately without blocking the macOS
-                    // main thread; record `pending_route_a_gen` so Space/punctuation commit can
-                    // flush any coalescing decode cleanly instead of falling back to Stage-1.
-                    self.sessions[idx].pending_route_a_gen = Some(self.sessions[idx].generation_id);
+                    self.sessions[idx]
+                        .composing
+                        .async_rerank
+                        .pending_route_a_gen = Some(gen_id);
                     if worker.has_tier2() {
-                        self.sessions[idx].pending_tier2_gen =
-                            Some(self.sessions[idx].generation_id);
+                        self.sessions[idx].composing.async_rerank.pending_tier2_gen = Some(gen_id);
                     }
                 }
-                RouteADispatch::SkipMidSyllable => {
-                    // User is mid-syllable on a trailing consonant that will be superseded in
-                    // ~40ms.
-                }
+                RouteADispatch::SkipMidSyllable => {}
                 RouteADispatch::NotEligible => {
                     cands = Self::rerank_candidates_with_budget(
                         worker,
-                        self.sessions[idx].id,
-                        self.sessions[idx].generation_id,
+                        self.sessions[idx].id.raw(),
+                        gen_id.raw(),
                         app_clone,
                         effective_left,
                         &raw_clone,
@@ -3044,14 +2693,17 @@ impl ChimeEngine {
                 }
             }
         }
-        self.sessions[idx].all_candidates = cands;
+        #[cfg(not(feature = "neural-mlx"))]
+        let _ = gen_id;
+
+        self.sessions[idx].composing.all_candidates = cands;
         self.normalize_and_dedup_candidates(idx);
         self.inject_live_entity_stage1_matches(idx, &raw_clone);
         // Sacred Bar Exactness Invariant: extract ALL `MatchKind::Completion` candidates out of
         // `all_candidates` into `tab_completion` so Space / `1..9` / mouse selection NEVER commit
         // untyped characters; continuations/completions trigger EXCLUSIVELY via `Tab`.
-        self.sessions[idx].tab_completion =
-            extract_tab_only_completion(&mut self.sessions[idx].all_candidates);
+        self.sessions[idx].composing.tab_completion =
+            extract_tab_only_completion(&mut self.sessions[idx].composing.all_candidates);
         self.apply_emoji_suggestions(idx);
 
         self.build_snapshot(idx, true, String::new())
@@ -3061,7 +2713,7 @@ impl ChimeEngine {
         Self::normalize_and_dedup_candidates_with(
             self.config.normalize_variants,
             &self.variant_normalizer,
-            &mut self.sessions[idx].all_candidates,
+            &mut self.sessions[idx].composing.all_candidates,
         );
     }
 
@@ -3094,7 +2746,7 @@ impl ChimeEngine {
     /// `Clade`, `陈晓岚`) directly into Frame-0 Stage-1 candidates so they appear with zero latency
     /// even when absent from the static lexicon.
     fn inject_live_entity_stage1_matches(&mut self, idx: usize, raw_clone: &str) {
-        if self.live_context_entities.is_empty() || raw_clone.len() < 2 {
+        if self.entity_bus.live_is_empty() || raw_clone.len() < 2 {
             return;
         }
         let raw_clean: String = raw_clone
@@ -3107,12 +2759,13 @@ impl ChimeEngine {
         }
         let now = Instant::now();
         let top_score = self.sessions[idx]
+            .composing
             .all_candidates
             .first()
             .map_or(0.0, |c| c.score);
         let mut exact_hits: Vec<String> = Vec::new();
         let mut prefix_hits: Vec<String> = Vec::new();
-        for entry in self.live_context_entities.iter().rev() {
+        for entry in self.entity_bus.live_entities_rev() {
             if now.saturating_duration_since(entry.last_seen) >= Duration::from_mins(10) {
                 continue;
             }
@@ -3133,7 +2786,7 @@ impl ChimeEngine {
                 prefix_hits.push(surf.clone());
             }
         }
-        let cands = &mut self.sessions[idx].all_candidates;
+        let cands = &mut self.sessions[idx].composing.all_candidates;
         for surf in exact_hits.into_iter().rev() {
             if let Some(pos) = cands
                 .iter()
@@ -3172,19 +2825,19 @@ impl ChimeEngine {
     }
 
     fn apply_emoji_suggestions(&mut self, idx: usize) {
-        let raw = self.sessions[idx].raw_buffer.clone();
+        let raw = self.sessions[idx].composing.keys.as_str().to_string();
         let is_dev = UserStore::is_developer_app(&self.sessions[idx].app_bundle_id);
         let now_dt_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         datetime::inject_date_time_candidates(
-            &mut self.sessions[idx].all_candidates,
+            &mut self.sessions[idx].composing.all_candidates,
             &raw,
             now_dt_secs,
             self.config.date_time_shortcuts,
         );
         emoji::inject_emoji_and_kaomoji(
-            &mut self.sessions[idx].all_candidates,
+            &mut self.sessions[idx].composing.all_candidates,
             &raw,
             emoji::EmojiSuggestionOptions {
                 emoji_enabled: self.config.emoji_suggestions,
@@ -3203,30 +2856,38 @@ impl ChimeEngine {
         now_epoch_secs: u64,
         allow_route_a_flush: bool,
     ) -> EngineResponse {
-        // Only allow a fast Route-A flush when blind touch-typing hits Space/punctuation
-        // immediately (`<= 80 ms`) AND the user has NOT touched the candidate bar or selected any
-        // partial prefix. Any manual selection, navigation, or visible pause commits strictly
-        // WYSIWYG!
         #[cfg(not(feature = "neural-mlx"))]
         let _ = allow_route_a_flush;
         #[cfg(feature = "neural-mlx")]
         if allow_route_a_flush
             && global_idx == 0
-            && !self.sessions[idx].user_touched_candidates
-            && self.sessions[idx].partial_prefix.is_empty()
-            && !self.sessions[idx].raw_buffer.is_empty()
+            && !self.sessions[idx].composing.user_touched_candidates
+            && self.sessions[idx].composing.partial_prefix.is_empty()
+            && !self.sessions[idx].composing.keys.is_empty()
         {
-            let route_a_pending =
-                self.sessions[idx].pending_route_a_gen == Some(self.sessions[idx].generation_id);
+            let cur_gen = self.sessions[idx].composing.generation;
+            let route_a_pending = self.sessions[idx]
+                .composing
+                .async_rerank
+                .pending_route_a_gen
+                == Some(cur_gen);
             if route_a_pending {
-                let within_legacy_window = self.sessions[idx].last_recompute_at.is_some_and(|t| {
-                    t.elapsed() <= Duration::from_millis(self.tuning.timing.commit_flush_max_age_ms)
-                });
+                let within_legacy_window = self.sessions[idx]
+                    .composing
+                    .async_rerank
+                    .last_recompute_at
+                    .is_some_and(|t| {
+                        t.elapsed()
+                            <= Duration::from_millis(self.tuning.timing.commit_flush_max_age_ms)
+                    });
                 if self.tuning.timing.flush_whenever_route_a_pending || within_legacy_window {
-                    self.sessions[idx].pending_route_a_gen = None;
-                    self.sessions[idx].pending_tier2_gen = None;
-                    let session_id = self.sessions[idx].id;
-                    let generation_id = self.sessions[idx].generation_id;
+                    self.sessions[idx]
+                        .composing
+                        .async_rerank
+                        .pending_route_a_gen = None;
+                    self.sessions[idx].composing.async_rerank.pending_tier2_gen = None;
+                    let session_id = self.sessions[idx].id.raw();
+                    let generation_id = cur_gen.raw();
                     if let Some(ra) = self.async_reranker.as_ref().and_then(|worker| {
                         worker.flush_and_wait_route_a(
                             session_id,
@@ -3238,17 +2899,18 @@ impl ChimeEngine {
                         self.counters.inc_commit_route_a_flushed();
                         let app_bundle_id = self.sessions[idx].app_bundle_id.clone();
                         let effective_left = self.effective_left_context(idx);
-                        let raw_clone = self.sessions[idx].raw_buffer.clone();
-                        let mut displayed = self.sessions[idx].all_candidates.clone();
+                        let raw_clone = self.sessions[idx].composing.keys.as_str().to_string();
+                        let mut displayed = self.sessions[idx].composing.all_candidates.clone();
                         emoji::strip_emoji_candidates(&mut displayed);
-                        self.sessions[idx].all_candidates = self.merge_route_a_candidates(
-                            &app_bundle_id,
-                            &effective_left,
-                            &raw_clone,
-                            now_epoch_secs,
-                            &displayed,
-                            ra.candidates,
-                        );
+                        self.sessions[idx].composing.all_candidates = self
+                            .merge_route_a_candidates(
+                                &app_bundle_id,
+                                &effective_left,
+                                &raw_clone,
+                                now_epoch_secs,
+                                &displayed,
+                                ra.candidates,
+                            );
                         self.normalize_and_dedup_candidates(idx);
                     } else {
                         self.counters.inc_commit_route_a_timeout();
@@ -3263,7 +2925,12 @@ impl ChimeEngine {
             }
         }
 
-        let Some(chosen) = self.sessions[idx].all_candidates.get(global_idx).cloned() else {
+        let Some(chosen) = self.sessions[idx]
+            .composing
+            .all_candidates
+            .get(global_idx)
+            .cloned()
+        else {
             return EngineResponse::default();
         };
         self.commit_candidate_value(idx, &chosen, global_idx, now_epoch_secs)
@@ -3277,35 +2944,27 @@ impl ChimeEngine {
         global_idx: usize,
         now_epoch_secs: u64,
     ) -> EngineResponse {
-        // Step-by-step partial prefix selection (`consumed_bytes < raw_buffer.len()`)!
-        let consume = chosen
-            .consumed_bytes
-            .min(self.sessions[idx].raw_buffer.len());
-        if consume > 0 && consume < self.sessions[idx].raw_buffer.len() {
-            if self.sessions[idx].partial_prefix.is_empty()
-                && self.sessions[idx].initial_rejected_top1.is_none()
-                && let Some(top0) = self.sessions[idx].all_candidates.first()
-                && top0.consumed_bytes == self.sessions[idx].raw_buffer.len()
+        // Step-by-step partial prefix selection (`consumed_bytes < keys.len()`)!
+        let buf_len = self.sessions[idx].composing.keys.len();
+        let consume = chosen.consumed_bytes.min(buf_len);
+        if consume > 0 && consume < buf_len {
+            if self.sessions[idx].composing.partial_prefix.is_empty()
+                && self.sessions[idx].composing.initial_rejected_top1.is_none()
+                && let Some(top0) = self.sessions[idx].composing.all_candidates.first()
+                && top0.consumed_bytes == buf_len
                 && !matches!(top0.kind, MatchKind::CodeSwitch | MatchKind::Emoji)
                 && (2..=6).contains(&top0.text.chars().count())
             {
-                self.sessions[idx].initial_rejected_top1 = Some(top0.text.clone());
+                self.sessions[idx].composing.initial_rejected_top1 = Some(top0.text.clone());
             }
-            let prefix_keys = self.sessions[idx].raw_buffer[..consume].to_ascii_lowercase();
+            let prefix_keys =
+                self.sessions[idx].composing.keys.as_str()[..consume].to_ascii_lowercase();
             let app_id = self.sessions[idx].app_bundle_id.clone();
             self.user_store
                 .record_commit(&prefix_keys, &chosen.text, &app_id, now_epoch_secs);
-            self.sessions[idx].user_touched_candidates = true;
-            self.sessions[idx].partial_prefix.push_str(&chosen.text);
-            self.sessions[idx].raw_buffer.drain(..consume);
-            let hint_consume = consume.min(self.sessions[idx].touch_hints.len());
-            self.sessions[idx].touch_hints.drain(..hint_consume);
-            while self.sessions[idx].raw_buffer.starts_with('\'') {
-                self.sessions[idx].raw_buffer.remove(0);
-                if !self.sessions[idx].touch_hints.is_empty() {
-                    self.sessions[idx].touch_hints.remove(0);
-                }
-            }
+            self.sessions[idx]
+                .composing
+                .accept_partial(consume, &chosen.text);
             return self.recompute_session(idx, now_epoch_secs);
         }
 
@@ -3314,10 +2973,10 @@ impl ChimeEngine {
         if let Some(worker) = &self.async_reranker {
             worker.cancel_in_flight_route_a();
         }
-        let tail_reading = std::mem::take(&mut self.sessions[idx].raw_buffer);
-        let full_keys = std::mem::take(&mut self.sessions[idx].full_sentence_keys);
-        let partial_prefix = std::mem::take(&mut self.sessions[idx].partial_prefix);
-        let initial_rejected = self.sessions[idx].initial_rejected_top1.take();
+        let tail_reading = self.sessions[idx].composing.keys.take_raw();
+        let full_keys = std::mem::take(&mut self.sessions[idx].composing.full_sentence_keys);
+        let partial_prefix = std::mem::take(&mut self.sessions[idx].composing.partial_prefix);
+        let initial_rejected = self.sessions[idx].composing.initial_rejected_top1.take();
         let had_partial_prefix = !partial_prefix.is_empty();
 
         // Emoji & Kaomoji commits stay 100% clean: never penalize #1 Chinese word, never record
@@ -3326,7 +2985,7 @@ impl ChimeEngine {
             let mut output = String::new();
             if !partial_prefix.is_empty() {
                 let spaced_prefix = apply_boundary_pangu_spacing(
-                    &self.sessions[idx].left_context,
+                    self.sessions[idx].context.left(),
                     &partial_prefix,
                     self.config.pangu_spacing,
                 );
@@ -3337,10 +2996,9 @@ impl ChimeEngine {
             // Clear rolling `left_context` so characters typed before an emoji/kaomoji never
             // leak into subsequent Pangu auto-spacing or decimal/colon punctuation exemptions,
             // while keeping the emoji itself out of neural LM context.
-            self.sessions[idx].left_context.clear();
-            self.sessions[idx].last_committed_char = None;
+            self.sessions[idx].context.clear_left();
             self.sessions[idx].clear_composing();
-            self.sessions[idx].ghost_suggestion = None;
+            self.sessions[idx].ghost.suggestion = None;
             return self.build_snapshot(idx, true, output);
         }
 
@@ -3394,7 +3052,7 @@ impl ChimeEngine {
             }
         } else if !is_ephemeral_dt
             && global_idx > 0
-            && let Some(top_rejected) = self.sessions[idx].all_candidates.first()
+            && let Some(top_rejected) = self.sessions[idx].composing.all_candidates.first()
             && top_rejected.consumed_bytes == chosen.consumed_bytes
         {
             Some(top_rejected.text.clone())
@@ -3403,11 +3061,11 @@ impl ChimeEngine {
         };
         let auto_commit_override = if !is_ephemeral_dt
             && top_rejected_pair.is_none()
-            && let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
-            && *prev_reading == learn_key
-            && *prev_word != final_text
+            && let Some(prev) = &self.sessions[idx].last_auto_committed
+            && prev.reading == learn_key
+            && prev.surface != final_text
         {
-            Some(prev_word.clone())
+            Some(prev.surface.clone())
         } else {
             None
         };
@@ -3416,9 +3074,9 @@ impl ChimeEngine {
             && voice_bridge::is_high_information_entity(&self.lexicon, &final_text);
 
         let now_ms = now_epoch_secs.saturating_mul(1000);
-        let last_voice_log_id = self.sessions[idx].last_voice_log_id;
+        let last_voice_log_id = self.sessions[idx].voice.last_voice_log_id;
         let voice_repair_span = if let Some((voice_text, voice_ts)) =
-            self.sessions[idx].last_voice_commit.as_ref()
+            self.sessions[idx].voice.last_voice_commit.as_ref()
             && now_epoch_secs.saturating_sub(*voice_ts) <= 60
         {
             find_phonetic_repair_span(voice_text, &final_text)
@@ -3429,7 +3087,7 @@ impl ChimeEngine {
             .as_deref()
             .and_then(voice_bridge::derive_entity_reading);
         let prev_word = self.sessions[idx].last_committed_word.clone();
-        let left_ctx_snapshot = self.sessions[idx].left_context.clone();
+        let left_ctx_snapshot = self.sessions[idx].context.left().to_string();
         let record_training = self.config.record_training_samples;
         let record_timeline = record_training || self.config.voice.debug_mode;
 
@@ -3490,150 +3148,50 @@ impl ChimeEngine {
         self.sessions[idx]
             .last_committed_word
             .clone_from(&final_text);
-        self.record_session_entity(&final_text);
+        self.entity_bus.record_recent_entity(&final_text);
 
         let spaced_output = apply_boundary_pangu_spacing(
-            &self.sessions[idx].left_context,
+            self.sessions[idx].context.left(),
             &final_text,
             self.config.pangu_spacing,
         );
-        self.sessions[idx].last_auto_committed = Some((learn_key, final_text));
+        self.sessions[idx].last_auto_committed = Some(LastAutoCommit {
+            reading: learn_key,
+            surface: final_text,
+            app_bundle_id: app_id.clone(),
+        });
         self.sessions[idx].record_emitted_text(&spaced_output);
-        let rolling_app = self.sessions[idx].app_bundle_id.clone();
-        self.record_app_rolling_context(&rolling_app, &spaced_output);
+        self.record_app_rolling_context(&app_id, &spaced_output);
         self.sessions[idx].clear_composing();
-        self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
+        self.sessions[idx].ghost.suggestion = self.compute_ghost_for_session(idx);
         self.maybe_dispatch_neural_ghost(idx);
 
         self.build_snapshot(idx, true, spaced_output)
     }
 
     pub(crate) fn record_app_rolling_context(&mut self, app_bundle_id: &str, text: &str) {
-        if app_bundle_id.is_empty()
-            || text.is_empty()
-            || sanitize::is_sensitive_or_secret_text(text)
-        {
-            return;
-        }
-        append_block_sliding_window(&mut self.app_rolling_context, app_bundle_id, text);
-        append_block_sliding_window(&mut self.app_discourse_history, app_bundle_id, text);
+        self.entity_bus
+            .record_app_rolling_context(app_bundle_id, text);
     }
 
     pub(crate) fn record_app_discourse_history(&mut self, app_bundle_id: &str, text: &str) {
-        if app_bundle_id.is_empty()
-            || text.is_empty()
-            || sanitize::is_sensitive_or_secret_text(text)
-        {
-            return;
-        }
-        append_block_sliding_window(&mut self.app_discourse_history, app_bundle_id, text);
+        self.entity_bus
+            .record_app_discourse_history(app_bundle_id, text);
     }
 
     /// Returns the active per-app block-sliding cross-modal discourse history (`[HISTORY]`) if
     /// fresh within the 20-minute session window.
     #[must_use]
     pub fn active_discourse_history(&self, app_bundle_id: &str) -> Option<&str> {
-        if app_bundle_id.is_empty() {
-            return None;
-        }
-        self.app_discourse_history
-            .get(app_bundle_id)
-            .filter(|(hist, ts)| !hist.trim().is_empty() && ts.elapsed() < Duration::from_mins(20))
-            .map(|(hist, _)| hist.as_str())
+        self.entity_bus.active_discourse_history(app_bundle_id)
     }
 
     fn effective_page_size(&self, idx: usize) -> usize {
-        if self.sessions[idx].grid_expanded {
+        if self.sessions[idx].composing.grid_expanded {
             25
         } else {
             self.config.page_size.max(1)
         }
-    }
-
-    fn record_session_entity(&mut self, text: &str) {
-        let trimmed = text.trim();
-        let char_len = trimmed.chars().count();
-        if !(2..=6).contains(&char_len) {
-            return;
-        }
-        let has_cjk = trimmed
-            .chars()
-            .any(|c| ('\u{4E00}'..='\u{9FA5}').contains(&c));
-        if !has_cjk {
-            return;
-        }
-        // Skip purely functional short words (`我们`, `这个`, `可以`, `不是`, `什么`, etc.).
-        if trimmed.chars().all(|c| {
-            matches!(
-                c,
-                '的' | '地'
-                    | '得'
-                    | '了'
-                    | '在'
-                    | '是'
-                    | '有'
-                    | '和'
-                    | '不'
-                    | '也'
-                    | '就'
-                    | '都'
-                    | '我'
-                    | '你'
-                    | '他'
-                    | '她'
-                    | '它'
-                    | '们'
-                    | '这'
-                    | '那'
-                    | '个'
-                    | '一'
-                    | '么'
-                    | '什'
-                    | '可'
-                    | '以'
-                    | '要'
-                    | '会'
-                    | '能'
-                    | '到'
-                    | '上'
-                    | '下'
-                    | '里'
-                    | '去'
-                    | '来'
-                    | '对'
-                    | '说'
-                    | '看'
-                    | '好'
-                    | '很'
-                    | '把'
-                    | '被'
-                    | '给'
-                    | '吗'
-                    | '呢'
-                    | '吧'
-                    | '啊'
-            )
-        }) {
-            return;
-        }
-        let now = Instant::now();
-        self.recent_entities.retain(|(e, ts)| {
-            e != trimmed && now.saturating_duration_since(*ts) < Duration::from_mins(30)
-        });
-        if self.recent_entities.len() >= 64 {
-            self.recent_entities.pop_front();
-        }
-        self.recent_entities.push_back((trimmed.to_string(), now));
-    }
-
-    #[cfg(feature = "neural-mlx")]
-    fn active_session_entities(&self) -> Vec<String> {
-        let now = Instant::now();
-        self.recent_entities
-            .iter()
-            .filter(|(_, ts)| now.saturating_duration_since(*ts) < Duration::from_mins(30))
-            .map(|(e, _)| e.clone())
-            .collect()
     }
 
     #[cfg(feature = "neural-mlx")]
@@ -3652,7 +3210,7 @@ impl ChimeEngine {
         // 1. Live screen/window/clipboard & 1-correction entities (highest priority, both ASCII &
         //    CJK, 10-min TTL, RAM-only).
         let ent_cfg = self.tuning.entity;
-        for entry in self.live_context_entities.iter().rev() {
+        for entry in self.entity_bus.live_entities_rev() {
             if now.saturating_duration_since(entry.last_seen) >= Duration::from_mins(10) {
                 continue;
             }
@@ -3682,7 +3240,7 @@ impl ChimeEngine {
         }
         // 3. Recent cross-window committed entities (30-min TTL).
         let overrides: HashMap<&str, &str> = HashMap::new();
-        for ent in self.active_session_entities() {
+        for ent in self.entity_bus.active_recent_entities() {
             if out.iter().any(|(_, s, _)| s == &ent) {
                 continue;
             }
@@ -3704,8 +3262,7 @@ impl ChimeEngine {
                 }
             }
         }
-        // 4. Curated Lexicon tech English & modern domain terminology bridge (calibrated mild
-        //    priors so rare technical compounds & non-frozen tech English survive beam pruning).
+        // 4. Curated Lexicon tech English & modern domain terminology bridge.
         if raw_clean.len() >= 4 {
             let is_dev_app = UserStore::is_developer_app(app_bundle_id);
             for item in self
@@ -3721,7 +3278,7 @@ impl ChimeEngine {
     }
 
     fn compute_ghost_for_session(&self, idx: usize) -> Option<String> {
-        let left = &self.sessions[idx].left_context;
+        let left = self.sessions[idx].context.left();
         if let Some(couplet_next) = self.lexicon.next_clause_completion(left) {
             return Some(couplet_next);
         }
@@ -3752,15 +3309,15 @@ impl ChimeEngine {
             return;
         }
         let sess = &mut self.sessions[idx];
-        if sess.is_composing() || sess.ghost_suggestion.is_some() || sess.inline_english_mode {
+        if sess.is_composing() || sess.ghost.suggestion.is_some() || sess.inline_english_mode {
             return;
         }
-        sess.ghost_dismissed = false;
-        sess.generation_id = sess.generation_id.wrapping_add(1);
+        sess.ghost.dismissed = false;
+        let gen_id = sess.composing.generation.bump();
         let _ = worker.try_submit_ghost(chime_neural::GhostJob {
-            session_id: sess.id,
-            generation_id: sess.generation_id,
-            left_context: sess.left_context.clone(),
+            session_id: sess.id.raw(),
+            generation_id: gen_id.raw(),
+            left_context: sess.context.left().to_string(),
             enable_eagle,
             enable_smart_punct,
         });
@@ -3769,33 +3326,37 @@ impl ChimeEngine {
     fn build_snapshot(&self, idx: usize, handled: bool, committed_text: String) -> EngineResponse {
         let sess = &self.sessions[idx];
         let page_size = self.effective_page_size(idx);
-        let total = sess.all_candidates.len();
+        let total = sess.composing.all_candidates.len();
         let total_pages = if total == 0 {
             0
         } else {
             total.div_ceil(page_size)
         };
-        let sel = sess.selected_global_idx.min(total.saturating_sub(1));
+        let sel = sess
+            .composing
+            .selected_global_idx
+            .min(total.saturating_sub(1));
         let page_index = if total == 0 { 0 } else { sel / page_size };
         let page_start = page_index * page_size;
         let page_end = (page_start + page_size).min(total);
         let page_slice = if total == 0 {
             Vec::new()
         } else {
-            sess.all_candidates[page_start..page_end].to_vec()
+            sess.composing.all_candidates[page_start..page_end].to_vec()
         };
         let highlighted_index = sel.saturating_sub(page_start);
 
-        let segmented_raw = format_segmented_preedit(&sess.raw_buffer, self.config.scheme);
-        let preedit_text = if sess.partial_prefix.is_empty() {
+        let raw_str = sess.composing.keys.as_str();
+        let segmented_raw = format_segmented_preedit(raw_str, self.config.scheme);
+        let preedit_text = if sess.composing.partial_prefix.is_empty() {
             segmented_raw
         } else if segmented_raw.is_empty() {
-            sess.partial_prefix.clone()
+            sess.composing.partial_prefix.clone()
         } else {
-            format!("{} {}", sess.partial_prefix, segmented_raw)
+            format!("{} {}", sess.composing.partial_prefix, segmented_raw)
         };
 
-        let first_syl = Self::first_syllable_hint(&sess.raw_buffer, self.config.scheme);
+        let first_syl = Self::first_syllable_hint(raw_str, self.config.scheme);
         let candidate_tones = Self::compute_candidate_tones(&page_slice, &first_syl);
 
         EngineResponse {
@@ -3810,456 +3371,20 @@ impl ChimeEngine {
             candidate_tones,
             inline_english_mode: sess.inline_english_mode,
             chinese_punctuation: self.config.chinese_punctuation,
-            grid_expanded: sess.grid_expanded,
-            ghost_text: sess.ghost_suggestion.clone().unwrap_or_default(),
+            grid_expanded: sess.composing.grid_expanded,
+            ghost_text: sess.ghost.text_or_empty(),
             candidate_layout: self.config.candidate_layout,
             candidate_font_size: self.config.candidate_font_size,
             show_status_toast: self.config.show_status_toast,
             replace_prev_chars: 0,
             toast_override: String::new(),
-            generation_id: sess.generation_id,
+            generation_id: sess.composing.generation.raw(),
         }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn handle_inline_english_key(
-        &mut self,
-        idx: usize,
-        event: KeyEvent,
-        now_epoch_secs: u64,
-    ) -> EngineResponse {
-        let ch = event.ascii_char;
-        let base_unhandled = EngineResponse {
-            handled: false,
-            inline_english_mode: true,
-            chinese_punctuation: self.config.chinese_punctuation,
-            candidate_layout: self.config.candidate_layout,
-            candidate_font_size: self.config.candidate_font_size,
-            show_status_toast: self.config.show_status_toast,
-            ..EngineResponse::default()
-        };
-
-        // 1. Single-key `Backspace` instant undo of the just-applied auto-correction!
-        if event.virtual_key() == VirtualKey::Delete {
-            if let Some(undo) = self.sessions[idx].en_last_autocorrect.take() {
-                let lower_orig = undo.original_word.to_ascii_lowercase();
-                if !self.sessions[idx].en_suppressed_words.contains(&lower_orig) {
-                    if self.sessions[idx].en_suppressed_words.len() >= 64 {
-                        self.sessions[idx].en_suppressed_words.remove(0);
-                    }
-                    self.sessions[idx].en_suppressed_words.push(lower_orig);
-                }
-                self.sessions[idx].pop_left_context_chars(undo.emitted_chars);
-                self.sessions[idx].record_emitted_text(&undo.original_word);
-                self.sessions[idx]
-                    .en_word_buffer
-                    .clone_from(&undo.original_word);
-                self.sessions[idx].en_token_tainted = false;
-                return EngineResponse {
-                    handled: true,
-                    committed_text: undo.original_word.clone(),
-                    replace_prev_chars: undo.emitted_chars,
-                    toast_override: format!("已撤回 → {}", undo.original_word),
-                    ..base_unhandled
-                };
-            }
-            self.sessions[idx].en_word_buffer.pop();
-            if self.sessions[idx].en_word_buffer.is_empty() {
-                self.sessions[idx].en_token_tainted = false;
-            }
-            self.sessions[idx].pop_left_context_chars(1);
-            return base_unhandled;
-        }
-
-        // 2. Navigation / special keys clear token tracking and stale left_context.
-        if ch == 0 {
-            if event.virtual_key() == VirtualKey::Return {
-                self.flush_inline_english_numeral_phrase(idx, now_epoch_secs);
-                let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
-                let was_tainted =
-                    std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
-                if !was_tainted && !typed_word.is_empty() {
-                    self.learn_inline_english_word(idx, &typed_word, now_epoch_secs);
-                }
-                self.sessions[idx].record_emitted_text("\n");
-            } else if matches!(
-                event.virtual_key(),
-                VirtualKey::Tab
-                    | VirtualKey::Left
-                    | VirtualKey::Right
-                    | VirtualKey::Up
-                    | VirtualKey::Down
-                    | VirtualKey::PageUp
-                    | VirtualKey::PageDown
-                    | VirtualKey::Other(0x73 | 0x77)
-            ) {
-                self.sessions[idx].left_context.clear();
-                self.sessions[idx].last_committed_char = None;
-            }
-            self.sessions[idx].clear_en_tracking();
-            return base_unhandled;
-        }
-
-        // 3. Alphabetic characters accumulate silently into `en_word_buffer` (`handled = false`).
-        if ch.is_ascii_alphabetic() {
-            self.sessions[idx].en_last_autocorrect = None;
-            let prev_ch = self.sessions[idx].left_context.chars().last();
-            if self.sessions[idx].en_word_buffer.is_empty()
-                && !self.sessions[idx].en_token_tainted
-                && prev_ch.is_some_and(|c| {
-                    c.is_ascii_digit()
-                        || matches!(
-                            c,
-                            '/' | '.' | '@' | ':' | '_' | '-' | '~' | '$' | '#' | '\\'
-                        )
-                })
-            {
-                self.sessions[idx].en_token_tainted = true;
-            }
-            if !self.sessions[idx].en_token_tainted {
-                if self.sessions[idx].en_word_buffer.len() < 24 {
-                    self.sessions[idx].en_word_buffer.push(char::from(ch));
-                } else {
-                    self.sessions[idx].en_word_buffer.clear();
-                    self.sessions[idx].en_token_tainted = true;
-                }
-            }
-            if self.config.pangu_spacing && prev_ch.is_some_and(is_cjk_hanzi) {
-                let spaced = format!(" {}", char::from(ch));
-                self.sessions[idx].record_emitted_text(&spaced);
-                return EngineResponse {
-                    handled: true,
-                    committed_text: spaced,
-                    ..base_unhandled
-                };
-            }
-            self.sessions[idx].record_emitted_text(&char::from(ch).to_string());
-            return base_unhandled;
-        }
-
-        // 4. Word-boundary delimiters (`Space` or sentence punctuation) trigger spelling check and
-        //    cross-modal personal English entity learning (non-secure, untainted tokens only).
-        if matches!(ch, b' ' | b',' | b'.' | b'!' | b'?' | b';' | b':') {
-            self.sessions[idx].en_last_autocorrect = None;
-            self.flush_inline_english_numeral_phrase(idx, now_epoch_secs);
-            let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
-            let was_tainted = std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
-            if !was_tainted
-                && let Some(auto_resp) =
-                    self.try_autocorrect_inline_english(idx, &typed_word, char::from(ch))
-            {
-                if ch == b' ' {
-                    self.sessions[idx].en_prev_word = Some(typed_word);
-                } else {
-                    self.sessions[idx].en_prev_word = None;
-                }
-                return auto_resp;
-            }
-            if !was_tainted && !typed_word.is_empty() {
-                self.learn_inline_english_word(idx, &typed_word, now_epoch_secs);
-                if ch == b' ' {
-                    // Check 2-word spoken-numeral phrase (`phase one`, `phase two`).
-                    if let Some(prev) = self.sessions[idx].en_prev_word.take() {
-                        let pair = format!("{prev} {typed_word}");
-                        if chime_lexicon::decompose_word_numeral_phrase(&pair).is_some() {
-                            self.record_inline_english_phrase(idx, &pair, now_epoch_secs);
-                        }
-                    }
-                    self.sessions[idx].en_prev_word = Some(typed_word);
-                } else if let Some(prev) = self.sessions[idx].en_prev_word.take() {
-                    let pair = format!("{prev} {typed_word}");
-                    if chime_lexicon::decompose_word_numeral_phrase(&pair).is_some() {
-                        self.record_inline_english_phrase(idx, &pair, now_epoch_secs);
-                    }
-                }
-            } else if ch != b' ' {
-                self.sessions[idx].en_prev_word = None;
-            }
-            self.sessions[idx].record_emitted_text(&char::from(ch).to_string());
-            return base_unhandled;
-        }
-
-        // 5. Digits following a recent English word (`phase 1`, `phase 2`, `RFC 121`) accumulate
-        //    into `en_digit_buffer` so `<word> <num>` phrases enter `input_timeline` & live memory.
-        if ch.is_ascii_digit()
-            && self.sessions[idx].en_prev_word.is_some()
-            && self.sessions[idx].en_word_buffer.is_empty()
-            && self.sessions[idx].en_digit_buffer.len() < 4
-        {
-            self.sessions[idx].en_digit_buffer.push(char::from(ch));
-            self.sessions[idx].en_token_tainted = true;
-            self.sessions[idx].record_emitted_text(&char::from(ch).to_string());
-            return base_unhandled;
-        }
-
-        // 6. Other digits, underscores, slashes, hyphens, apostrophes (`don't`) taint the token.
-        self.sessions[idx].en_last_autocorrect = None;
-        self.sessions[idx].en_word_buffer.clear();
-        self.sessions[idx].en_prev_word = None;
-        self.sessions[idx].en_digit_buffer.clear();
-        self.sessions[idx].en_token_tainted = true;
-        if self.config.pangu_spacing
-            && ch.is_ascii_digit()
-            && self.sessions[idx]
-                .left_context
-                .chars()
-                .last()
-                .is_some_and(is_cjk_hanzi)
-        {
-            let spaced = format!(" {}", char::from(ch));
-            self.sessions[idx].record_emitted_text(&spaced);
-            return EngineResponse {
-                handled: true,
-                committed_text: spaced,
-                ..base_unhandled
-            };
-        }
-        if ch.is_ascii_graphic() {
-            self.sessions[idx].record_emitted_text(&char::from(ch).to_string());
-        }
-        base_unhandled
-    }
-
-    fn flush_inline_english_numeral_phrase(&mut self, idx: usize, now_epoch_secs: u64) {
-        if self.sessions[idx].en_digit_buffer.is_empty() {
-            return;
-        }
-        let digits = std::mem::take(&mut self.sessions[idx].en_digit_buffer);
-        if let Some(prev) = self.sessions[idx].en_prev_word.take() {
-            let phrase = format!("{prev} {digits}");
-            self.record_inline_english_phrase(idx, &phrase, now_epoch_secs);
-        }
-    }
-
-    fn record_inline_english_phrase(&mut self, idx: usize, phrase: &str, now_epoch_secs: u64) {
-        let trimmed = phrase.trim();
-        if trimmed.len() < 3
-            || trimmed.len() > 28
-            || sanitize::is_sensitive_or_secret_text(trimmed)
-            || chime_lexicon::contains_sensitive_or_noise_pattern(trimmed)
-        {
-            return;
-        }
-        let app_id = self.sessions[idx].app_bundle_id.clone();
-        let now_ms = now_epoch_secs.saturating_mul(1000);
-        self.user_store
-            .record_timeline_event(now_ms, "keyboard_en", &app_id, trimmed, "", "", 0);
-        let _ = self.promote_live_entity(trimmed);
-
-        // If the user just typed `phase 1` / `phase 2` within 60s of a voice commit containing a
-        // phonetic slip (`face one` / `Face Two` / `Face六`), record & generalize immediately!
-        if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()
-            && now_epoch_secs.saturating_sub(voice_ts) <= 60
-            && let Some((canon_stem, canon_num)) =
-                chime_lexicon::decompose_word_numeral_phrase(trimmed)
-        {
-            let words: Vec<&str> = voice_text
-                .split(|c: char| !c.is_ascii_alphanumeric() && !is_cjk_hanzi(c))
-                .filter(|w| !w.is_empty())
-                .collect();
-            for win in words.windows(2) {
-                let candidate = format!("{} {}", win[0], win[1]);
-                if let Some((slip_stem, slip_num)) =
-                    chime_lexicon::decompose_word_numeral_phrase(&candidate)
-                    && slip_num == canon_num
-                    && !slip_stem.eq_ignore_ascii_case(&canon_stem)
-                    && chime_lexicon::acoustic_plausibility(&slip_stem, &canon_stem) >= 0.55
-                {
-                    let last_voice_log_id = self.sessions[idx].last_voice_log_id;
-                    self.user_store.record_timeline_event(
-                        now_ms,
-                        "user_manual_edit",
-                        &app_id,
-                        trimmed,
-                        &candidate,
-                        trimmed,
-                        last_voice_log_id,
-                    );
-                    let _ = self.user_store.upsert_personal_confusion(
-                        &candidate,
-                        trimmed,
-                        &app_id,
-                        "user_manual_edit",
-                        now_epoch_secs,
-                        2,
-                    );
-                    if let Some((tpl_slip, tpl_canon)) =
-                        chime_lexicon::synthesize_numeral_slot_template(&candidate, trimmed)
-                    {
-                        let _ = self.user_store.upsert_personal_confusion(
-                            &tpl_slip,
-                            &tpl_canon,
-                            &app_id,
-                            "user_manual_edit_template",
-                            now_epoch_secs,
-                            2,
-                        );
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Learns high-information technical/proper English words typed in inline English mode
-    /// (`Synapse`, `Capsid`, `Fluor`, `Cilia`, `ligand`, `Kubernetes`, `Chronos`) into persistent
-    /// `user_store` and RAM-only `live_context_entities`, and detects post-voice English phonetic
-    /// repairs (`cineapps`/`Cinaps` -> `Synapse`, `Phlour`/`Flare` -> `Fluor`) within 60 seconds.
-    fn learn_inline_english_word(&mut self, idx: usize, typed_word: &str, now_epoch_secs: u64) {
-        let trimmed = typed_word.trim();
-        if !(3..=24).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
-            return;
-        }
-        if !voice_bridge::is_high_information_entity(&self.lexicon, trimmed) {
-            return;
-        }
-        let Some(reading) = voice_bridge::derive_entity_reading(trimmed) else {
-            return;
-        };
-        let app_id = self.sessions[idx].app_bundle_id.clone();
-        self.user_store
-            .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
-        self.user_store.record_timeline_event(
-            now_epoch_secs.saturating_mul(1000),
-            "keyboard_en",
-            &app_id,
-            trimmed,
-            "",
-            "",
-            0,
-        );
-        let _ = self.promote_live_entity(trimmed);
-
-        if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()
-            && now_epoch_secs.saturating_sub(voice_ts) <= 60
-            && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, trimmed)
-        {
-            if let Some(wrong_reading) = voice_bridge::derive_entity_reading(&wrong_span) {
-                self.user_store
-                    .demote_or_purge_misrecognition(&wrong_reading, &wrong_span);
-            }
-            self.user_store
-                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
-            self.user_store
-                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
-            self.user_store
-                .record_negative_feedback(&reading, &wrong_span, trimmed);
-            let _ = self.user_store.upsert_personal_confusion(
-                &wrong_span,
-                trimmed,
-                &app_id,
-                "keyboard_repair",
-                now_epoch_secs,
-                1,
-            );
-            let now_ms = now_epoch_secs.saturating_mul(1000);
-            let last_voice_log_id = self.sessions[idx].last_voice_log_id;
-            self.user_store.record_timeline_event(
-                now_ms,
-                "keyboard_repair",
-                &app_id,
-                trimmed,
-                &wrong_span,
-                trimmed,
-                last_voice_log_id,
-            );
-        }
-    }
-
-    fn try_autocorrect_inline_english(
-        &mut self,
-        idx: usize,
-        typed_word: &str,
-        delim: char,
-    ) -> Option<EngineResponse> {
-        if !self.config.english_auto_correct || !(3..=18).contains(&typed_word.len()) {
-            return None;
-        }
-        let app_id = &self.sessions[idx].app_bundle_id;
-        if is_terminal_app(app_id) {
-            return None;
-        }
-        let is_ide = UserStore::is_developer_app(app_id);
-        if is_ide && typed_word.len() < 5 {
-            return None;
-        }
-        // Exempt camelCase (`useEffect`, `iPhone`) and ALLCAPS (`HTTP`, `NASA`, `PR`).
-        if typed_word[1..].bytes().any(|b| b.is_ascii_uppercase())
-            || (typed_word.len() >= 2 && typed_word.bytes().all(|b| b.is_ascii_uppercase()))
-        {
-            return None;
-        }
-
-        let lower = typed_word.to_ascii_lowercase();
-        if self.sessions[idx].en_suppressed_words.contains(&lower)
-            || self.lexicon.is_known_valid_english(&lower)
-        {
-            return None;
-        }
-        if self
-            .lexicon
-            .complete_english_prefix(&lower, 1)
-            .into_iter()
-            .any(|c| c.is_tech_term && c.surface.len() <= lower.len() + 2)
-        {
-            return None;
-        }
-
-        let (best, _, edit_kind) = self
-            .lexicon
-            .correct_english_word(&lower, 1)
-            .into_iter()
-            .next()?;
-        if is_ide
-            && (best.log_prob < -3.90
-                || (edit_kind == EnglishEditKind::NeighborOrVowelSub && typed_word.len() < 6))
-        {
-            return None;
-        }
-
-        let best_lower = best.surface.to_ascii_lowercase();
-        let corrected = if delim == '.' && typed_word == lower {
-            best_lower
-        } else if best.surface != best_lower {
-            best.surface
-        } else if typed_word.as_bytes()[0].is_ascii_uppercase() {
-            let mut chars = best.surface.chars();
-            let first = chars.next()?.to_ascii_uppercase();
-            format!("{first}{}", chars.as_str())
-        } else {
-            best.surface
-        };
-        if corrected == typed_word {
-            return None;
-        }
-
-        let replace_len = typed_word.chars().count();
-        self.sessions[idx].pop_left_context_chars(replace_len);
-        let committed = format!("{corrected}{delim}");
-        let emitted_chars = committed.chars().count();
-        self.sessions[idx].record_emitted_text(&committed);
-        self.sessions[idx].en_last_autocorrect = Some(EnAutoCorrectUndo {
-            original_word: typed_word.to_string(),
-            emitted_chars,
-        });
-
-        Some(EngineResponse {
-            handled: true,
-            committed_text: committed,
-            inline_english_mode: true,
-            chinese_punctuation: self.config.chinese_punctuation,
-            candidate_layout: self.config.candidate_layout,
-            candidate_font_size: self.config.candidate_font_size,
-            show_status_toast: self.config.show_status_toast,
-            replace_prev_chars: replace_len,
-            toast_override: format!("{typed_word} → {corrected}"),
-            generation_id: self.sessions[idx].generation_id,
-            ..EngineResponse::default()
-        })
     }
 
     fn touch_session(&mut self, session_id: u64) -> Option<usize> {
-        let pos = self.sessions.iter().position(|s| s.id == session_id)?;
+        let sid = SessionId(session_id);
+        let pos = self.sessions.iter().position(|s| s.id == sid)?;
         if pos + 1 != self.sessions.len()
             && let Some(sess) = self.sessions.remove(pos)
         {
@@ -4270,7 +3395,7 @@ impl ChimeEngine {
     }
 }
 
-fn is_cjk_hanzi(c: char) -> bool {
+pub(crate) fn is_cjk_hanzi(c: char) -> bool {
     ('\u{4E00}'..='\u{9FA5}').contains(&c)
 }
 
@@ -4297,7 +3422,7 @@ fn has_incomplete_syllable_tail(lower_raw: &str) -> bool {
     false
 }
 
-fn is_terminal_app(app_bundle_id: &str) -> bool {
+pub(crate) fn is_terminal_app(app_bundle_id: &str) -> bool {
     let lower = app_bundle_id.to_ascii_lowercase();
     [
         "ghostty",

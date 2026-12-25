@@ -178,7 +178,7 @@ impl ChimeEngine {
                 6
             },
             extra_stage1_candidates,
-            session_entities: self.active_session_entities(),
+            session_entities: self.entity_bus.active_recent_entities(),
             dynamic_entities: self.active_dynamic_entities(
                 &lower_raw,
                 app_bundle_id,
