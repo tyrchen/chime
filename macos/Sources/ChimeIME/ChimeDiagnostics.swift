@@ -86,28 +86,6 @@ public struct ChimeSurroundingSyncState: Equatable, Sendable {
         hasLocalContextSinceReset = false
     }
 
-    /// Returns `true` when `text` ends with a symbol that the Rust engine intentionally excludes
-    /// from its rolling `left_context` (e.g., `MatchKind::Emoji` / kaomoji commits).
-    public static func endsWithUnrecordedSymbol(_ text: String) -> Bool {
-        guard let scalar = text.unicodeScalars.last else { return false }
-        let v = scalar.value
-        if v <= 0x7F { return false }
-        if (0x4E00...0x9FFF).contains(v)
-            || (0x3400...0x4DBF).contains(v)
-            || (0x20000...0x2FA1F).contains(v)
-        {
-            return false
-        }
-        if (0x3000...0x303F).contains(v)
-            || (0xFF00...0xFFEF).contains(v)
-            || v == 0x2014 || v == 0x2018 || v == 0x2019
-            || v == 0x201C || v == 0x201D || v == 0x2026
-        {
-            return false
-        }
-        return true
-    }
-
     public mutating func resolve(
         selection: NSRange,
         documentLength: Int?,
@@ -116,8 +94,10 @@ public struct ChimeSurroundingSyncState: Equatable, Sendable {
         guard let plan = ChimeSurroundingRange.compute(selection: selection, documentLength: documentLength) else {
             return nil
         }
-        let hasPositiveDocLen = documentLength.map { $0 != NSNotFound && $0 > 0 } ?? false
-        if hasPositiveDocLen {
+        let hasConsistentPositiveDocLen = documentLength.map {
+            $0 != NSNotFound && $0 > 0 && selection.location <= $0
+        } ?? false
+        if hasConsistentPositiveDocLen {
             clientReportsOffsets = true
         }
         let rightText = plan.rightRange.flatMap(readSubstring) ?? ""

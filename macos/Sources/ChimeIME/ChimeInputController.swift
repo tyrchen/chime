@@ -329,6 +329,7 @@ public final class ChimeInputController: IMKInputController {
             false
         } else {
             MainActor.assumeIsolated {
+                ChimeEngineBridge.shared.ensureSlot(controllerKey: key, client: unsafeClientObj)
                 // Read surrounding document text at the start of a fresh Chinese composition OR on
                 // the first alphanumeric keystroke of a new inline-English token (0 XPC mid-word!)
                 // so Pangu spacing strictly sees the true character before the cursor (never stale
@@ -431,7 +432,7 @@ public final class ChimeInputController: IMKInputController {
                         ChimeEngineBridge.shared.syncSurroundingContext(controllerKey: key, leftContext: "")
                     }
                 } else if !resp.committed_text.isEmpty {
-                    ChimeEngineBridge.shared.recordCommittedText(resp.committed_text, controllerKey: key)
+                    ChimeEngineBridge.shared.noteLocalEmission(controllerKey: key)
                 } else if !hasCmdOrCtrl && input.ascii >= 0x20 && input.ascii <= 0x7E && resp.preedit_text.isEmpty {
                     ChimeEngineBridge.shared.noteLocalEmission(controllerKey: key)
                 }

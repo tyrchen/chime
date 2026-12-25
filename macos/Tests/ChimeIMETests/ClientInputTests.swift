@@ -674,17 +674,29 @@ final class ClientInputTests: XCTestCase {
         XCTAssertEqual(afterInvalidate?.left, "")
         XCTAssertEqual(afterInvalidate?.right, "")
 
-        // 6. Unrecorded symbols (emoji / kaomoji) must be distinguished from recorded text.
-        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol(""))
-        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("你好"))
-        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("Rust"))
-        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("你好。"))
-        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("等等，"))
-        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("省略…"))
-        XCTAssertFalse(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("破折—"))
-        XCTAssertTrue(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("😂"))
-        XCTAssertTrue(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("你好😂"))
-        XCTAssertTrue(ChimeSurroundingSyncState.endsWithUnrecordedSymbol("ヽ(✿ﾟ▽ﾟ)ノ"))
+        // 6. Contradictory under-reported length (`selection > documentLength`, #129): only mark
+        //    capable if substring read actually returns non-empty text; empty/nil keeps rolling ctx.
+        var underReportedStub = ChimeSurroundingSyncState()
+        underReportedStub.noteLocalEmission()
+        let emptyUnderReported = underReportedStub.resolve(
+            selection: NSRange(location: 12, length: 0),
+            documentLength: 4
+        ) { _ in "" }
+        XCTAssertFalse(underReportedStub.clientReportsOffsets)
+        XCTAssertNil(emptyUnderReported)
+
+        var underReportedReal = ChimeSurroundingSyncState()
+        underReportedReal.noteLocalEmission()
+        let realUnderReported = underReportedReal.resolve(
+            selection: NSRange(location: 12, length: 0),
+            documentLength: 4
+        ) { range in
+            XCTAssertEqual(range, NSRange(location: 0, length: 12))
+            return "hello"
+        }
+        XCTAssertTrue(underReportedReal.clientReportsOffsets)
+        XCTAssertEqual(realUnderReported?.left, "hello")
+        XCTAssertEqual(realUnderReported?.right, "")
     }
 
     func testKeyInputAsciiFallbackHandlesEmptyOrNonAsciiCharactersFromSandboxedClients() {
