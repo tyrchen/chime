@@ -1353,4 +1353,91 @@ final class ClientInputTests: XCTestCase {
         XCTAssertFalse(policy.shouldResetToChinese(isChimeNowSelected: false, resetEnabled: true, isInlineEnglish: false))
         XCTAssertFalse(policy.shouldResetToChinese(isChimeNowSelected: true, resetEnabled: true, isInlineEnglish: false))
     }
+
+    func testControllerSlotStoreFullLifecycleClosure() {
+        final class FakeController {}
+        final class FakeClient {}
+
+        let ctrlA = FakeController()
+        let ctrlB = FakeController()
+        let keyA = ObjectIdentifier(ctrlA)
+        let keyB = ObjectIdentifier(ctrlB)
+        let client1 = FakeClient()
+        let client2 = FakeClient()
+
+        var store = ChimeControllerSlotStore()
+        var allocatedSessions: [UInt64] = []
+        let nextSession: () -> UInt64? = {
+            let id = UInt64(allocatedSessions.count + 1)
+            allocatedSessions.append(id)
+            return id
+        }
+
+        // 1. Fresh activation allocates one session and sets activeControllerKey.
+        XCTAssertFalse(store.ensureExistingSlot(controllerKey: keyA, client: client1))
+        store.activate(
+            controllerKey: keyA,
+            client: client1,
+            defaultCaretRect: NSRect(x: 10, y: 20, width: 1, height: 18),
+            createSessionId: nextSession
+        )
+        XCTAssertEqual(allocatedSessions, [1])
+        XCTAssertEqual(store.activeControllerKey, keyA)
+        XCTAssertEqual(store.sessionId(for: keyA), 1)
+        XCTAssertEqual(store.sessionId(), 1)
+
+        // 2. Idle mouse click before any local emission performs zero FFI invalidation.
+        XCTAssertFalse(store.consumeMouseClickInvalidation(for: keyA))
+
+        // 3. After local emission, first mouse click invalidates once; repeated idle click does not.
+        store.updateSlot(keyA) { slot in
+            slot.noteLocalEmission()
+            slot.inInlineEnglishWord = true
+        }
+        XCTAssertTrue(store.consumeMouseClickInvalidation(for: keyA))
+        XCTAssertFalse(store.consumeMouseClickInvalidation(for: keyA))
+
+        // 4. Same client object in ensureExistingSlot preserves transient state.
+        store.updateSlot(keyA) { $0.noteLocalEmission() }
+        XCTAssertTrue(store.ensureExistingSlot(controllerKey: keyA, client: client1))
+        XCTAssertEqual(store[keyA]?.inInlineEnglishWord, true)
+        XCTAssertEqual(store[keyA]?.surroundingSync.hasLocalContextSinceReset, true)
+
+        // 5. Switching to a different client object on the same controller resets transient state.
+        XCTAssertTrue(store.ensureExistingSlot(controllerKey: keyA, client: client2))
+        XCTAssertEqual(store[keyA]?.inInlineEnglishWord, false)
+        XCTAssertEqual(store[keyA]?.surroundingSync.hasLocalContextSinceReset, false)
+
+        // 6. Reactivating an existing controller resets transient state WITHOUT leaking a new session.
+        store.updateSlot(keyA) { slot in
+            slot.noteLocalEmission()
+            slot.inInlineEnglishWord = true
+        }
+        store.activate(
+            controllerKey: keyA,
+            client: client2,
+            defaultCaretRect: .zero,
+            createSessionId: nextSession
+        )
+        XCTAssertEqual(allocatedSessions, [1])
+        XCTAssertEqual(store[keyA]?.inInlineEnglishWord, false)
+        XCTAssertEqual(store[keyA]?.surroundingSync.hasLocalContextSinceReset, false)
+
+        // 7. Sibling controller B activates independently; deactivating A leaves B intact and returns A's sessionId.
+        store.activate(
+            controllerKey: keyB,
+            client: client1,
+            defaultCaretRect: .zero,
+            createSessionId: nextSession
+        )
+        XCTAssertEqual(store.activeControllerKey, keyB)
+        XCTAssertEqual(store.deactivate(controllerKey: keyA), 1)
+        XCTAssertEqual(store.activeControllerKey, keyB)
+        XCTAssertNil(store[keyA])
+        // Deactivating B clears activeControllerKey and returns sessionId 2; double-deactivate is nil.
+        XCTAssertEqual(store.deactivate(controllerKey: keyB), 2)
+        XCTAssertNil(store.activeControllerKey)
+        XCTAssertNil(store.deactivate(controllerKey: keyB))
+        XCTAssertEqual(store.count, 0)
+    }
 }
