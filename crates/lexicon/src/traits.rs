@@ -1,9 +1,10 @@
-//! Read-only lexicon query traits decoupling decoders, neural merge policies, and voice/entity
-//! classifiers from concrete `Lexicon` storage internals.
+//! Read-only lexicon query and adaptive habit-memory traits decoupling decoders, neural merge
+//! policies, and voice/entity classifiers from concrete `Lexicon` and `UserStore` storage
+//! internals.
 
 use chime_phonetics::{ShuangpinScheme, SyllableId};
 
-use crate::{Lexicon, WordEntry};
+use crate::{Lexicon, PersonalCandidateAuthority, UserStore, WordEntry};
 
 /// Read-only lookup contract over layered static `.imedict` packs and dynamic overlay entries.
 ///
@@ -62,5 +63,82 @@ impl StaticLexiconLookup for Lexicon {
     #[inline]
     fn bigram_bonus(&self, prev: &str, next: &str) -> f32 {
         Self::bigram_bonus(self, prev, next)
+    }
+}
+
+/// Lifecycle-symmetric personal habit memory boundary decoupling decoders, merge policies, and
+/// session commit/undo paths from `SQLite` WAL + `Cedar` trie internals.
+///
+/// Every write (`record_commit`) has an explicit symmetric undo (`revert_commit_for_app`) and
+/// clean query surface (`lookup_custom_phrases`, `candidate_authority`, `score_boost`,
+/// `app_affinity_count`). Hot paths consume `<H: HabitMemoryPort + ?Sized>` so calls remain
+/// statically dispatched with zero heap allocation.
+pub trait HabitMemoryPort {
+    /// Records a positive commit for `(reading, surface)` in `app_bundle_id` at `now_secs`.
+    fn record_commit(&mut self, reading: &str, surface: &str, app_bundle_id: &str, now_secs: u64);
+
+    /// Symmetrically reverts a commit across habits, custom phrase indexes, and per-app affinity.
+    fn revert_commit_for_app(&mut self, reading: &str, surface: &str, app_bundle_id: &str);
+
+    /// Records explicit negative feedback (`rejected` -> `preferred`) for `reading`.
+    fn record_negative_feedback(&mut self, reading: &str, rejected: &str, preferred: &str);
+
+    /// Returns custom user-coined phrases indexed under exact `reading`.
+    fn lookup_custom_phrases(&self, reading: &str) -> &[(String, f32)];
+
+    /// Returns personal authority signals for `(reading, surface)` at `now_secs`.
+    fn candidate_authority(
+        &self,
+        reading: &str,
+        surface: &str,
+        now_secs: u64,
+    ) -> PersonalCandidateAuthority;
+
+    /// Returns the dynamic score delta for `(reading, surface)` in `app_bundle_id` at `now_secs`.
+    fn score_boost(&self, reading: &str, surface: &str, app_bundle_id: &str, now_secs: u64) -> f32;
+
+    /// Returns the observed commit count for `surface` inside `app_bundle_id`.
+    fn app_affinity_count(&self, app_bundle_id: &str, surface: &str) -> u32;
+}
+
+impl HabitMemoryPort for UserStore {
+    #[inline]
+    fn record_commit(&mut self, reading: &str, surface: &str, app_bundle_id: &str, now_secs: u64) {
+        Self::record_commit(self, reading, surface, app_bundle_id, now_secs);
+    }
+
+    #[inline]
+    fn revert_commit_for_app(&mut self, reading: &str, surface: &str, app_bundle_id: &str) {
+        Self::revert_commit_for_app(self, reading, surface, app_bundle_id);
+    }
+
+    #[inline]
+    fn record_negative_feedback(&mut self, reading: &str, rejected: &str, preferred: &str) {
+        Self::record_negative_feedback(self, reading, rejected, preferred);
+    }
+
+    #[inline]
+    fn lookup_custom_phrases(&self, reading: &str) -> &[(String, f32)] {
+        Self::lookup_custom_phrases(self, reading)
+    }
+
+    #[inline]
+    fn candidate_authority(
+        &self,
+        reading: &str,
+        surface: &str,
+        now_secs: u64,
+    ) -> PersonalCandidateAuthority {
+        Self::candidate_authority(self, reading, surface, now_secs)
+    }
+
+    #[inline]
+    fn score_boost(&self, reading: &str, surface: &str, app_bundle_id: &str, now_secs: u64) -> f32 {
+        Self::score_boost(self, reading, surface, app_bundle_id, now_secs)
+    }
+
+    #[inline]
+    fn app_affinity_count(&self, app_bundle_id: &str, surface: &str) -> u32 {
+        Self::app_affinity_count(self, app_bundle_id, surface)
     }
 }

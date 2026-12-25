@@ -37,7 +37,7 @@ pub use crate::{
         ImportStats, decode_dict_text_bytes, import_macos_text_replacements, parse_bdict_bytes,
         parse_rime_dict_yaml, parse_scel_bytes, parse_tsv_dict,
     },
-    traits::StaticLexiconLookup,
+    traits::{HabitMemoryPort, StaticLexiconLookup},
     user_store::{
         ConsolidatedEntity, ENTITY_CONSOLIDATION_INTERVAL_SECS, ENTITY_CONSOLIDATION_VERSION,
         EntityConsolidationReport, PersonalCandidateAuthority, TypingSample, UserHabit, UserStore,

@@ -1120,24 +1120,17 @@ public struct ChimeModifierToggleState: Sendable {
 public final class ChimeEngineBridge {
     public static let shared = ChimeEngineBridge()
 
-    private struct ControllerSlot {
-        var sessionId: UInt64
-        var lastCaretRect: NSRect
-        var hasObservedCaret: Bool
-        var hadMarkedPreedit: Bool
-        var inInlineEnglishWord: Bool
-        var surroundingSync: ChimeSurroundingSyncState
-        weak var lastClientObject: AnyObject?
-    }
-
     private var handle: OpaquePointer?
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
     private let signposter = OSSignposter(subsystem: "app.tyrchen.chime", category: "IME")
     private var memoryPressureSource: DispatchSourceMemoryPressure?
-    private var slots: [ObjectIdentifier: ControllerSlot] = [:]
+    private var slotStore = ChimeControllerSlotStore()
     private var pollTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
-    public var activeControllerKey: ObjectIdentifier?
+    public var activeControllerKey: ObjectIdentifier? {
+        get { slotStore.activeControllerKey }
+        set { slotStore.activeControllerKey = newValue }
+    }
 
     // Engine-wide modifier tap & English mode state (shared across windows like Sogou / Doubao)
     private var cachedConfig: ChimeConfigDTO = .default
@@ -1315,8 +1308,7 @@ public final class ChimeEngineBridge {
                 if inlineEnglishModeGlobal {
                     reset(controllerKey: key)
                 }
-                if slots[key]?.surroundingSync.hasLocalContextSinceReset == true {
-                    noteSurroundingContextInvalidated(controllerKey: key)
+                if slotStore.consumeMouseClickInvalidation(for: key) {
                     syncSurroundingContext(controllerKey: key, leftContext: "")
                 }
             }
@@ -1359,7 +1351,7 @@ public final class ChimeEngineBridge {
 
     private func ensureChineseMode(controllerKey: ObjectIdentifier?) {
         guard inlineEnglishModeGlobal, let handle else { return }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        let sid = slotStore.sessionId(for: controllerKey)
         let resp = decodeAndFree(chime_toggle_english(handle, sid))
         inlineEnglishModeGlobal = resp.inline_english_mode
     }
@@ -1574,7 +1566,7 @@ public final class ChimeEngineBridge {
         if let activeAnchor = CandidatePanel.shared.activeAnchorCaret {
             return activeAnchor
         }
-        if let key = controllerKey ?? activeControllerKey, let slot = slots[key] {
+        if let key = controllerKey ?? activeControllerKey, let slot = slotStore[key] {
             if let client = slot.lastClientObject as? IMKTextInput,
                let live = Self.queryValidatedCaretRect(from: client)
             {
@@ -1753,7 +1745,7 @@ public final class ChimeEngineBridge {
     /// Currently focused text client targeted by hold-to-talk voice dictation.
     public func activeTextClient() -> (key: ObjectIdentifier, client: IMKTextInput)? {
         guard let key = activeControllerKey,
-              let client = slots[key]?.lastClientObject as? IMKTextInput
+              let client = slotStore[key]?.lastClientObject as? IMKTextInput
         else {
             return nil
         }
@@ -1820,7 +1812,7 @@ public final class ChimeEngineBridge {
         pollTasks.removeValue(forKey: controllerKey)?.cancel()
         reset(controllerKey: controllerKey)
         if hadMarkedPreedit(for: controllerKey),
-           let client = slots[controllerKey]?.lastClientObject as? IMKTextInput
+           let client = slotStore[controllerKey]?.lastClientObject as? IMKTextInput
         {
             ChimeSafeIMK.safeSetMarkedText(
                 "",
@@ -1872,7 +1864,7 @@ public final class ChimeEngineBridge {
     public func voiceBiasPrompt(controllerKey: ObjectIdentifier?, surroundingText: String = "") -> String {
         guard let handle else { return "" }
         refreshLiveContext(secureInput: false, force: true)
-        let sid = controllerKey.flatMap { slots[$0]?.sessionId } ?? 0
+        let sid = controllerKey.flatMap { slotStore[$0]?.sessionId } ?? 0
         let ptr: UnsafeMutablePointer<CChar>? = surroundingText.withCString { ctxC in
             chime_voice_bias_prompt(handle, sid, ctxC)
         }
@@ -1890,7 +1882,7 @@ public final class ChimeEngineBridge {
         nativeWritten: Bool = false
     ) -> String {
         guard let handle, !transcript.isEmpty else { return transcript }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        let sid = slotStore.sessionId(for: controllerKey)
         let ptr: UnsafeMutablePointer<CChar>? = transcript.withCString { cStr in
             chime_voice_polish_transcript(handle, sid, cStr, nativeWritten)
         }
@@ -1904,7 +1896,7 @@ public final class ChimeEngineBridge {
     public func recordVoiceCommit(controllerKey: ObjectIdentifier?, committed: String) {
         guard let handle, !committed.isEmpty else { return }
         let targetKey = controllerKey ?? activeControllerKey
-        let sid = targetKey.flatMap { slots[$0]?.sessionId } ?? 0
+        let sid = slotStore.sessionId(for: targetKey)
         committed.withCString { cStr in
             chime_voice_record_commit(handle, sid, cStr)
         }
@@ -1921,7 +1913,7 @@ public final class ChimeEngineBridge {
         newText: String
     ) {
         guard let handle, !oldText.isEmpty else { return }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        let sid = slotStore.sessionId(for: controllerKey)
         oldText.withCString { oldC in
             newText.withCString { newC in
                 chime_voice_record_correction(handle, sid, oldC, newC)
@@ -1936,7 +1928,7 @@ public final class ChimeEngineBridge {
         payloadJSON: String
     ) {
         guard let handle, !payloadJSON.isEmpty else { return }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        let sid = slotStore.sessionId(for: controllerKey)
         payloadJSON.withCString { cStr in
             chime_voice_record_debug_event(handle, sid, cStr)
         }
@@ -2031,27 +2023,15 @@ public final class ChimeEngineBridge {
     }
 
     public func hadMarkedPreedit(for controllerKey: ObjectIdentifier) -> Bool {
-        slots[controllerKey]?.hadMarkedPreedit ?? false
+        slotStore[controllerKey]?.hadMarkedPreedit ?? false
     }
 
     public func setHadMarkedPreedit(for controllerKey: ObjectIdentifier, value: Bool) {
-        if var slot = slots[controllerKey] {
-            slot.hadMarkedPreedit = value
-            slots[controllerKey] = slot
-        }
+        slotStore.updateSlot(controllerKey) { $0.hadMarkedPreedit = value }
     }
 
     public func ensureSlot(controllerKey: ObjectIdentifier, client: AnyObject?) {
-        activeControllerKey = controllerKey
-        if var existing = slots[controllerKey] {
-            if let client {
-                if let prev = existing.lastClientObject, prev !== client {
-                    existing.surroundingSync = ChimeSurroundingSyncState()
-                    existing.inInlineEnglishWord = false
-                }
-                existing.lastClientObject = client
-            }
-            slots[controllerKey] = existing
+        if slotStore.ensureExistingSlot(controllerKey: controllerKey, client: client) {
             return
         }
         let bundleId = (client as? IMKTextInput).map(ChimeSafeIMK.safeBundleIdentifier(of:)) ?? ""
@@ -2060,49 +2040,37 @@ public final class ChimeEngineBridge {
     }
 
     public func activate(controllerKey: ObjectIdentifier, appBundleId: String, client: AnyObject?) {
-        activeControllerKey = controllerKey
         handleTISInputSourceChanged()
-        if var existing = slots[controllerKey] {
-            existing.surroundingSync = ChimeSurroundingSyncState()
-            existing.inInlineEnglishWord = false
-            existing.lastClientObject = client
-            slots[controllerKey] = existing
-            return
-        }
-        guard let handle else { return }
-        let sid = appBundleId.withCString { cStr in
-            chime_session_create(handle, cStr)
-        }
         let mouse = NSEvent.mouseLocation
-        slots[controllerKey] = ControllerSlot(
-            sessionId: sid,
-            lastCaretRect: NSRect(x: mouse.x, y: mouse.y - 18, width: 1, height: 18),
-            hasObservedCaret: false,
-            hadMarkedPreedit: false,
-            inInlineEnglishWord: false,
-            surroundingSync: ChimeSurroundingSyncState(),
-            lastClientObject: client
-        )
+        let defaultRect = NSRect(x: mouse.x, y: mouse.y - 18, width: 1, height: 18)
+        slotStore.activate(
+            controllerKey: controllerKey,
+            client: client,
+            defaultCaretRect: defaultRect
+        ) { [handle] in
+            guard let handle else { return nil }
+            return appBundleId.withCString { cStr in
+                chime_session_create(handle, cStr)
+            }
+        }
     }
 
     public func deactivate(controllerKey: ObjectIdentifier) {
         ChimeVoiceController.shared.controllerDeactivated(controllerKey)
         pollTasks.removeValue(forKey: controllerKey)?.cancel()
-        if activeControllerKey == controllerKey {
-            activeControllerKey = nil
-        }
+        let removedSessionId = slotStore.deactivate(controllerKey: controllerKey)
         CandidatePanel.shared.hide()
         StatusToastPanel.shared.hide()
         syncMenuBarEnBadge()
-        guard let slot = slots.removeValue(forKey: controllerKey), let handle, slot.sessionId != 0 else {
+        guard let sid = removedSessionId, let handle else {
             return
         }
-        chime_session_destroy(handle, slot.sessionId)
+        chime_session_destroy(handle, sid)
     }
 
     public func reset(controllerKey: ObjectIdentifier) {
         CandidatePanel.shared.hide()
-        guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return }
+        guard let slot = slotStore[controllerKey], let handle, slot.sessionId != 0 else { return }
         chime_reset_session(handle, slot.sessionId)
     }
 
@@ -2111,42 +2079,30 @@ public final class ChimeEngineBridge {
     }
 
     public func isMidInlineEnglishWord(controllerKey: ObjectIdentifier) -> Bool {
-        slots[controllerKey]?.inInlineEnglishWord ?? false
+        slotStore[controllerKey]?.inInlineEnglishWord ?? false
     }
 
     public func setInInlineEnglishWord(controllerKey: ObjectIdentifier, value: Bool) {
-        if var slot = slots[controllerKey] {
-            slot.inInlineEnglishWord = value
-            slots[controllerKey] = slot
-        }
+        slotStore.updateSlot(controllerKey) { $0.inInlineEnglishWord = value }
     }
 
     public func surroundingSyncState(for controllerKey: ObjectIdentifier) -> ChimeSurroundingSyncState {
-        slots[controllerKey]?.surroundingSync ?? ChimeSurroundingSyncState()
+        slotStore[controllerKey]?.surroundingSync ?? ChimeSurroundingSyncState()
     }
 
     public func setSurroundingSyncState(
         _ state: ChimeSurroundingSyncState,
         for controllerKey: ObjectIdentifier
     ) {
-        if var slot = slots[controllerKey] {
-            slot.surroundingSync = state
-            slots[controllerKey] = slot
-        }
+        slotStore.updateSlot(controllerKey) { $0.surroundingSync = state }
     }
 
     public func noteLocalEmission(controllerKey: ObjectIdentifier) {
-        if var slot = slots[controllerKey] {
-            slot.surroundingSync.noteLocalEmission()
-            slots[controllerKey] = slot
-        }
+        slotStore.updateSlot(controllerKey) { $0.noteLocalEmission() }
     }
 
     public func noteSurroundingContextInvalidated(controllerKey: ObjectIdentifier) {
-        if var slot = slots[controllerKey] {
-            slot.surroundingSync.noteContextInvalidated()
-            slots[controllerKey] = slot
-        }
+        slotStore.updateSlot(controllerKey) { $0.noteSurroundingContextInvalidated() }
     }
 
     /// Tears down any active composition before passing a `Command` shortcut straight to the host.
@@ -2172,7 +2128,7 @@ public final class ChimeEngineBridge {
     @discardableResult
     public func commitComposition(controllerKey: ObjectIdentifier) -> ChimeResponse? {
         setInInlineEnglishWord(controllerKey: controllerKey, value: false)
-        guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return nil }
+        guard let slot = slotStore[controllerKey], let handle, slot.sessionId != 0 else { return nil }
         let rawPtr = chime_commit_composition(handle, slot.sessionId)
         let resp = decodeAndFree(rawPtr)
         if !resp.committed_text.isEmpty {
@@ -2191,7 +2147,7 @@ public final class ChimeEngineBridge {
         leftContext: String,
         rightContext: String = ""
     ) {
-        guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return }
+        guard let slot = slotStore[controllerKey], let handle, slot.sessionId != 0 else { return }
         leftContext.withCString { leftPtr in
             rightContext.withCString { rightPtr in
                 chime_sync_context_ex(handle, slot.sessionId, leftPtr, rightPtr)
@@ -2201,10 +2157,7 @@ public final class ChimeEngineBridge {
     }
 
     public func registerClient(controllerKey: ObjectIdentifier, client: AnyObject) {
-        if var slot = slots[controllerKey] {
-            slot.lastClientObject = client
-            slots[controllerKey] = slot
-        }
+        slotStore.updateSlot(controllerKey) { $0.lastClientObject = client }
     }
 
     /// Detects clean modifier taps (`both_shift`, `left_shift`, `right_shift`, `both_control`,
@@ -2296,7 +2249,7 @@ public final class ChimeEngineBridge {
     private func performToggleEnglish(controllerKey: ObjectIdentifier?) -> ChimeResponse {
         guard let handle else { return .unhandled }
         let targetKey = controllerKey ?? activeControllerKey
-        let sid = targetKey.flatMap { slots[$0]?.sessionId } ?? 0
+        let sid = slotStore.sessionId(for: targetKey)
         let resp = decodeAndFree(chime_toggle_english(handle, sid))
         inlineEnglishModeGlobal = resp.inline_english_mode
         if let targetKey, !resp.committed_text.isEmpty {
@@ -2313,14 +2266,14 @@ public final class ChimeEngineBridge {
 
     public func togglePunctuation(controllerKey: ObjectIdentifier?) -> ChimeResponse {
         guard let handle else { return .unhandled }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        let sid = slotStore.sessionId(for: controllerKey)
         let rawPtr = chime_toggle_punctuation(handle, sid)
         return decodeAndFree(rawPtr)
     }
 
     public func togglePanguSpacing(controllerKey: ObjectIdentifier?) -> ChimeResponse {
         guard let handle else { return .unhandled }
-        let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
+        let sid = slotStore.sessionId(for: controllerKey)
         let rawPtr = chime_toggle_pangu_spacing(handle, sid)
         return decodeAndFree(rawPtr)
     }
@@ -2334,7 +2287,7 @@ public final class ChimeEngineBridge {
     }
 
     public func toggleGrid(controllerKey: ObjectIdentifier) -> ChimeResponse {
-        guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else {
+        guard let slot = slotStore[controllerKey], let handle, slot.sessionId != 0 else {
             return .unhandled
         }
         let rawPtr = chime_toggle_grid(handle, slot.sessionId)
@@ -2351,7 +2304,7 @@ public final class ChimeEngineBridge {
     ) -> ChimeResponse {
         activeControllerKey = controllerKey
         modifierToggleState.noteNonModifierActivity()
-        guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else {
+        guard let slot = slotStore[controllerKey], let handle, slot.sessionId != 0 else {
             return .unhandled
         }
 
@@ -2378,7 +2331,7 @@ public final class ChimeEngineBridge {
     public func selectCandidateFromPanel(controllerKey: ObjectIdentifier, index: Int) -> ChimeResponse {
         pollTasks[controllerKey]?.cancel()
         pollTasks[controllerKey] = nil
-        guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else {
+        guard let slot = slotStore[controllerKey], let handle, slot.sessionId != 0 else {
             return .unhandled
         }
         let rawPtr = chime_select_candidate(handle, slot.sessionId, index)
@@ -2400,22 +2353,18 @@ public final class ChimeEngineBridge {
         let spState = signposter.beginInterval("updateCandidatePanel")
         defer { signposter.endInterval("updateCandidatePanel", spState) }
         var caret = NSRect(x: 480, y: 360, width: 1, height: 18)
-        if var slot = slots[controllerKey] {
-            if let observedCaretRect {
-                slot.lastCaretRect = observedCaretRect
-                slot.hasObservedCaret = true
-                slots[controllerKey] = slot
-            }
+        if let observedCaretRect {
+            slotStore.updateSlot(controllerKey) { $0.recordObservedCaret(observedCaretRect) }
+        }
+        if let slot = slotStore[controllerKey] {
             caret = slot.lastCaretRect
         }
         CandidatePanel.shared.update(response: response, caretRect: caret)
     }
 
     public func recordObservedCaretRect(controllerKey: ObjectIdentifier, rect: NSRect?) {
-        guard let rect, var slot = slots[controllerKey] else { return }
-        slot.lastCaretRect = rect
-        slot.hasObservedCaret = true
-        slots[controllerKey] = slot
+        guard let rect else { return }
+        slotStore.updateSlot(controllerKey) { $0.recordObservedCaret(rect) }
     }
 
     /// Share the marked-text lifecycle between keyboard and candidate-panel selection.
@@ -2427,7 +2376,7 @@ public final class ChimeEngineBridge {
     }
 
     public func applyResponseToStoredClient(controllerKey: ObjectIdentifier, resp: ChimeResponse) {
-        guard let slot = slots[controllerKey], let client = slot.lastClientObject as? IMKTextInput else {
+        guard let slot = slotStore[controllerKey], let client = slot.lastClientObject as? IMKTextInput else {
             return
         }
         if !resp.committed_text.isEmpty {
@@ -2564,7 +2513,7 @@ public final class ChimeEngineBridge {
     /// Immediately drains ready async results when woken by the GPU worker push callback
     /// (`clade:RFC-64` M4.2), eliminating fixed polling jitter on the common path.
     func handleAsyncWakeFromWorker() {
-        guard let handle, let key = activeControllerKey, let slot = slots[key], slot.sessionId != 0 else {
+        guard let handle, let key = activeControllerKey, let slot = slotStore[key], slot.sessionId != 0 else {
             return
         }
         if let rawPtr = chime_poll_async_rerank(handle, slot.sessionId) {
@@ -2593,7 +2542,7 @@ public final class ChimeEngineBridge {
             for delayMs in [60, 140, 220] {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 if Task.isCancelled { return }
-                guard let self, let handle = self.handle, let slot = self.slots[controllerKey], slot.sessionId == sessionId else {
+                guard let self, let handle = self.handle, let slot = self.slotStore[controllerKey], slot.sessionId == sessionId else {
                     return
                 }
                 if let rawPtr = chime_poll_async_rerank(handle, sessionId) {
