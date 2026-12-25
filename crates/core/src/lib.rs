@@ -1922,41 +1922,27 @@ impl ChimeEngine {
             return self.recompute_session(idx, now_epoch_secs);
         }
 
-        // Smart Chinese full-width punctuation (auto-commits active candidate if composing!).
-        if self.config.chinese_punctuation && ch != 0 {
-            if is_composing && PunctuationState::triggers_preedit_commit(ch) {
-                let pick = self.sessions[idx].composing.selected_global_idx;
-                let mut resp = self.commit_candidate_global(idx, pick, now_epoch_secs, true);
-                // If partial commit left remaining chars, flush top-1 of remainder too.
-                if !self.sessions[idx].composing.keys.is_empty() {
-                    let tail = self.commit_candidate_global(idx, 0, now_epoch_secs, false);
-                    resp.committed_text.push_str(&tail.committed_text);
-                }
-                let prev_ch = self.sessions[idx].context.last_char();
-                if let Some(mapped) = self.sessions[idx].punctuation.map_punctuation(ch, prev_ch) {
-                    resp.committed_text.push_str(mapped);
-                    self.sessions[idx].record_emitted_text(mapped);
-                    self.sessions[idx].ghost.suggestion = self.compute_ghost_for_session(idx);
-                    resp.ghost_text = self.sessions[idx].ghost.text_or_empty();
-                }
-                resp.preedit_text.clear();
-                resp.candidates.clear();
-                return resp;
-            } else if !is_composing {
-                let prev_ch = self.sessions[idx].context.last_char();
-                if let Some(mapped) = self.sessions[idx].punctuation.map_punctuation(ch, prev_ch) {
-                    self.sessions[idx].record_emitted_text(mapped);
-                    let next_ghost = self.compute_ghost_for_session(idx);
-                    self.sessions[idx].ghost.suggestion.clone_from(&next_ghost);
-                    return EngineResponse {
-                        handled: true,
-                        committed_text: mapped.to_string(),
-                        chinese_punctuation: self.config.chinese_punctuation,
-                        ghost_text: next_ghost.unwrap_or_default(),
-                        candidate_layout: self.config.candidate_layout,
-                        ..EngineResponse::default()
-                    };
-                }
+        // Punctuation auto-commits the active candidate while composing in both full-width
+        // Chinese and half-width ASCII punctuation modes.
+        if is_composing && ch != 0 && PunctuationState::triggers_preedit_commit(ch) {
+            return self.commit_preedit_with_punctuation(idx, ch, now_epoch_secs);
+        }
+
+        // Smart Chinese full-width punctuation when idle.
+        if self.config.chinese_punctuation && ch != 0 && !is_composing {
+            let prev_ch = self.sessions[idx].context.last_char();
+            if let Some(mapped) = self.sessions[idx].punctuation.map_punctuation(ch, prev_ch) {
+                self.sessions[idx].record_emitted_text(mapped);
+                let next_ghost = self.compute_ghost_for_session(idx);
+                self.sessions[idx].ghost.suggestion.clone_from(&next_ghost);
+                return EngineResponse {
+                    handled: true,
+                    committed_text: mapped.to_string(),
+                    chinese_punctuation: self.config.chinese_punctuation,
+                    ghost_text: next_ghost.unwrap_or_default(),
+                    candidate_layout: self.config.candidate_layout,
+                    ..EngineResponse::default()
+                };
             }
         }
 
@@ -2447,9 +2433,9 @@ impl ChimeEngine {
             }
         }
 
-        // Period `.` when composing a pure Chinese phrase commits candidate #1 + `。`!
-        if self.config.chinese_punctuation
-            && ch == b'.'
+        // Period `.` when composing a pure Chinese phrase commits active candidate + `。` (or `.`
+        // in half-width punctuation mode)!
+        if ch == b'.'
             && !self.sessions[idx]
                 .composing
                 .keys
@@ -2462,18 +2448,44 @@ impl ChimeEngine {
                 .first()
                 .is_some_and(|c| c.kind != MatchKind::CodeSwitch)
         {
-            let sel = self.sessions[idx].composing.selected_global_idx;
-            let mut resp = self.commit_candidate_global(idx, sel, now_epoch_secs, true);
-            if !self.sessions[idx].composing.keys.is_empty() {
-                let tail = self.commit_candidate_global(idx, 0, now_epoch_secs, false);
-                resp.committed_text.push_str(&tail.committed_text);
-            }
-            resp.committed_text.push('。');
-            self.sessions[idx].record_emitted_text("。");
-            return Some(resp);
+            return Some(self.commit_preedit_with_punctuation(idx, b'.', now_epoch_secs));
         }
 
         None
+    }
+
+    /// Commits the active composing candidate (flushing any remaining partial tail), appends
+    /// either the mapped Chinese full-width punctuation or the literal ASCII punctuation byte,
+    /// and refreshes ghost state.
+    fn commit_preedit_with_punctuation(
+        &mut self,
+        idx: usize,
+        ch: u8,
+        now_epoch_secs: u64,
+    ) -> EngineResponse {
+        let pick = self.sessions[idx].composing.selected_global_idx;
+        let mut resp = self.commit_candidate_global(idx, pick, now_epoch_secs, true);
+        // If partial commit left remaining chars, flush top-1 of remainder too.
+        if !self.sessions[idx].composing.keys.is_empty() {
+            let tail = self.commit_candidate_global(idx, 0, now_epoch_secs, false);
+            resp.committed_text.push_str(&tail.committed_text);
+        }
+        let mut ascii_buf = [0u8; 4];
+        let punct: Option<&str> = if self.config.chinese_punctuation {
+            let prev_ch = self.sessions[idx].context.last_char();
+            self.sessions[idx].punctuation.map_punctuation(ch, prev_ch)
+        } else {
+            Some(char::from(ch).encode_utf8(&mut ascii_buf))
+        };
+        if let Some(mapped) = punct {
+            resp.committed_text.push_str(mapped);
+            self.sessions[idx].record_emitted_text(mapped);
+            self.sessions[idx].ghost.suggestion = self.compute_ghost_for_session(idx);
+            resp.ghost_text = self.sessions[idx].ghost.text_or_empty();
+        }
+        resp.preedit_text.clear();
+        resp.candidates.clear();
+        resp
     }
 
     #[cfg(feature = "neural-mlx")]
