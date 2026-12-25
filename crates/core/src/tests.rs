@@ -146,6 +146,100 @@ fn test_paging_keys_auto_expand_grid_in_horizontal_layout_only() {
 }
 
 #[test]
+fn test_halfwidth_punctuation_commits_active_candidate_while_composing() {
+    let mut engine = ChimeEngine::default();
+    let mut cfg = engine.config().clone();
+    cfg.chinese_punctuation = false;
+    cfg.comma_period_paging = false;
+    engine
+        .update_config(cfg.clone())
+        .unwrap_or_else(|_| std::process::abort());
+    let sid = engine.create_session("com.mitchellh.ghostty");
+
+    // 1. Happy path: composing `nihao` followed by `,`, `?`, `!`, `;`, or `.` commits candidate +
+    //    ASCII punctuation and clears preedit and candidates.
+    for (punct, expected_ch) in [
+        (b',', ','),
+        (b'?', '?'),
+        (b'!', '!'),
+        (b';', ';'),
+        (b'.', '.'),
+    ] {
+        engine.reset_session(sid);
+        for b in *b"nihao" {
+            let _ = engine.process_key(sid, key(b, 0), 100);
+        }
+        let resp = engine.process_key(sid, key(punct, 0), 100);
+        assert!(resp.handled, "expected {expected_ch} to commit preedit");
+        assert_eq!(resp.committed_text, format!("你好{expected_ch}"));
+        assert_eq!(resp.preedit_text, "");
+        assert!(resp.candidates.is_empty());
+    }
+
+    // 2. Mid-flight navigation: moving selection to candidate #2 with Right Arrow (`0x7C`) and
+    //    typing `,` commits the selected candidate + `,`.
+    engine.reset_session(sid);
+    let mut last = EngineResponse::default();
+    for b in *b"nihao" {
+        last = engine.process_key(sid, key(b, 0), 100);
+    }
+    assert!(last.candidates.len() >= 2);
+    let second = last.candidates[1].text.clone();
+    let moved = engine.process_key(sid, key(0, 0x7C), 100);
+    assert_eq!(moved.highlighted_index, 1);
+    let committed = engine.process_key(sid, key(b',', 0), 100);
+    assert!(committed.handled);
+    assert_eq!(committed.committed_text, format!("{second},"));
+    assert_eq!(committed.preedit_text, "");
+    assert!(committed.candidates.is_empty());
+
+    // 3. Boundary counter-example: version/digit tokens (`v0` + `.`) keep composing on `.`.
+    engine.reset_session(sid);
+    for b in *b"v0" {
+        let _ = engine.process_key(sid, key(b, 0), 100);
+    }
+    let dot = engine.process_key(sid, key(b'.', 0), 100);
+    assert_eq!(dot.committed_text, "");
+    assert_eq!(dot.preedit_text, "v0.");
+
+    // 4. Boundary counter-example: navigating to a `CodeSwitch` candidate via Tab (`0x30`) keeps
+    //    composing on `.` even when candidate #1 is Chinese.
+    engine.reset_session(sid);
+    for b in *b"shaung" {
+        let _ = engine.process_key(sid, key(b, 0), 100);
+    }
+    let rolled = engine.process_key(sid, key(0, 0x30), 100);
+    assert_eq!(rolled.candidates[rolled.highlighted_index].text, "shaung");
+    assert_eq!(
+        rolled.candidates[rolled.highlighted_index].kind,
+        MatchKind::CodeSwitch
+    );
+    let cs_dot = engine.process_key(sid, key(b'.', 0), 100);
+    assert_eq!(cs_dot.committed_text, "");
+    assert_eq!(cs_dot.preedit_text, "shaung.");
+
+    // 5. Boundary counter-example: when idle in half-width mode, `,` and `.` pass through.
+    engine.reset_session(sid);
+    for punct in [b',', b'.'] {
+        let idle = engine.process_key(sid, key(punct, 0), 100);
+        assert!(!idle.handled);
+        assert_eq!(idle.committed_text, "");
+    }
+
+    // 6. Scheme coverage: in Microsoft Shuangpin, `;` continues composing `ling` (`l` + `;`).
+    let mut ms_cfg = cfg;
+    ms_cfg.scheme = ShuangpinScheme::Microsoft;
+    engine
+        .update_config(ms_cfg)
+        .unwrap_or_else(|_| std::process::abort());
+    engine.reset_session(sid);
+    let _ = engine.process_key(sid, key(b'l', 0), 100);
+    let ms_semi = engine.process_key(sid, key(b';', 0), 100);
+    assert_eq!(ms_semi.committed_text, "");
+    assert!(!ms_semi.preedit_text.is_empty());
+}
+
+#[test]
 fn test_corner_quotes_respect_punctuation_and_english_modes() {
     let mut engine = ChimeEngine::default();
     let sid = engine.create_session("md.obsidian");
