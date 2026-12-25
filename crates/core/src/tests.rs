@@ -202,7 +202,23 @@ fn test_halfwidth_punctuation_commits_active_candidate_while_composing() {
     assert_eq!(dot.committed_text, "");
     assert_eq!(dot.preedit_text, "v0.");
 
-    // 4. Boundary counter-example: when idle in half-width mode, `,` and `.` pass through.
+    // 4. Boundary counter-example: navigating to a `CodeSwitch` candidate via Tab (`0x30`) keeps
+    //    composing on `.` even when candidate #1 is Chinese.
+    engine.reset_session(sid);
+    for b in *b"shaung" {
+        let _ = engine.process_key(sid, key(b, 0), 100);
+    }
+    let rolled = engine.process_key(sid, key(0, 0x30), 100);
+    assert_eq!(rolled.candidates[rolled.highlighted_index].text, "shaung");
+    assert_eq!(
+        rolled.candidates[rolled.highlighted_index].kind,
+        MatchKind::CodeSwitch
+    );
+    let cs_dot = engine.process_key(sid, key(b'.', 0), 100);
+    assert_eq!(cs_dot.committed_text, "");
+    assert_eq!(cs_dot.preedit_text, "shaung.");
+
+    // 5. Boundary counter-example: when idle in half-width mode, `,` and `.` pass through.
     engine.reset_session(sid);
     for punct in [b',', b'.'] {
         let idle = engine.process_key(sid, key(punct, 0), 100);
@@ -210,7 +226,7 @@ fn test_halfwidth_punctuation_commits_active_candidate_while_composing() {
         assert_eq!(idle.committed_text, "");
     }
 
-    // 5. Scheme coverage: in Microsoft Shuangpin, `;` continues composing `ling` (`l` + `;`).
+    // 6. Scheme coverage: in Microsoft Shuangpin, `;` continues composing `ling` (`l` + `;`).
     let mut ms_cfg = cfg;
     ms_cfg.scheme = ShuangpinScheme::Microsoft;
     engine

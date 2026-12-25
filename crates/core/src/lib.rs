@@ -2435,6 +2435,7 @@ impl ChimeEngine {
 
         // Period `.` when composing a pure Chinese phrase commits active candidate + `。` (or `.`
         // in half-width punctuation mode)!
+        let selected_idx = self.sessions[idx].composing.selected_global_idx;
         if ch == b'.'
             && !self.sessions[idx]
                 .composing
@@ -2445,7 +2446,7 @@ impl ChimeEngine {
             && self.sessions[idx]
                 .composing
                 .all_candidates
-                .first()
+                .get(selected_idx)
                 .is_some_and(|c| c.kind != MatchKind::CodeSwitch)
         {
             return Some(self.commit_preedit_with_punctuation(idx, b'.', now_epoch_secs));
