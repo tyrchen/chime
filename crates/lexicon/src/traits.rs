@@ -4,7 +4,7 @@
 
 use chime_phonetics::{ShuangpinScheme, SyllableId};
 
-use crate::{Lexicon, PersonalCandidateAuthority, UserStore, WordEntry};
+use crate::{Lexicon, PersonalCandidateAuthority, PersonalRerankerWeights, UserStore, WordEntry};
 
 /// Read-only lookup contract over layered static `.imedict` packs and dynamic overlay entries.
 ///
@@ -99,6 +99,12 @@ pub trait HabitMemoryPort {
 
     /// Returns the observed commit count for `surface` inside `app_bundle_id`.
     fn app_affinity_count(&self, app_bundle_id: &str, surface: &str) -> u32;
+
+    /// Returns the dynamic user bigram transition bonus for `(prev_surface -> next_surface)`.
+    fn bigram_boost(&self, prev_surface: &str, next_surface: &str) -> f32;
+
+    /// Returns the active L2-anchored personal keyboard reranker weights (`clade:RFC-121`).
+    fn personal_reranker(&self) -> &PersonalRerankerWeights;
 }
 
 impl HabitMemoryPort for UserStore {
@@ -140,5 +146,15 @@ impl HabitMemoryPort for UserStore {
     #[inline]
     fn app_affinity_count(&self, app_bundle_id: &str, surface: &str) -> u32 {
         Self::app_affinity_count(self, app_bundle_id, surface)
+    }
+
+    #[inline]
+    fn bigram_boost(&self, prev_surface: &str, next_surface: &str) -> f32 {
+        Self::bigram_boost(self, prev_surface, next_surface)
+    }
+
+    #[inline]
+    fn personal_reranker(&self) -> &PersonalRerankerWeights {
+        Self::personal_reranker(self)
     }
 }

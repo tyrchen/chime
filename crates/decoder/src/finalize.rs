@@ -1,0 +1,818 @@
+//! Terminal beam candidate materialization, custom-phrase & completion injection, pronoun
+//! symmetry, personal reranker head & `NeuralReranker` rescoring, and homophone expansion.
+
+use std::collections::HashMap;
+
+use chime_lexicon::{HabitMemoryPort, Lexicon};
+use chime_phonetics::{ShuangpinScheme, SyllableId, expand_shuangpin_pair_with_fuzzy};
+use smallvec::SmallVec;
+
+use crate::{
+    BeamState, Candidate, DecodeContext, LatticeDecoder, LatticeEdge, MatchKind,
+    linguistics::{
+        apply_unmarked_pronoun_symmetry, cross_boundary_compound_chars,
+        expand_fuzzy_prefix_queries, extract_context_anchors, extract_greedy_syllables,
+        extract_greedy_syllables_with_fuzzy, has_explicit_feminine_antecedent,
+        has_feminine_or_neuter_cue, matches_expected_clause_prefix,
+        promote_or_synthesize_pronoun_twin,
+    },
+};
+
+impl LatticeDecoder {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn finalize_candidates<H: HabitMemoryPort + ?Sized>(
+        &self,
+        raw_input: &str,
+        terminal_beams: &[BeamState],
+        leading_edges: &[LatticeEdge],
+        lexicon: &Lexicon,
+        user_store: &H,
+        ctx: &DecodeContext<'_>,
+    ) -> Vec<Candidate> {
+        let n = raw_input.len();
+        let lower_all = raw_input.to_ascii_lowercase();
+        let single_exact_syl = if ctx.scheme == ShuangpinScheme::Full && !raw_input.contains('\'') {
+            ctx.fuzzy.lookup_exact(&lower_all)
+        } else {
+            None
+        };
+        let shuangpin_single_syls: SmallVec<[SyllableId; 6]> = if ctx.scheme
+            != ShuangpinScheme::Full
+            && lower_all.len() == 2
+            && !raw_input.contains('\'')
+        {
+            let b = lower_all.as_bytes();
+            expand_shuangpin_pair_with_fuzzy(ctx.scheme, b[0], b[1], &ctx.fuzzy)
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect()
+        } else {
+            SmallVec::new()
+        };
+        let is_single_syllable_input =
+            single_exact_syl.is_some() || !shuangpin_single_syls.is_empty();
+
+        let best_single_exact_score = if is_single_syllable_input {
+            terminal_beams
+                .iter()
+                .filter(|st| {
+                    !st.last_is_english
+                        && st.kind == MatchKind::Exact
+                        && st.text.chars().count() == 1
+                })
+                .map(|st| st.score)
+                .fold(f32::NEG_INFINITY, f32::max)
+        } else {
+            f32::NEG_INFINITY
+        };
+        let mut exact_single_rank = 0usize;
+
+        let has_left_ctx = !ctx.left_context.trim().is_empty();
+        let cross_boundary_map = if has_left_ctx {
+            let lead_syl = single_exact_syl.or_else(|| {
+                leading_edges
+                    .iter()
+                    .find(|e| {
+                        !e.is_english
+                            && e.surface.chars().count() == 1
+                            && e.kind == MatchKind::Exact
+                            && e.end <= lower_all.len()
+                    })
+                    .and_then(|e| ctx.fuzzy.lookup_exact(&lower_all[..e.end]))
+            });
+            lead_syl
+                .map_or_default(|syl| cross_boundary_compound_chars(ctx.left_context, syl, lexicon))
+        } else {
+            HashMap::new()
+        };
+
+        let mut full_candidates: Vec<Candidate> = terminal_beams
+            .iter()
+            .filter(|st| {
+                // Never split a valid single syllable (`gen`) into multi-char vowel fragments
+                // (`g + en = 个嗯`) when no apostrophe `'` was typed!
+                !(is_single_syllable_input && !st.last_is_english && st.text.chars().count() > 1)
+            })
+            .map(|st| {
+                // Single-syllable inputs and single-edge full-span words (`st.edge_count <= 1`,
+                // e.g. `nihao` -> `你好`) already received their safely clamped `user_bonus`
+                // (`[-1.5, 2.2]`) on the lattice edge. Never apply `score_boost` a second time
+                // here — double-applying an unclamped negative penalty caused a single rejection
+                // to banish the rejected word out of all candidate pages (GitHub #49).
+                // Multi-edge composed paths (`st.edge_count >= 2`) only receive a bounded delta.
+                let user_delta = if st.text.chars().count() == 1
+                    || is_single_syllable_input
+                    || st.edge_count <= 1
+                {
+                    0.0
+                } else {
+                    user_store
+                        .score_boost(raw_input, &st.text, ctx.app_bundle_id, ctx.now_epoch_secs)
+                        .clamp(-1.25, 2.20)
+                };
+                // Demote rare single characters (`哏`, `艮`, `揯`) below top everyday 2-character
+                // words (`根据`, `根本`) ONLY when `left_context` is empty! With surrounding
+                // context (`玉` + `gui`), all homophone single characters must enter Stage-2 on
+                // equal footing so contextual cohesion (`玉` + `桂`) is never pre-handicapped!
+                let is_exact_single = is_single_syllable_input
+                    && !st.last_is_english
+                    && st.kind == MatchKind::Exact
+                    && st.text.chars().count() == 1;
+                if is_exact_single {
+                    exact_single_rank += 1;
+                }
+                let rare_single_pen = if !has_left_ctx
+                    && is_exact_single
+                    && exact_single_rank > 2
+                    && st.score < -4.35_f32.min(best_single_exact_score - 0.15)
+                {
+                    -3.20
+                } else {
+                    0.0
+                };
+                let cb_bonus = if is_exact_single {
+                    cross_boundary_map.get(&st.text).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                Candidate {
+                    text: st.text.clone(),
+                    score: st.score + user_delta + rare_single_pen + cb_bonus,
+                    kind: st.kind,
+                    consumed_bytes: n,
+                }
+            })
+            .collect();
+
+        // First-principles canonical-exact dominance in Stage-1 Frame-0: when the user typed
+        // 100% canonical exact Pinyin (`yuyicuowu`) and at least one exact Chinese decomposition
+        // exists (`语义错误`), never let a static `.imepack` single-edge `TypoCorrected` guess
+        // (`羽衣催舞` via `cuo -> cui`) steal Slot #1 in Frame-0 before Route A (`BI-12L`) scores
+        // the true joint semantic likelihood.
+        let full_is_canonical_pinyin =
+            ctx.scheme == ShuangpinScheme::Full && chime_phonetics::can_segment_exact(&lower_all);
+        if full_is_canonical_pinyin
+            && n >= 4
+            && let Some(best_exact_score) = full_candidates
+                .iter()
+                .filter(|c| c.kind == MatchKind::Exact)
+                .map(|c| c.score)
+                .reduce(f32::max)
+        {
+            for cand in &mut full_candidates {
+                if cand.kind == MatchKind::TypoCorrected && cand.score >= best_exact_score {
+                    cand.score = best_exact_score - 0.50;
+                }
+            }
+        }
+        let is_oov_fragmented = if !is_single_syllable_input && n >= 4 {
+            terminal_beams
+                .iter()
+                .find(|st| !st.last_is_english)
+                .is_some_and(|top| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let char_cnt = top.text.chars().count().max(1) as f32;
+                    let avg_score = top.score / char_cnt;
+                    (top.edge_count >= 2
+                        && !top.has_bigram_link
+                        && (top.max_word_chars <= 1 || avg_score < -3.35))
+                        || (full_is_canonical_pinyin && top.kind == MatchKind::TypoCorrected)
+                        || (full_is_canonical_pinyin && char_cnt <= 2.0 && top.score < -5.80)
+                })
+        } else {
+            false
+        };
+
+        // Include custom user-coined full phrases from L1 Cedar trie! Every commit is indexed
+        // there under its reading, so for a lone initial that would replay raw-letter commits and
+        // earlier picks as `Exact` candidates, outranking the lexicon (and surviving the
+        // `single_letter_shortcuts` switch being turned off). Lone initials are ranked through
+        // the habit boost on their `Abbreviation` edges instead.
+        let folded_custom_key = chime_phonetics::fold_oov_apostrophes(&lower_all, ctx.scheme);
+        let (custom_lookup_key, custom_phrases): (&str, &[(String, f32)]) =
+            if ctx.is_lone_initial(&lower_all) {
+                (lower_all.as_str(), &[])
+            } else {
+                let direct = user_store.lookup_custom_phrases(&lower_all);
+                if direct.is_empty()
+                    && let Some(ref folded) = folded_custom_key
+                {
+                    (
+                        folded.as_str(),
+                        user_store.lookup_custom_phrases(folded.as_str()),
+                    )
+                } else {
+                    (lower_all.as_str(), direct)
+                }
+            };
+        for (surf, weight) in custom_phrases {
+            if is_single_syllable_input && surf.chars().count() > 1 {
+                continue;
+            }
+            if !full_candidates.iter().any(|c| c.text == *surf) {
+                let boost = user_store
+                    .score_boost(
+                        custom_lookup_key,
+                        surf,
+                        ctx.app_bundle_id,
+                        ctx.now_epoch_secs,
+                    )
+                    .clamp(0.0, 2.5);
+                full_candidates.push(Candidate {
+                    text: surf.clone(),
+                    score: -2.0 + (1.0 + weight).ln() + boost * 0.45,
+                    kind: MatchKind::Exact,
+                    consumed_bytes: n,
+                });
+            }
+        }
+
+        // On single-syllable inputs (`gen`), populate high-utility 2-syllable everyday words
+        // (`根据`, `根本`) into slots #4/#5 instead of cold Unihan single characters!
+        if let Some(syl_id) = single_exact_syl {
+            for phrase in lexicon.complete_2syl_from_single(syl_id, 3) {
+                if !full_candidates.iter().any(|c| c.text == phrase.surface) {
+                    let bg = if ctx.left_context.is_empty() {
+                        0.0
+                    } else {
+                        let (_, prev_w) = extract_context_anchors(ctx.left_context);
+                        lexicon.bigram_bonus(&prev_w, &phrase.surface) * 0.5
+                    };
+                    full_candidates.push(Candidate {
+                        text: phrase.surface,
+                        score: phrase.log_prob - 1.25 + bg,
+                        kind: MatchKind::Completion,
+                        consumed_bytes: n,
+                    });
+                }
+            }
+        }
+
+        // Append curated English/tech prefix completions (`chatg` -> `ChatGPT`, `kubern` ->
+        // `Kubernetes`), ignoring low-prior `/usr/share/dict/words` entries (`mingelen`) so valid
+        // Mandarin words (`minge` -> `名额`) are never displaced!
+        if lower_all.len() >= 4 {
+            for comp in lexicon.complete_english_prefix(&lower_all, 4) {
+                if (comp.is_tech_term || comp.log_prob > -4.5)
+                    && !full_candidates.iter().any(|c| c.text == comp.surface)
+                {
+                    full_candidates.push(Candidate {
+                        text: comp.surface,
+                        score: comp.log_prob - 0.8,
+                        kind: MatchKind::Completion,
+                        consumed_bytes: n,
+                    });
+                }
+            }
+        }
+
+        // Append classical poetry, tongue-twister, idiom & proverb prefix completions
+        // (`tianshengwocai` -> `天生我材必有用`, `babaibiaobing` -> `八百标兵奔北坡`) ONLY when 4+
+        // syllables are typed — kept strictly as `MatchKind::Completion` for Tab-only triggering
+        // (never promoted into numbered candidate bar slots, and never matching 3-syllable everyday
+        // phrases like `wozhengchang` into obscure opera lines).
+        if let Some(exact_syls) =
+            extract_greedy_syllables_with_fuzzy(&lower_all, ctx.scheme, &ctx.fuzzy)
+            && exact_syls.len() >= 4
+        {
+            for (q_syls, fz_pen) in expand_fuzzy_prefix_queries(&exact_syls, &ctx.fuzzy) {
+                for verse in lexicon.complete_pinyin_prefix(&q_syls, 6) {
+                    if !full_candidates.iter().any(|c| c.text == verse.surface) {
+                        #[allow(clippy::cast_precision_loss)]
+                        let comp_score = verse.log_prob
+                            + ((q_syls.len().saturating_sub(2)) as f32) * 0.75
+                            - fz_pen;
+                        full_candidates.push(Candidate {
+                            text: verse.surface,
+                            score: comp_score,
+                            kind: MatchKind::Completion,
+                            consumed_bytes: n,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Context-guided next-verse continuation promotion
+        // (`君不见黄河之水天上来，奔流到海不复回。` + `junbujian` -> `#1 君不见高堂明镜悲白发`) AND
+        // anti-repeat penalty against repeating an already-typed 5+ character verse verbatim!
+        if !ctx.left_context.is_empty() && !is_single_syllable_input {
+            if let Some(next_raw) = lexicon.next_clause_completion(ctx.left_context) {
+                let clean_next = next_raw.trim_start_matches(|c: char| {
+                    matches!(
+                        c,
+                        '，' | '。' | '！' | '？' | '；' | '：' | ',' | '.' | '!' | '?' | ';'
+                    )
+                });
+                if !clean_next.is_empty()
+                    && matches_expected_clause_prefix(&lower_all, clean_next, ctx)
+                {
+                    if let Some(existing) =
+                        full_candidates.iter_mut().find(|c| c.text == clean_next)
+                    {
+                        existing.score += 7.5;
+                    } else {
+                        full_candidates.push(Candidate {
+                            text: clean_next.to_string(),
+                            score: 4.5,
+                            kind: MatchKind::Completion,
+                            consumed_bytes: n,
+                        });
+                    }
+                }
+            }
+
+            for cand in &mut full_candidates {
+                if cand.text.chars().count() >= 5 && ctx.left_context.contains(&cand.text) {
+                    cand.score -= 5.5;
+                }
+            }
+        }
+
+        full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        full_candidates.truncate(36);
+
+        // Soft 1-bit nasal-fuzzy noisy-channel fallback (`in<->ing`, `en<->eng`): when standard
+        // Pinyin (fuzzy OFF) yields only low per-syllable exact likelihood (`< -3.05` nats/syl),
+        // probe single-syllable nasal slips with a fixed channel penalty (`-1.85`) so normal exact
+        // words pay zero latency and are never hijacked.
+        if ctx.scheme == ShuangpinScheme::Full
+            && !ctx.fuzzy.in_ing
+            && !ctx.fuzzy.en_eng
+            && !is_single_syllable_input
+            && (5..=18).contains(&lower_all.len())
+            && lower_all.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            let best_exact_score = full_candidates
+                .iter()
+                .find(|c| c.kind == MatchKind::Exact)
+                .map_or(f32::NEG_INFINITY, |c| c.score);
+            if let Some(exact_syls) = extract_greedy_syllables(&lower_all, ShuangpinScheme::Full)
+                && (2..=6).contains(&exact_syls.len())
+            {
+                #[allow(clippy::cast_precision_loss)]
+                let per_syl_lp = best_exact_score / (exact_syls.len() as f32);
+                if per_syl_lp < -3.05 {
+                    let mut soft_fuzzy = ctx.fuzzy;
+                    soft_fuzzy.in_ing = true;
+                    soft_fuzzy.en_eng = true;
+                    let soft_ctx = DecodeContext {
+                        fuzzy: soft_fuzzy,
+                        ..*ctx
+                    };
+                    let mut rescued: Vec<Candidate> = Vec::new();
+                    for (alt_syls, fz_pen) in
+                        expand_fuzzy_prefix_queries(&exact_syls, &soft_ctx.fuzzy)
+                    {
+                        if alt_syls == exact_syls {
+                            continue;
+                        }
+                        for entry in lexicon.lookup_exact(&alt_syls) {
+                            let s = entry.log_prob - 1.85 - fz_pen;
+                            if !full_candidates.iter().any(|c| c.text == entry.surface)
+                                && !rescued.iter().any(|c| c.text == entry.surface)
+                            {
+                                rescued.push(Candidate {
+                                    text: entry.surface.clone(),
+                                    score: s,
+                                    kind: MatchKind::TypoCorrected,
+                                    consumed_bytes: n,
+                                });
+                            }
+                        }
+                        if (3..=5).contains(&alt_syls.len()) {
+                            for mid in 1..alt_syls.len() {
+                                let left_hits = lexicon.lookup_exact(&alt_syls[..mid]);
+                                let right_hits = lexicon.lookup_exact(&alt_syls[mid..]);
+                                if let (Some(l), Some(r)) = (left_hits.first(), right_hits.first())
+                                {
+                                    let combined = format!("{}{}", l.surface, r.surface);
+                                    let s = l.log_prob + r.log_prob - 2.35 - fz_pen;
+                                    if !full_candidates.iter().any(|c| c.text == combined)
+                                        && !rescued.iter().any(|c| c.text == combined)
+                                    {
+                                        rescued.push(Candidate {
+                                            text: combined,
+                                            score: s,
+                                            kind: MatchKind::TypoCorrected,
+                                            consumed_bytes: n,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !rescued.is_empty() {
+                        full_candidates.extend(rescued);
+                        full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+                        full_candidates.truncate(36);
+                    }
+                }
+            }
+        }
+
+        let has_final_reranker = self
+            .reranker
+            .as_ref()
+            .is_some_and(|r| r.supports_final_rerank());
+        let contextual_single_syl = is_single_syllable_input && has_left_ctx;
+        if let Some(reranker) = &self.reranker
+            && (has_final_reranker || contextual_single_syl)
+        {
+            let best_non_comp = full_candidates
+                .iter()
+                .find(|c| c.kind != MatchKind::Completion)
+                .map_or(f32::NEG_INFINITY, |c| c.score);
+            let score_margin = if contextual_single_syl { 8.5 } else { 6.8 };
+            let batch_cap = if contextual_single_syl { 20 } else { 22 };
+            let mut scored_indices: Vec<usize> = full_candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    (contextual_single_syl || c.kind != MatchKind::Completion)
+                        && c.score >= best_non_comp - score_margin
+                })
+                .map(|(i, _)| i)
+                .take(batch_cap)
+                .collect();
+            if scored_indices.len() >= 2 {
+                let env_before = scored_indices
+                    .iter()
+                    .map(|&i| full_candidates[i].score)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let batch: Vec<Candidate> = scored_indices
+                    .iter()
+                    .map(|&i| full_candidates[i].clone())
+                    .collect();
+                let bonuses = if contextual_single_syl {
+                    reranker.score_contextual_open_batch(
+                        ctx.left_context,
+                        ctx.app_bundle_id,
+                        &batch,
+                    )
+                } else {
+                    reranker.score_batch(ctx.left_context, ctx.app_bundle_id, &batch)
+                };
+                let min_bonus = bonuses.iter().copied().fold(0.0_f32, f32::min);
+                let mut scored_mask = vec![false; full_candidates.len()];
+                let mut env_after = f32::NEG_INFINITY;
+                for (&idx, &bonus) in scored_indices.iter().zip(bonuses.iter()) {
+                    full_candidates[idx].score += bonus;
+                    env_after = env_after.max(full_candidates[idx].score);
+                    scored_mask[idx] = true;
+                }
+                let unscored_shift = (min_bonus - 0.40).min(-0.40);
+                for (idx, cand) in full_candidates.iter_mut().enumerate() {
+                    if !scored_mask[idx]
+                        && (contextual_single_syl || cand.kind != MatchKind::Completion)
+                    {
+                        cand.score += unscored_shift;
+                    }
+                }
+                // Envelope-preserving calibration: keep exact pairwise differences among all
+                // scored candidates while anchoring their maximum score to `env_before`.
+                let drift = env_after - env_before;
+                if drift.is_finite() {
+                    for cand in &mut full_candidates {
+                        if contextual_single_syl || cand.kind != MatchKind::Completion {
+                            cand.score -= drift;
+                        }
+                    }
+                }
+                scored_indices.clear();
+                full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+            }
+        }
+
+        if has_explicit_feminine_antecedent(ctx.left_context) {
+            promote_or_synthesize_pronoun_twin(&mut full_candidates, n, '他', '她', 0.35);
+        } else if (!has_left_ctx || !has_final_reranker)
+            && !has_feminine_or_neuter_cue(ctx.left_context)
+        {
+            // Only apply unmarked pronoun symmetry when there is no context or no contextual
+            // neural LM; when a neural LM has already scored `left_context`, let it resolve
+            // `他`/`她`/`它` across all antecedents without heuristic overrides.
+            apply_unmarked_pronoun_symmetry(&mut full_candidates, n);
+        }
+
+        // Slot-1 Exactness Invariant: `MatchKind::Completion` represents untyped future syllables
+        // for `Tab` auto-completion, never usurping Slot #1 (`Space` key) when a full-span match
+        // for the actually typed syllables exists (unless explicitly promoted by left-context
+        // couplet continuation `score > 2.0`)!
+        if let Some((top_full, top_kind)) = full_candidates
+            .iter()
+            .find(|c| c.kind != MatchKind::Completion)
+            .map(|c| (c.score, c.kind))
+        {
+            let mut clamped_comp = false;
+            for cand in &mut full_candidates {
+                let full_is_plausible =
+                    top_kind == MatchKind::Exact || top_full > cand.score - 2.20;
+                if full_is_plausible
+                    && cand.kind == MatchKind::Completion
+                    && cand.score < 2.0
+                    && cand.score >= top_full
+                {
+                    cand.score = top_full - 0.05;
+                    clamped_comp = true;
+                }
+            }
+            if clamped_comp {
+                full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+            }
+        }
+
+        // Apply lightweight L2-anchored personal keyboard reranker delta (`clade:RFC-121` §3.2
+        // Step 1, `< 50 KB`, bounded in `[-1.5, +1.5]` so global decoding stays rock-solid).
+        let personal_rr = user_store.personal_reranker();
+        if !personal_rr.is_empty() {
+            let mut rr_changed = false;
+            for cand in &mut full_candidates {
+                if cand.kind == MatchKind::Completion || cand.kind == MatchKind::Emoji {
+                    continue;
+                }
+                let has_habit = user_store.score_boost(
+                    &lower_all,
+                    &cand.text,
+                    ctx.app_bundle_id,
+                    ctx.now_epoch_secs,
+                ) > 0.05;
+                let has_app = !ctx.app_bundle_id.is_empty()
+                    && user_store.score_boost(&lower_all, &cand.text, ctx.app_bundle_id, 0)
+                        > user_store.score_boost(&lower_all, &cand.text, "", 0) + 0.01;
+                let feats = chime_lexicon::compute_surface_features(
+                    &cand.text,
+                    cand.kind == MatchKind::Exact,
+                    cand.kind == MatchKind::Fuzzy,
+                    cand.kind == MatchKind::Abbreviation,
+                    cand.kind == MatchKind::TypoCorrected,
+                    cand.kind == MatchKind::CodeSwitch,
+                    has_habit,
+                    has_app,
+                );
+                let delta = personal_rr.score_candidate_delta(
+                    &lower_all,
+                    ctx.app_bundle_id,
+                    &cand.text,
+                    feats,
+                );
+                if delta.abs() > 1e-4 {
+                    cand.score += delta;
+                    rr_changed = true;
+                }
+            }
+            if rr_changed {
+                full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+            }
+        }
+
+        // Never promote `MatchKind::Completion` into the numbered candidate bar: untyped
+        // continuations/completions are strictly Tab-only (`ChimeEngine` separates them out of
+        // `all_candidates` into `tab_completion`) so Space / 1..9 only commit what the user typed.
+
+        // Cap leading full-span candidates by query length so long sentences never fill the entire
+        // visible 1x5 candidate bar with repetitive 10-character sentences:
+        // - OOV / fragmented queries -> 1 full guess, then prefix words + single chars.
+        // - Long sentences (`>= 5` chars) -> 1 best full sentence (or 2 when a `Tab` Completion is
+        //   promoted to Slot #2), then Slots #2..#5 immediately offer word-by-word prefix
+        //   candidates (`今天下午`, `今天`, `今`...) for effortless step-by-step selection!
+        // - 4-char phrases -> top 2 full phrases, then prefix 2-char words in Slots #3..#5.
+        // - Short 2-3 char words -> up to 6 full homophones.
+        let mut overflow_full: Vec<Candidate> = Vec::new();
+        let top_full_chars = full_candidates
+            .first()
+            .map_or(0, |c| c.text.chars().count());
+        if !is_single_syllable_input {
+            let has_user_coined = !custom_phrases.is_empty();
+            let has_slot2_completion = full_candidates
+                .get(1)
+                .is_some_and(|c| c.kind == MatchKind::Completion);
+            let keep_full = if is_oov_fragmented && !has_user_coined {
+                1
+            } else if top_full_chars >= 5 {
+                if has_slot2_completion { 2 } else { 1 }
+            } else if top_full_chars == 4 {
+                2
+            } else {
+                6
+            };
+            if full_candidates.len() > keep_full {
+                overflow_full = full_candidates.split_off(keep_full);
+                // When Stage-2 runs asynchronously in `ChimeEngine` (`!has_final_reranker`),
+                // keep up to 20 overflow full-span candidates so async neural reranking evaluates
+                // the exact same top-22 pool as synchronous `LatticeDecoder` before re-capping.
+                let overflow_cap = if has_final_reranker { 6 } else { 20 };
+                overflow_full.truncate(overflow_cap);
+            }
+        }
+
+        // 1) Append multi-character partial prefix word candidates (`consumed_bytes < n`, `chars >=
+        //    2`) for step-by-step phrase composition, requiring a valid Pinyin remainder so
+        //    dead-end splits (`yugu` + `igou`) never appear!
+        let mut multi_prefix_edges: Vec<&LatticeEdge> = leading_edges
+            .iter()
+            .filter(|e| {
+                e.end < n
+                    && !e.is_english
+                    && e.surface.chars().count() >= 2
+                    && (!full_is_canonical_pinyin
+                        || chime_phonetics::can_segment_exact(&lower_all[e.end..]))
+                    && (!is_oov_fragmented || e.score >= -5.35)
+            })
+            .collect();
+        multi_prefix_edges
+            .sort_by(|a, b| b.end.cmp(&a.end).then_with(|| b.score.total_cmp(&a.score)));
+
+        let prefix_cap = if is_oov_fragmented { 3 } else { 8 };
+        for pe in multi_prefix_edges.into_iter().take(prefix_cap) {
+            if !full_candidates.iter().any(|c| c.text == pe.surface) {
+                full_candidates.push(Candidate {
+                    text: pe.surface.clone(),
+                    score: pe.score - 6.0,
+                    kind: pe.kind,
+                    consumed_bytes: pe.end,
+                });
+            }
+        }
+
+        // 2) Always append rich single-character candidates (`chars == 1`, up to 35 chars) for the
+        // leading syllable (also verifying a valid Pinyin remainder so `gu` + `igou` is excluded!).
+        let mut single_char_cands: Vec<Candidate> = leading_edges
+            .iter()
+            .filter(|e| {
+                !e.is_english
+                    && e.surface.chars().count() == 1
+                    && (!full_is_canonical_pinyin
+                        || e.end == n
+                        || chime_phonetics::can_segment_exact(&lower_all[e.end..]))
+            })
+            .map(|e| {
+                let cb = cross_boundary_map.get(&e.surface).copied().unwrap_or(0.0);
+                Candidate {
+                    text: e.surface.clone(),
+                    score: e.score + cb - 9.0,
+                    kind: e.kind,
+                    consumed_bytes: e.end,
+                }
+            })
+            .collect();
+        single_char_cands.sort_by(|a, b| {
+            let a_exact = u8::from(a.kind == MatchKind::Exact);
+            let b_exact = u8::from(b.kind == MatchKind::Exact);
+            b_exact
+                .cmp(&a_exact)
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
+
+        // When stepping through an OOV phrase with left context (`玉` + `guigou`), contextually
+        // rerank the top leading single-character candidates in open-prefix mode so `桂` rises
+        // immediately into the top slots instead of staying buried by static unigram frequency!
+        if is_oov_fragmented
+            && has_left_ctx
+            && single_char_cands.len() >= 2
+            && let Some(reranker) = &self.reranker
+        {
+            let top_k = single_char_cands.len().min(16);
+            let bonuses = reranker.score_contextual_open_batch(
+                ctx.left_context,
+                ctx.app_bundle_id,
+                &single_char_cands[..top_k],
+            );
+            for (cand, bonus) in single_char_cands[..top_k].iter_mut().zip(bonuses) {
+                cand.score += bonus;
+            }
+            single_char_cands[..top_k].sort_by(|a, b| {
+                let a_exact = u8::from(a.kind == MatchKind::Exact);
+                let b_exact = u8::from(b.kind == MatchKind::Exact);
+                b_exact
+                    .cmp(&a_exact)
+                    .then_with(|| b.score.total_cmp(&a.score))
+            });
+        }
+
+        for sc in single_char_cands {
+            if !is_single_syllable_input && full_candidates.len() >= 180 {
+                break;
+            }
+            if !full_candidates.iter().any(|c| c.text == sc.text) {
+                full_candidates.push(sc);
+            }
+        }
+
+        // Complete single-character homophone tail: high-density Mandarin syllables (`yi`, `ji`,
+        // `shi`, `yan`, `yu`, `xian`, ...) contain 40-150 legitimate everyday & given-name
+        // characters (`妍`, `嫣`, `琰`, `闫`, `砚`, `檐`, `熠`, `懿`, ...). Append EVERY
+        // remaining exact single character from the mmap lexicon strictly below the top scored
+        // frontier so no character in `core.imedict` is ever cut off when paging or expanding the
+        // 5x5 grid!
+        let mut full_tail_syls: SmallVec<[(SyllableId, usize); 2]> = SmallVec::new();
+        if let Some(sid) = single_exact_syl {
+            full_tail_syls.push((sid, n));
+        } else if !shuangpin_single_syls.is_empty() {
+            for sid in &shuangpin_single_syls {
+                full_tail_syls.push((*sid, n));
+            }
+        } else if let Some(lead) = leading_edges.iter().find(|e| {
+            !e.is_english
+                && e.surface.chars().count() == 1
+                && e.kind == MatchKind::Exact
+                && e.end <= lower_all.len()
+                && (!full_is_canonical_pinyin
+                    || e.end == n
+                    || chime_phonetics::can_segment_exact(&lower_all[e.end..]))
+        }) {
+            if ctx.scheme == ShuangpinScheme::Full {
+                if let Some(sid) = ctx.fuzzy.lookup_exact(&lower_all[..lead.end]) {
+                    full_tail_syls.push((sid, lead.end));
+                }
+            } else if lead.end == 2 {
+                let b = lower_all.as_bytes();
+                for (sid, _, _) in
+                    expand_shuangpin_pair_with_fuzzy(ctx.scheme, b[0], b[1], &ctx.fuzzy)
+                {
+                    full_tail_syls.push((sid, 2));
+                }
+            }
+        }
+        if !full_tail_syls.is_empty() {
+            let mut seen: std::collections::HashSet<String> =
+                full_candidates.iter().map(|c| c.text.clone()).collect();
+            let tail_cap = if is_single_syllable_input {
+                usize::MAX
+            } else {
+                180
+            };
+            for &(sid, consumed) in &full_tail_syls {
+                // Tier 2: EVERY single character present in `core.imedict` / mounted `.imepack`
+                // layers in strict descending corpus frequency order (zero truncation on single
+                // syllables!).
+                let lex_limit = if is_single_syllable_input {
+                    usize::MAX
+                } else {
+                    256
+                };
+                for entry in lexicon.lookup_exact_with_limit(&[sid], lex_limit) {
+                    if full_candidates.len() >= tail_cap {
+                        break;
+                    }
+                    if entry.surface.chars().count() != 1 {
+                        continue;
+                    }
+                    if seen.insert(entry.surface.clone()) {
+                        let cb = cross_boundary_map
+                            .get(&entry.surface)
+                            .copied()
+                            .unwrap_or(0.0);
+                        full_candidates.push(Candidate {
+                            text: entry.surface,
+                            score: entry.log_prob + cb - 10.0,
+                            kind: MatchKind::Exact,
+                            consumed_bytes: consumed,
+                        });
+                    }
+                }
+            }
+            // Tier 3 (single-syllable exhaustive fallback): append any remaining Unicode CJK
+            // Unified Ideographs (`U+4E00..=U+9FFF`, e.g. `玙`, `晟`, `晗`, `煊`, `犇`, `骉`)
+            // strictly AFTER all corpus-ranked lexicon characters so common characters always
+            // lead while every single Chinese character can be paged through in order.
+            if is_single_syllable_input {
+                let mut rank_step = 0.0_f32;
+                for &(sid, consumed) in &full_tail_syls {
+                    for &ch in chime_phonetics::unicode_chars_for_syllable(sid) {
+                        let text = ch.to_string();
+                        if seen.insert(text.clone()) {
+                            rank_step += 0.001;
+                            full_candidates.push(Candidate {
+                                text,
+                                score: -24.0 - rank_step,
+                                kind: MatchKind::Exact,
+                                consumed_bytes: consumed,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        for extra in overflow_full {
+            if !full_candidates.iter().any(|c| c.text == extra.text) {
+                full_candidates.push(extra);
+            }
+        }
+
+        // Always keep raw input fallback so user is never trapped.
+        if !full_candidates.iter().any(|c| c.text == raw_input) {
+            #[allow(clippy::cast_precision_loss)]
+            let fallback_score = -15.0 - 2.5 * (n as f32);
+            full_candidates.push(Candidate {
+                text: raw_input.to_string(),
+                score: fallback_score,
+                kind: MatchKind::CodeSwitch,
+                consumed_bytes: n,
+            });
+        }
+
+        full_candidates
+    }
+}
