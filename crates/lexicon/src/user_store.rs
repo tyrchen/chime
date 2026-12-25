@@ -798,6 +798,12 @@ impl UserStore {
     /// Reverts an accidental auto-commit when the user immediately presses Backspace after Space,
     /// preventing mis-segmented Top-1 commits (`过成中`, `最和是`) from polluting `user_habits`!
     pub fn revert_commit(&mut self, reading: &str, surface: &str) {
+        self.revert_commit_for_app(reading, surface, "");
+    }
+
+    /// Full lifecycle-symmetric revert of a commit across `user_habits`, `custom_words`, and
+    /// `app_affinity` (both RAM caches and `SQLite` WAL), leaving zero ghost entries.
+    pub fn revert_commit_for_app(&mut self, reading: &str, surface: &str, app_bundle_id: &str) {
         if reading.is_empty() || surface.is_empty() {
             return;
         }
@@ -843,6 +849,40 @@ impl UserStore {
                     updated_weight,
                     i64::try_from(updated_count).unwrap_or(1)
                 ]);
+            }
+        }
+
+        if !app_bundle_id.is_empty() {
+            let mut remove_affinity = false;
+            let mut new_app_cnt = 0_u32;
+            if let Some(c) = self
+                .app_affinity
+                .get_mut(&(app_bundle_id, surface) as &dyn PairKeyRef)
+            {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    remove_affinity = true;
+                } else {
+                    new_app_cnt = *c;
+                }
+            }
+            if remove_affinity {
+                self.app_affinity
+                    .remove(&(app_bundle_id, surface) as &dyn PairKeyRef);
+                if let Some(conn) = &self.conn
+                    && let Ok(mut stmt) = conn.prepare_cached(
+                        "DELETE FROM app_affinity WHERE app_bundle_id = ?1 AND surface = ?2",
+                    )
+                {
+                    let _ = stmt.execute(params![app_bundle_id, surface]);
+                }
+            } else if new_app_cnt > 0
+                && let Some(conn) = &self.conn
+                && let Ok(mut stmt) = conn.prepare_cached(
+                    "UPDATE app_affinity SET count = ?3 WHERE app_bundle_id = ?1 AND surface = ?2",
+                )
+            {
+                let _ = stmt.execute(params![app_bundle_id, surface, new_app_cnt]);
             }
         }
     }
