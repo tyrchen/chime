@@ -264,6 +264,105 @@ fn eval_samples_loss(
     total_loss / (samples.len() as f32)
 }
 
+struct LoraGradScratch {
+    grad_a: Vec<Vec<f32>>,
+    grad_b: Vec<Vec<f32>>,
+    layer_z: Vec<Vec<f32>>,
+    delta: Vec<f32>,
+    h_adj: Vec<f32>,
+    g_h: Vec<f32>,
+}
+
+impl LoraGradScratch {
+    fn new(layers: &[LayerLoraState], hidden_size: usize) -> Self {
+        Self {
+            grad_a: layers.iter().map(|l| vec![0.0_f32; l.a.len()]).collect(),
+            grad_b: layers.iter().map(|l| vec![0.0_f32; l.b.len()]).collect(),
+            layer_z: layers.iter().map(|l| vec![0.0_f32; l.rank]).collect(),
+            delta: vec![0.0_f32; hidden_size],
+            h_adj: vec![0.0_f32; hidden_size],
+            g_h: vec![0.0_f32; hidden_size],
+        }
+    }
+
+    fn zero_grads(&mut self) {
+        for ga in &mut self.grad_a {
+            ga.fill(0.0);
+        }
+        for gb in &mut self.grad_b {
+            gb.fill(0.0);
+        }
+    }
+
+    fn accumulate_sample(
+        &mut self,
+        layers: &[LayerLoraState],
+        sample: &HiddenSupervisionSample,
+        hidden_size: usize,
+        inv_n: f32,
+    ) {
+        self.delta.fill(0.0);
+        for (li, layer) in layers.iter().enumerate() {
+            layer.forward_add(&sample.hidden, &mut self.delta, &mut self.layer_z[li]);
+        }
+        for i in 0..hidden_size {
+            self.h_adj[i] = sample.hidden[i] + self.delta[i];
+        }
+        let pos_logit = dot(&self.h_adj, &sample.pos_embed);
+        let mut max_l = pos_logit;
+        let mut neg_logits = Vec::with_capacity(sample.neg_embeds.len());
+        for neg in &sample.neg_embeds {
+            let l = dot(&self.h_adj, neg);
+            if l > max_l {
+                max_l = l;
+            }
+            neg_logits.push(l);
+        }
+        let pos_exp = (pos_logit - max_l).exp();
+        let neg_exps: Vec<f32> = neg_logits.iter().map(|&nl| (nl - max_l).exp()).collect();
+        let denom = pos_exp + neg_exps.iter().sum::<f32>();
+        let p_pos = pos_exp / denom;
+
+        // g_h = (p_pos - 1) * e_pos + sum_k p_k * e_neg_k
+        let coef_pos = (p_pos - 1.0) * inv_n;
+        for i in 0..hidden_size {
+            self.g_h[i] = coef_pos * sample.pos_embed[i];
+        }
+        for (neg, &ne) in sample.neg_embeds.iter().zip(neg_exps.iter()) {
+            let coef_neg = (ne / denom) * inv_n;
+            for i in 0..hidden_size {
+                self.g_h[i] += coef_neg * neg[i];
+            }
+        }
+
+        for (li, layer) in layers.iter().enumerate() {
+            layer.accumulate_grad(
+                &sample.hidden,
+                &self.g_h,
+                &self.layer_z[li],
+                &mut self.grad_a[li],
+                &mut self.grad_b[li],
+            );
+        }
+    }
+
+    fn global_norm_scale(&self, max_grad_norm: f32) -> f32 {
+        let mut grad_sq = 0.0_f32;
+        for ga in &self.grad_a {
+            grad_sq += ga.iter().map(|x| x * x).sum::<f32>();
+        }
+        for gb in &self.grad_b {
+            grad_sq += gb.iter().map(|x| x * x).sum::<f32>();
+        }
+        let grad_norm = grad_sq.sqrt();
+        if grad_norm > max_grad_norm && grad_norm > 0.0 {
+            max_grad_norm / grad_norm
+        } else {
+            1.0
+        }
+    }
+}
+
 /// Trains a top-`N`-layer `self_attn.o_proj` Micro-LoRA adapter from frozen hidden states and
 /// tied token embeddings, then serializes standard FP16 `.safetensors` weights to `out_path`.
 ///
@@ -271,7 +370,7 @@ fn eval_samples_loss(
 ///
 /// Returns [`MetalError`] if configuration is invalid, tensor serialization fails, or writing
 /// `out_path` fails.
-#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss)]
 pub fn train_bi12l_micro_lora_from_hidden(
     num_hidden_layers: usize,
     hidden_size: usize,
@@ -294,13 +393,7 @@ pub fn train_bi12l_micro_lora_from_hidden(
         .collect();
 
     let loss_before = eval_samples_loss(&layers, samples, hidden_size);
-    let mut grad_a: Vec<Vec<f32>> = layers.iter().map(|l| vec![0.0_f32; l.a.len()]).collect();
-    let mut grad_b: Vec<Vec<f32>> = layers.iter().map(|l| vec![0.0_f32; l.b.len()]).collect();
-    let mut layer_z: Vec<Vec<f32>> = layers.iter().map(|l| vec![0.0_f32; l.rank]).collect();
-    let mut delta = vec![0.0_f32; hidden_size];
-    let mut h_adj = vec![0.0_f32; hidden_size];
-    let mut g_h = vec![0.0_f32; hidden_size];
-
+    let mut scratch = LoraGradScratch::new(&layers, hidden_size);
     let mut steps_run = 0usize;
     let mut cancelled = false;
     let inv_n = 1.0_f32 / (samples.len() as f32);
@@ -310,78 +403,15 @@ pub fn train_bi12l_micro_lora_from_hidden(
             cancelled = true;
             break;
         }
-        for ga in &mut grad_a {
-            ga.fill(0.0);
-        }
-        for gb in &mut grad_b {
-            gb.fill(0.0);
-        }
-
+        scratch.zero_grads();
         for s in samples {
-            delta.fill(0.0);
-            for (li, layer) in layers.iter().enumerate() {
-                layer.forward_add(&s.hidden, &mut delta, &mut layer_z[li]);
-            }
-            for i in 0..hidden_size {
-                h_adj[i] = s.hidden[i] + delta[i];
-            }
-            let pos_logit = dot(&h_adj, &s.pos_embed);
-            let mut max_l = pos_logit;
-            let mut neg_logits = Vec::with_capacity(s.neg_embeds.len());
-            for neg in &s.neg_embeds {
-                let l = dot(&h_adj, neg);
-                if l > max_l {
-                    max_l = l;
-                }
-                neg_logits.push(l);
-            }
-            let pos_exp = (pos_logit - max_l).exp();
-            let neg_exps: Vec<f32> = neg_logits.iter().map(|&nl| (nl - max_l).exp()).collect();
-            let denom = pos_exp + neg_exps.iter().sum::<f32>();
-            let p_pos = pos_exp / denom;
-
-            // g_h = (p_pos - 1) * e_pos + sum_k p_k * e_neg_k
-            let coef_pos = (p_pos - 1.0) * inv_n;
-            for i in 0..hidden_size {
-                g_h[i] = coef_pos * s.pos_embed[i];
-            }
-            for (neg, &ne) in s.neg_embeds.iter().zip(neg_exps.iter()) {
-                let coef_neg = (ne / denom) * inv_n;
-                for i in 0..hidden_size {
-                    g_h[i] += coef_neg * neg[i];
-                }
-            }
-
-            for (li, layer) in layers.iter().enumerate() {
-                layer.accumulate_grad(
-                    &s.hidden,
-                    &g_h,
-                    &layer_z[li],
-                    &mut grad_a[li],
-                    &mut grad_b[li],
-                );
-            }
+            scratch.accumulate_sample(&layers, s, hidden_size, inv_n);
         }
-
-        // Global gradient norm clipping.
-        let mut grad_sq = 0.0_f32;
-        for ga in &grad_a {
-            grad_sq += ga.iter().map(|x| x * x).sum::<f32>();
-        }
-        for gb in &grad_b {
-            grad_sq += gb.iter().map(|x| x * x).sum::<f32>();
-        }
-        let grad_norm = grad_sq.sqrt();
-        let norm_scale = if grad_norm > cfg.max_grad_norm && grad_norm > 0.0 {
-            cfg.max_grad_norm / grad_norm
-        } else {
-            1.0
-        };
-
+        let norm_scale = scratch.global_norm_scale(cfg.max_grad_norm);
         for (li, layer) in layers.iter_mut().enumerate() {
             layer.adamw_step(
-                &grad_a[li],
-                &grad_b[li],
+                &scratch.grad_a[li],
+                &scratch.grad_b[li],
                 step,
                 cfg.lr,
                 cfg.weight_decay,

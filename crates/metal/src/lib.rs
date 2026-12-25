@@ -13,6 +13,7 @@ pub mod loader;
 pub mod lora;
 pub mod lora_trainer;
 pub mod model;
+pub(crate) mod params;
 pub mod qwen3;
 
 pub use half::f16;

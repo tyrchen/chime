@@ -363,3 +363,67 @@ impl Drop for CommandBatch {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use half::f16;
+
+    use super::*;
+
+    #[test]
+    fn aot_metallib_embedded_and_pipeline_cache_works() {
+        assert!(MetalContext::aot_metallib_bytes() > 0);
+        if !MetalContext::is_available() {
+            return;
+        }
+        let ctx = MetalContext::new().expect("MetalContext::new");
+        assert!(!ctx.device_name().is_empty());
+
+        let p1 = ctx.pipeline("rms_norm_f16").expect("rms_norm_f16 pipeline");
+        let p2 = ctx
+            .pipeline("rms_norm_f16")
+            .expect("cached rms_norm_f16 pipeline");
+        assert!(std::ptr::eq(p1.raw(), p2.raw()));
+
+        assert!(ctx.pipeline("nonexistent_chime_kernel_xyz").is_err());
+    }
+
+    #[test]
+    fn command_batch_copy_f16_roundtrip_and_inline_limit() {
+        if !MetalContext::is_available() {
+            return;
+        }
+        let ctx = MetalContext::new().expect("MetalContext::new");
+        let copy_pipe = ctx.pipeline("copy_f16").expect("copy_f16 pipeline");
+
+        let input: Vec<f16> = [0.0f32, 1.5, -2.25, 3.75, 42.0, -0.5, 8.0, 16.0]
+            .into_iter()
+            .map(f16::from_f32)
+            .collect();
+        let mut src = ctx
+            .alloc_buffer(input.len() * 2, StorageMode::Shared)
+            .expect("src buf");
+        src.write_slice(&input).expect("write src");
+        let dst = ctx
+            .alloc_buffer(input.len() * 2, StorageMode::Shared)
+            .expect("dst buf");
+
+        let mut batch = ctx.begin_batch().expect("begin_batch");
+        // Inline uniform > 4096 bytes must be rejected before encoding.
+        let oversized = [0u8; 4097];
+        assert!(batch.set_bytes(0, &oversized).is_err());
+
+        let count = u32::try_from(input.len()).expect("len fits u32");
+        batch.set_pipeline(&copy_pipe).expect("set_pipeline");
+        batch.set_buffer(0, src.view()).expect("set_buffer src");
+        batch.set_buffer(1, dst.view()).expect("set_buffer dst");
+        batch.set_bytes(2, &count).expect("set_bytes count");
+        batch
+            .dispatch_threads((input.len(), 1, 1), (input.len(), 1, 1))
+            .expect("dispatch_threads");
+        batch.commit_and_wait().expect("commit_and_wait");
+
+        let out: Vec<f16> = dst.read_vec(input.len()).expect("read dst");
+        assert_eq!(out, input);
+    }
+}

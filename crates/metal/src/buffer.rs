@@ -338,3 +338,87 @@ impl ScratchArena {
         self.buf.len_bytes()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::MetalContext;
+
+    #[test]
+    fn shared_buffer_write_read_and_bounds_checks() {
+        if !MetalContext::is_available() {
+            return;
+        }
+        let ctx = MetalContext::new().expect("MetalContext::new");
+
+        let seed = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut buf = ctx.buffer_from_bytes(&seed).expect("buffer_from_bytes");
+        assert!(buf.len_bytes() >= 16);
+        assert_eq!(buf.read_vec::<u8>(seed.len()).expect("read_vec"), seed);
+
+        let ints = [10u32, 20, 30, 40];
+        buf.write_slice(&ints).expect("write_slice");
+        assert_eq!(buf.read_vec::<u32>(4).expect("read_vec u32"), ints);
+
+        // Bounds and checked_add overflow rejection
+        assert!(buf.write_bytes(buf.len_bytes(), &[1]).is_err());
+        assert!(buf.write_bytes(usize::MAX, &[1]).is_err());
+        assert!(buf.slice(buf.len_bytes() - 4, 8).is_err());
+        assert!(buf.slice(usize::MAX, 4).is_err());
+        assert!(buf.read_vec::<u32>(buf.len_bytes()).is_err());
+
+        let sub = buf.slice(4, 8).expect("valid slice");
+        assert_eq!(sub.offset(), 4);
+        assert_eq!(sub.len_bytes(), 8);
+    }
+
+    #[test]
+    fn private_buffer_rejects_host_access() {
+        if !MetalContext::is_available() {
+            return;
+        }
+        let ctx = MetalContext::new().expect("MetalContext::new");
+        let mut buf = ctx
+            .alloc_buffer(512, StorageMode::Private)
+            .expect("alloc private");
+        assert!(buf.write_bytes(0, &[1, 2, 3, 4]).is_err());
+        assert!(buf.write_slice(&[1u32, 2]).is_err());
+        assert!(buf.read_vec::<u8>(4).is_err());
+
+        let view = buf.slice(256, 128).expect("private slice");
+        assert_eq!(view.offset(), 256);
+        assert_eq!(view.len_bytes(), 128);
+    }
+
+    #[test]
+    fn scratch_arena_alignment_reset_and_exhaustion() {
+        if !MetalContext::is_available() {
+            return;
+        }
+        let ctx = MetalContext::new().expect("MetalContext::new");
+        let mut arena = ctx.alloc_arena(1024).expect("alloc_arena");
+        assert_eq!(arena.capacity_bytes(), 1024);
+
+        let s0 = arena.alloc_slot(1).expect("slot 0");
+        let s1 = arena.alloc_slot(17).expect("slot 1");
+        let s2 = arena.alloc_slot(256).expect("slot 2");
+        assert_eq!(s0, (0, 1));
+        assert_eq!(s1, (ARENA_ALIGN, 17));
+        assert_eq!(s2, (ARENA_ALIGN * 2, 256));
+        assert_eq!(s1.0 % ARENA_ALIGN, 0);
+        assert_eq!(s2.0 % ARENA_ALIGN, 0);
+
+        let v1 = arena.view_slot(s1).expect("view_slot");
+        assert_eq!(v1.offset(), ARENA_ALIGN);
+        assert_eq!(v1.len_bytes(), 17);
+
+        // Next aligned offset is 768; requesting 300 bytes exceeds 1024 capacity.
+        assert!(arena.alloc_slot(300).is_err());
+        assert!(arena.alloc_slot(usize::MAX).is_err());
+
+        // Reset reclaims the entire arena in O(1).
+        arena.reset();
+        let s_after = arena.alloc_slot(1024).expect("full capacity after reset");
+        assert_eq!(s_after, (0, 1024));
+    }
+}

@@ -12,6 +12,10 @@ use crate::{
     heads::{EAGLE_MAX_SEQ, MetalEagleHead},
     loader::{LoadedBi12lWeights, MetalModelConfig, QuantLinear, load_bi12l_weights},
     lora::{MetalLoraAdapter, MetalLoraPair, load_lora_adapter},
+    params::{
+        EmbedParams, LoraDownParams, LoraUpAddParams, NormParams, PagedAttnParams, QkRopeParams,
+        QuantParams, SnlmGatherParams, SwiGluParams,
+    },
 };
 
 /// Maximum physical KV slots in the static paged KV pool (`1024 * 48 KiB = 48 MiB` for BI-12L).
@@ -24,95 +28,6 @@ const MAX_BATCH_ROWS: usize = 256;
 const MAX_GATHER_WIDTH: usize = 512;
 /// Static `Private` scratch arena capacity (`12 MiB` covers `MAX_BATCH_ROWS = 256` + Multi-LoRA).
 const SCRATCH_ARENA_BYTES: usize = 12 * 1024 * 1024;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct EmbedParams {
-    m: u32,
-    hidden: u32,
-    g: u32,
-    vocab_size: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NormParams {
-    m: u32,
-    d: u32,
-    eps: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct QuantParams {
-    m: u32,
-    n: u32,
-    k: u32,
-    g: u32,
-    add_residual: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct QkRopeParams {
-    m: u32,
-    n_heads: u32,
-    n_kv: u32,
-    head_dim: u32,
-    eps: f32,
-    rope_theta: f32,
-    has_qk_norm: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PagedAttnParams {
-    m: u32,
-    n_heads: u32,
-    n_kv: u32,
-    head_dim: u32,
-    max_seq_stride: u32,
-    scale: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SwiGluParams {
-    m: u32,
-    inter: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct LoraDownParams {
-    m: u32,
-    r: u32,
-    k: u32,
-    scale: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct LoraUpAddParams {
-    m: u32,
-    n: u32,
-    r: u32,
-    out_row_stride: u32,
-    col_offset: u32,
-    col_stride: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SnlmGatherParams {
-    m: u32,
-    k: u32,
-    hidden: u32,
-    g: u32,
-    per_row_ids: u32,
-    vocab_size: u32,
-    log_z: f32,
-}
 
 #[derive(Debug)]
 struct Pipelines {
@@ -730,7 +645,6 @@ impl MetalBi12lModel {
     /// # Errors
     ///
     /// Returns [`MetalError`] if batch limits are exceeded or GPU execution fails.
-    #[allow(clippy::too_many_lines)]
     pub fn score_candidates_with_closure_and_scales(
         &mut self,
         cands: &[Vec<u32>],
@@ -748,17 +662,57 @@ impl MetalBi12lModel {
             0
         };
         let mut results = vec![0.0_f32; cands.len()];
+        let batch =
+            self.flatten_candidate_batch(cands, closure_token_ids, use_closure, &mut results)?;
+        let m = batch.flat_tokens.len();
+        if m == 0 {
+            return Ok(results);
+        }
 
-        // Flatten only the active token positions across all candidates (zero padding waste!).
+        self.token_ids_buf.write_slice(&batch.flat_tokens)?;
+        self.rope_offsets_buf.write_slice(&batch.rope_offsets)?;
+        self.write_slots_buf.write_slice(&batch.write_slots)?;
+        self.seq_lens_buf.write_slice(&batch.seq_lens)?;
+        self.slot_tables_buf.write_slice(&batch.slot_tables)?;
+        self.gather_ids_buf.write_slice(&batch.per_row_gather)?;
+
+        self.encode_transformer_and_snlm_gather(
+            m,
+            batch.max_seq_stride,
+            gather_width,
+            true,
+            lora_scales,
+        )?;
+        let out_lps: Vec<f32> = self.gather_out_buf.read_vec(m * gather_width)?;
+
+        accumulate_candidate_scores(
+            cands,
+            &batch.cand_row_ranges,
+            &out_lps,
+            gather_width,
+            closure_token_ids.len(),
+            closure_weight,
+            use_closure,
+            &mut results,
+        );
+        Ok(results)
+    }
+
+    fn flatten_candidate_batch(
+        &self,
+        cands: &[Vec<u32>],
+        closure_token_ids: &[u32],
+        use_closure: bool,
+        results: &mut [f32],
+    ) -> Result<FlattenedCandidateBatch> {
         let plen = self.cached_prefix.len();
-        let mut flat_tokens: Vec<u32> = Vec::new();
-        let mut rope_offsets: Vec<u32> = Vec::new();
-        let mut write_slots: Vec<u32> = Vec::new();
-        let mut seq_lens: Vec<u32> = Vec::new();
-        let mut per_row_gather: Vec<u32> = Vec::new();
-        let mut cand_row_ranges: Vec<(usize, usize, usize)> = Vec::new(); // (cand_idx, start_row, active_steps)
-
+        let mut flat_tokens = Vec::new();
+        let mut rope_offsets = Vec::new();
+        let mut seq_lens = Vec::new();
+        let mut per_row_gather = Vec::new();
+        let mut cand_row_ranges = Vec::new();
         let mut max_seq_stride = plen + 1;
+
         for (c_idx, cand_ids) in cands.iter().enumerate() {
             if cand_ids.is_empty() {
                 continue;
@@ -796,71 +750,42 @@ impl MetalBi12lModel {
         }
 
         let m = flat_tokens.len();
-        if m == 0 {
-            return Ok(results);
-        }
-
-        // Use top end of KV pool as scratch slots (preserving `0..self.next_beam_slot`!).
-        let scratch_base = MAX_KV_SLOTS.saturating_sub(m);
-        if scratch_base < self.cached_prefix.len() {
-            return Err(MetalError::InvalidArgs {
-                kernel: "score_candidates_with_closure",
-                reason: "insufficient scratch KV slots for candidate batch".to_owned(),
-            });
-        }
+        let mut write_slots = Vec::with_capacity(m);
         let mut slot_tables = vec![0u32; m * max_seq_stride];
-        for &(_c_idx, start_row, active_steps) in &cand_row_ranges {
-            for s in 0..active_steps {
-                let row = start_row + s;
-                let wslot = u32::try_from(scratch_base + row).unwrap_or(0);
-                write_slots.push(wslot);
-                let base = row * max_seq_stride;
-                for t in 0..plen {
-                    slot_tables[base + t] = u32::try_from(t).unwrap_or(0);
-                }
-                for prev_s in 0..=s {
-                    slot_tables[base + plen + prev_s] =
-                        u32::try_from(scratch_base + start_row + prev_s).unwrap_or(0);
+        if m > 0 {
+            let scratch_base = MAX_KV_SLOTS.saturating_sub(m);
+            if scratch_base < plen {
+                return Err(MetalError::InvalidArgs {
+                    kernel: "score_candidates_with_closure",
+                    reason: "insufficient scratch KV slots for candidate batch".to_owned(),
+                });
+            }
+            for &(_c_idx, start_row, active_steps) in &cand_row_ranges {
+                for s in 0..active_steps {
+                    let row = start_row + s;
+                    write_slots.push(u32::try_from(scratch_base + row).unwrap_or(0));
+                    let base = row * max_seq_stride;
+                    for t in 0..plen {
+                        slot_tables[base + t] = u32::try_from(t).unwrap_or(0);
+                    }
+                    for prev_s in 0..=s {
+                        slot_tables[base + plen + prev_s] =
+                            u32::try_from(scratch_base + start_row + prev_s).unwrap_or(0);
+                    }
                 }
             }
         }
 
-        self.token_ids_buf.write_slice(&flat_tokens)?;
-        self.rope_offsets_buf.write_slice(&rope_offsets)?;
-        self.write_slots_buf.write_slice(&write_slots)?;
-        self.seq_lens_buf.write_slice(&seq_lens)?;
-        self.slot_tables_buf.write_slice(&slot_tables)?;
-        self.gather_ids_buf.write_slice(&per_row_gather)?;
-
-        self.encode_transformer_and_snlm_gather(
-            m,
+        Ok(FlattenedCandidateBatch {
+            flat_tokens,
+            rope_offsets,
+            write_slots,
+            seq_lens,
+            slot_tables,
+            per_row_gather,
+            cand_row_ranges,
             max_seq_stride,
-            gather_width,
-            true,
-            lora_scales,
-        )?;
-        let out_lps: Vec<f32> = self.gather_out_buf.read_vec(m * gather_width)?;
-
-        for &(c_idx, start_row, active_steps) in &cand_row_ranges {
-            let cand_len = cands[c_idx].len();
-            for s in 0..cand_len.saturating_sub(1) {
-                let row = start_row + s;
-                results[c_idx] += out_lps[row * gather_width];
-            }
-            if use_closure && active_steps >= 1 {
-                let last_row = start_row + active_steps - 1;
-                let p_base = last_row * gather_width + 1;
-                let p_slice = &out_lps[p_base..p_base + closure_token_ids.len()];
-                let max_lp = p_slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                if max_lp.is_finite() {
-                    let sum_exp: f32 = p_slice.iter().map(|&x| (x - max_lp).exp()).sum();
-                    let closure_lp = (max_lp + sum_exp.max(1e-12).ln()).clamp(-9.5, 0.0);
-                    results[c_idx] += closure_weight * closure_lp;
-                }
-            }
-        }
-
-        Ok(results)
+        })
     }
 
     /// Computes exact per-token log-probabilities
@@ -1106,7 +1031,6 @@ impl MetalBi12lModel {
     /// # Errors
     ///
     /// Returns [`MetalError`] on shape/capacity overflow or Metal execution error.
-    #[allow(clippy::too_many_lines)]
     pub fn step_eagle_draft(
         &mut self,
         eagle: &MetalEagleHead,
@@ -1127,6 +1051,128 @@ impl MetalBi12lModel {
         }
 
         let max_seq_stride = kv_offset + m;
+        self.write_eagle_routing(h_step, tok_ids, kv_offset, max_seq_stride)?;
+
+        self.pipes.ensure_qmm_4b(&self.ctx, m)?;
+        self.pipes.ensure_aux_pipes(&self.ctx)?;
+        self.ensure_working_memory()?;
+        let slots = self.alloc_eagle_scratch_slots(eagle, m)?;
+        let arena = self.arena_ref()?;
+        let views = EagleScratchViews {
+            tok_emb: arena.view_slot(slots.tok_emb)?,
+            fused: arena.view_slot(slots.fused)?,
+            hidden: arena.view_slot(slots.hidden)?,
+            normed: arena.view_slot(slots.normed)?,
+            qkv: arena.view_slot(slots.qkv)?,
+            q_rot: arena.view_slot(slots.q_rot)?,
+            attn: arena.view_slot(slots.attn)?,
+            gate_up: arena.view_slot(slots.gate_up)?,
+        };
+
+        let m_u32 = u32::try_from(m).unwrap_or(0);
+        let d_u32 = u32::try_from(d).unwrap_or(0);
+        let wa_base = &self.weights.weight_arena;
+        let wa_e = &eagle.weight_arena;
+        let mut batch = self.ctx.begin_batch()?;
+
+        // 1. Lookup shifted token embeddings from backbone's tied 8-bit `embed_tokens`
+        let emb_p = EmbedParams {
+            m: m_u32,
+            hidden: d_u32,
+            g: self.weights.embed_tokens.group_size,
+            vocab_size: u32::try_from(self.weights.config.vocab_size).unwrap_or(0),
+        };
+        batch.set_pipeline(&self.pipes.embed_q8)?;
+        batch.set_buffer(0, self.token_ids_buf.view())?;
+        batch.set_buffer(1, self.weights.embed_tokens.w_q.view(wa_base)?)?;
+        batch.set_buffer(2, self.weights.embed_tokens.scales.view(wa_base)?)?;
+        batch.set_buffer(3, self.weights.embed_tokens.biases.view(wa_base)?)?;
+        batch.set_buffer(4, views.tok_emb)?;
+        batch.set_bytes(5, &emb_p)?;
+        batch.dispatch_threads((d, m, 1), (64.min(d), 1, 1))?;
+
+        // 2. Concatenate `[h_step, tok_emb]` -> `[m, 2*D]` and project through `eagle.fc`
+        let concat_pipe = self.pipes.concat_pair_f16.as_ref().ok_or_else(|| {
+            MetalError::Execution("concat_pair_f16 pipeline not initialized".to_owned())
+        })?;
+        let concat_p = SwiGluParams {
+            m: m_u32,
+            inter: d_u32,
+        };
+        batch.set_pipeline(concat_pipe)?;
+        batch.set_buffer(0, self.hidden_io_buf.view())?;
+        batch.set_buffer(1, views.tok_emb)?;
+        batch.set_buffer(2, views.fused)?;
+        batch.set_bytes(3, &concat_p)?;
+        batch.dispatch_threads((d, m, 1), (64.min(d), 1, 1))?;
+
+        self.encode_quant_matmul(
+            &mut batch,
+            views.fused,
+            wa_e,
+            &eagle.fc,
+            views.hidden,
+            m,
+            false,
+            false,
+        )?;
+
+        // 3. EAGLE Qwen3 layers (1L or 2L)
+        for l_idx in 0..eagle.layers.len() {
+            self.encode_eagle_layer(&mut batch, eagle, l_idx, m, max_seq_stride, views)?;
+        }
+
+        // 4. Final `eagle.out_norm` on the last row -> copy to `hidden_io_buf[0..D]`
+        let last_off = (m - 1) * d * 2;
+        let last_hidden = self
+            .arena_ref()?
+            .view_slot((slots.hidden.0 + last_off, d * 2))?;
+        let last_norm_p = NormParams {
+            m: 1,
+            d: d_u32,
+            eps: eagle.rms_norm_eps,
+        };
+        batch.set_pipeline(&self.pipes.rms_norm)?;
+        batch.set_buffer(0, last_hidden)?;
+        batch.set_buffer(1, eagle.out_norm.view(wa_e)?)?;
+        batch.set_buffer(2, self.hidden_io_buf.view())?;
+        batch.set_bytes(3, &last_norm_p)?;
+        batch.dispatch_threadgroups((1, 1, 1), (32, 1, 1))?;
+
+        batch.commit_and_wait()?;
+        self.hidden_io_buf.read_vec(d)
+    }
+
+    fn alloc_eagle_scratch_slots(
+        &mut self,
+        eagle: &MetalEagleHead,
+        m: usize,
+    ) -> Result<EagleScratchSlots> {
+        let d = eagle.hidden_size;
+        let q_dim = eagle.num_attention_heads * eagle.head_dim;
+        let kv_dim = eagle.num_key_value_heads * eagle.head_dim;
+        let arena = self.arena_mut()?;
+        arena.reset();
+        Ok(EagleScratchSlots {
+            tok_emb: arena.alloc_slot(m * d * 2)?,
+            fused: arena.alloc_slot(m * d * 2 * 2)?,
+            hidden: arena.alloc_slot(m * d * 2)?,
+            normed: arena.alloc_slot(m * d * 2)?,
+            qkv: arena.alloc_slot(m * (q_dim + 2 * kv_dim) * 2)?,
+            q_rot: arena.alloc_slot(m * q_dim * 2)?,
+            attn: arena.alloc_slot(m * q_dim * 2)?,
+            gate_up: arena.alloc_slot(m * eagle.inter_size * 2)?,
+        })
+    }
+
+    fn write_eagle_routing(
+        &mut self,
+        h_step: &[f16],
+        tok_ids: &[u32],
+        kv_offset: usize,
+        max_seq_stride: usize,
+    ) -> Result<()> {
+        let m = tok_ids.len();
         let mut rope_offsets = Vec::with_capacity(m);
         let mut write_slots = Vec::with_capacity(m);
         let mut seq_lens = Vec::with_capacity(m);
@@ -1146,86 +1192,26 @@ impl MetalBi12lModel {
         self.rope_offsets_buf.write_slice(&rope_offsets)?;
         self.write_slots_buf.write_slice(&write_slots)?;
         self.seq_lens_buf.write_slice(&seq_lens)?;
-        self.slot_tables_buf.write_slice(&slot_tables)?;
+        self.slot_tables_buf.write_slice(&slot_tables)
+    }
 
-        self.pipes.ensure_qmm_4b(&self.ctx, m)?;
-        self.pipes.ensure_aux_pipes(&self.ctx)?;
-        self.ensure_working_memory()?;
-        let q_dim = eagle.num_attention_heads * eagle.head_dim;
-        let kv_dim = eagle.num_key_value_heads * eagle.head_dim;
-        let (s_tok_emb, s_fused, s_hidden, s_normed, s_qkv, s_q_rot, s_attn, s_gate_up) = {
-            let arena = self.arena_mut()?;
-            arena.reset();
-            (
-                arena.alloc_slot(m * d * 2)?,
-                arena.alloc_slot(m * d * 2 * 2)?,
-                arena.alloc_slot(m * d * 2)?,
-                arena.alloc_slot(m * d * 2)?,
-                arena.alloc_slot(m * (q_dim + 2 * kv_dim) * 2)?,
-                arena.alloc_slot(m * q_dim * 2)?,
-                arena.alloc_slot(m * q_dim * 2)?,
-                arena.alloc_slot(m * eagle.inter_size * 2)?,
-            )
-        };
-
-        let arena = self.arena_ref()?;
-        let v_tok_emb = arena.view_slot(s_tok_emb)?;
-        let v_fused = arena.view_slot(s_fused)?;
-        let v_hidden = arena.view_slot(s_hidden)?;
-        let v_normed = arena.view_slot(s_normed)?;
-        let v_qkv = arena.view_slot(s_qkv)?;
-        let v_q_rot = arena.view_slot(s_q_rot)?;
-        let v_attn = arena.view_slot(s_attn)?;
-        let v_gate_up = arena.view_slot(s_gate_up)?;
-
+    #[allow(clippy::cast_precision_loss)]
+    fn encode_eagle_layer(
+        &self,
+        batch: &mut CommandBatch,
+        eagle: &MetalEagleHead,
+        l_idx: usize,
+        m: usize,
+        max_seq_stride: usize,
+        v: EagleScratchViews<'_>,
+    ) -> Result<()> {
+        let layer = &eagle.layers[l_idx];
+        let wa_e = &eagle.weight_arena;
         let m_u32 = u32::try_from(m).unwrap_or(0);
-        let d_u32 = u32::try_from(d).unwrap_or(0);
+        let d_u32 = u32::try_from(eagle.hidden_size).unwrap_or(0);
         let n_heads_u32 = u32::try_from(eagle.num_attention_heads).unwrap_or(0);
         let n_kv_u32 = u32::try_from(eagle.num_key_value_heads).unwrap_or(0);
         let head_dim_u32 = u32::try_from(eagle.head_dim).unwrap_or(0);
-        #[allow(clippy::cast_precision_loss)]
-        let attn_scale = 1.0_f32 / (eagle.head_dim as f32).sqrt();
-
-        let wa_base = &self.weights.weight_arena;
-        let wa_e = &eagle.weight_arena;
-        let mut batch = self.ctx.begin_batch()?;
-
-        // 1. Lookup shifted token embeddings from backbone's tied 8-bit `embed_tokens`
-        let emb_p = EmbedParams {
-            m: m_u32,
-            hidden: d_u32,
-            g: self.weights.embed_tokens.group_size,
-            vocab_size: u32::try_from(self.weights.config.vocab_size).unwrap_or(0),
-        };
-        batch.set_pipeline(&self.pipes.embed_q8)?;
-        batch.set_buffer(0, self.token_ids_buf.view())?;
-        batch.set_buffer(1, self.weights.embed_tokens.w_q.view(wa_base)?)?;
-        batch.set_buffer(2, self.weights.embed_tokens.scales.view(wa_base)?)?;
-        batch.set_buffer(3, self.weights.embed_tokens.biases.view(wa_base)?)?;
-        batch.set_buffer(4, v_tok_emb)?;
-        batch.set_bytes(5, &emb_p)?;
-        batch.dispatch_threads((d, m, 1), (64.min(d), 1, 1))?;
-
-        // 2. Concatenate `[h_step, tok_emb]` -> `[m, 2*D]` and project through `eagle.fc`
-        let concat_pipe = self.pipes.concat_pair_f16.as_ref().ok_or_else(|| {
-            MetalError::Execution("concat_pair_f16 pipeline not initialized".to_owned())
-        })?;
-        let concat_p = SwiGluParams {
-            m: m_u32,
-            inter: d_u32,
-        };
-        batch.set_pipeline(concat_pipe)?;
-        batch.set_buffer(0, self.hidden_io_buf.view())?;
-        batch.set_buffer(1, v_tok_emb)?;
-        batch.set_buffer(2, v_fused)?;
-        batch.set_bytes(3, &concat_p)?;
-        batch.dispatch_threads((d, m, 1), (64.min(d), 1, 1))?;
-
-        self.encode_quant_matmul(
-            &mut batch, v_fused, wa_e, &eagle.fc, v_hidden, m, false, false,
-        )?;
-
-        // 3. EAGLE Qwen3 layers (1L or 2L)
         let norm_p = NormParams {
             m: m_u32,
             d: d_u32,
@@ -1246,119 +1232,100 @@ impl MetalBi12lModel {
             n_kv: n_kv_u32,
             head_dim: head_dim_u32,
             max_seq_stride: u32::try_from(max_seq_stride).unwrap_or(1),
-            scale: attn_scale,
+            scale: 1.0_f32 / (eagle.head_dim as f32).sqrt(),
         };
+        let k_view = eagle
+            .kv_pool
+            .slice(l_idx * 2 * eagle.kv_layer_bytes, eagle.kv_layer_bytes)?;
+        let v_view = eagle
+            .kv_pool
+            .slice((l_idx * 2 + 1) * eagle.kv_layer_bytes, eagle.kv_layer_bytes)?;
 
-        for (l_idx, layer) in eagle.layers.iter().enumerate() {
-            let k_view = eagle
-                .kv_pool
-                .slice(l_idx * 2 * eagle.kv_layer_bytes, eagle.kv_layer_bytes)?;
-            let v_view = eagle
-                .kv_pool
-                .slice((l_idx * 2 + 1) * eagle.kv_layer_bytes, eagle.kv_layer_bytes)?;
-
-            batch.set_pipeline(&self.pipes.rms_norm)?;
-            batch.set_buffer(0, v_hidden)?;
-            batch.set_buffer(1, layer.input_norm.view(wa_e)?)?;
-            batch.set_buffer(2, v_normed)?;
-            batch.set_bytes(3, &norm_p)?;
-            batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
-
-            self.encode_quant_matmul(
-                &mut batch,
-                v_normed,
-                wa_e,
-                &layer.qkv_proj,
-                v_qkv,
-                m,
-                false,
-                false,
-            )?;
-
-            batch.set_pipeline(&self.pipes.qk_rope_scatter)?;
-            batch.set_buffer(0, v_qkv)?;
-            batch.set_buffer(1, layer.q_norm.view(wa_e)?)?;
-            batch.set_buffer(2, layer.k_norm.view(wa_e)?)?;
-            batch.set_buffer(3, self.rope_offsets_buf.view())?;
-            batch.set_buffer(4, self.write_slots_buf.view())?;
-            batch.set_buffer(5, v_q_rot)?;
-            batch.set_buffer(6, k_view)?;
-            batch.set_buffer(7, v_view)?;
-            batch.set_bytes(8, &qk_p)?;
-            batch.dispatch_threadgroups(
-                (eagle.num_attention_heads + eagle.num_key_value_heads, m, 1),
-                (eagle.head_dim / 2, 1, 1),
-            )?;
-
-            batch.set_pipeline(&self.pipes.paged_attn)?;
-            batch.set_buffer(0, v_q_rot)?;
-            batch.set_buffer(1, k_view)?;
-            batch.set_buffer(2, v_view)?;
-            batch.set_buffer(3, self.slot_tables_buf.view())?;
-            batch.set_buffer(4, self.seq_lens_buf.view())?;
-            batch.set_buffer(5, v_attn)?;
-            batch.set_bytes(6, &attn_p)?;
-            batch.dispatch_threadgroups((eagle.num_attention_heads, m, 1), (32, 1, 1))?;
-
-            self.encode_quant_matmul(
-                &mut batch,
-                v_attn,
-                wa_e,
-                &layer.o_proj,
-                v_hidden,
-                m,
-                true,
-                false,
-            )?;
-
-            batch.set_pipeline(&self.pipes.rms_norm)?;
-            batch.set_buffer(0, v_hidden)?;
-            batch.set_buffer(1, layer.post_attn_norm.view(wa_e)?)?;
-            batch.set_buffer(2, v_normed)?;
-            batch.set_bytes(3, &norm_p)?;
-            batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
-
-            self.encode_quant_matmul(
-                &mut batch,
-                v_normed,
-                wa_e,
-                &layer.gate_up_proj,
-                v_gate_up,
-                m,
-                false,
-                true,
-            )?;
-            self.encode_quant_matmul(
-                &mut batch,
-                v_gate_up,
-                wa_e,
-                &layer.down_proj,
-                v_hidden,
-                m,
-                true,
-                false,
-            )?;
-        }
-
-        // 4. Final `eagle.out_norm` on the last row -> copy to `hidden_io_buf[0..D]`
-        let last_off = (m - 1) * d * 2;
-        let last_hidden = self
-            .arena_ref()?
-            .view_slot((s_hidden.0 + last_off, d * 2))?;
-        let last_norm_p = NormParams {
-            m: 1,
-            d: d_u32,
-            eps: eagle.rms_norm_eps,
-        };
         batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, last_hidden)?;
-        batch.set_buffer(1, eagle.out_norm.view(wa_e)?)?;
-        batch.set_buffer(2, self.hidden_io_buf.view())?;
-        batch.set_bytes(3, &last_norm_p)?;
-        batch.dispatch_threadgroups((1, 1, 1), (32, 1, 1))?;
+        batch.set_buffer(0, v.hidden)?;
+        batch.set_buffer(1, layer.input_norm.view(wa_e)?)?;
+        batch.set_buffer(2, v.normed)?;
+        batch.set_bytes(3, &norm_p)?;
+        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
 
-        batch.commit_and_wait()?;
-        self.hidden_io_buf.read_vec(d)
+        self.encode_quant_matmul(
+            batch,
+            v.normed,
+            wa_e,
+            &layer.qkv_proj,
+            v.qkv,
+            m,
+            false,
+            false,
+        )?;
+
+        batch.set_pipeline(&self.pipes.qk_rope_scatter)?;
+        batch.set_buffer(0, v.qkv)?;
+        batch.set_buffer(1, layer.q_norm.view(wa_e)?)?;
+        batch.set_buffer(2, layer.k_norm.view(wa_e)?)?;
+        batch.set_buffer(3, self.rope_offsets_buf.view())?;
+        batch.set_buffer(4, self.write_slots_buf.view())?;
+        batch.set_buffer(5, v.q_rot)?;
+        batch.set_buffer(6, k_view)?;
+        batch.set_buffer(7, v_view)?;
+        batch.set_bytes(8, &qk_p)?;
+        batch.dispatch_threadgroups(
+            (eagle.num_attention_heads + eagle.num_key_value_heads, m, 1),
+            (eagle.head_dim / 2, 1, 1),
+        )?;
+
+        batch.set_pipeline(&self.pipes.paged_attn)?;
+        batch.set_buffer(0, v.q_rot)?;
+        batch.set_buffer(1, k_view)?;
+        batch.set_buffer(2, v_view)?;
+        batch.set_buffer(3, self.slot_tables_buf.view())?;
+        batch.set_buffer(4, self.seq_lens_buf.view())?;
+        batch.set_buffer(5, v.attn)?;
+        batch.set_bytes(6, &attn_p)?;
+        batch.dispatch_threadgroups((eagle.num_attention_heads, m, 1), (32, 1, 1))?;
+
+        self.encode_quant_matmul(batch, v.attn, wa_e, &layer.o_proj, v.hidden, m, true, false)?;
+
+        self.encode_eagle_mlp(batch, eagle, layer, m, norm_p, v)
+    }
+
+    fn encode_eagle_mlp(
+        &self,
+        batch: &mut CommandBatch,
+        eagle: &MetalEagleHead,
+        layer: &crate::loader::MetalQwen3Layer,
+        m: usize,
+        norm_p: NormParams,
+        v: EagleScratchViews<'_>,
+    ) -> Result<()> {
+        let wa_e = &eagle.weight_arena;
+        batch.set_pipeline(&self.pipes.rms_norm)?;
+        batch.set_buffer(0, v.hidden)?;
+        batch.set_buffer(1, layer.post_attn_norm.view(wa_e)?)?;
+        batch.set_buffer(2, v.normed)?;
+        batch.set_bytes(3, &norm_p)?;
+        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+
+        self.encode_quant_matmul(
+            batch,
+            v.normed,
+            wa_e,
+            &layer.gate_up_proj,
+            v.gate_up,
+            m,
+            false,
+            true,
+        )?;
+        self.encode_quant_matmul(
+            batch,
+            v.gate_up,
+            wa_e,
+            &layer.down_proj,
+            v.hidden,
+            m,
+            true,
+            false,
+        )
     }
 
     fn has_active_lora(&self, lora_scales: &[f32]) -> bool {
@@ -1541,7 +1508,6 @@ impl MetalBi12lModel {
         batch.dispatch_threads((n_usize, m, 1), (64.min(n_usize), 1, 1))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn encode_backbone(
         &self,
         batch: &mut CommandBatch,
@@ -1551,29 +1517,18 @@ impl MetalBi12lModel {
         lora_scales: &[f32],
     ) -> Result<()> {
         let cfg = &self.weights.config;
-        let m_u32 = u32::try_from(m).unwrap_or(0);
-        let h_u32 = u32::try_from(cfg.hidden_size).unwrap_or(0);
-        let n_heads_u32 = u32::try_from(cfg.num_attention_heads).unwrap_or(0);
-        let n_kv_u32 = u32::try_from(cfg.num_key_value_heads).unwrap_or(0);
-        let head_dim_u32 = u32::try_from(cfg.head_dim).unwrap_or(0);
-        let q_dim_u32 = n_heads_u32 * head_dim_u32;
-        let kv_dim_u32 = n_kv_u32 * head_dim_u32;
-        let qkv_stride_u32 = q_dim_u32 + 2 * kv_dim_u32;
-        let inter_u32 = u32::try_from(cfg.intermediate_size).unwrap_or(0);
-        #[allow(clippy::cast_precision_loss)]
-        let attn_scale = 1.0_f32 / (cfg.head_dim as f32).sqrt();
-
+        let params = BackboneLayerParams::new(cfg, m, max_seq_stride);
         let arena = self.arena_ref()?;
-        let kv_pool = self.kv_pool_ref()?;
-        let v_hidden = arena.view_slot(slots.hidden)?;
-        let v_normed = arena.view_slot(slots.normed)?;
-        let v_qkv = arena.view_slot(slots.qkv)?;
-        let v_q_rot = arena.view_slot(slots.q_rot)?;
-        let v_attn = arena.view_slot(slots.attn_out)?;
-        let v_gate_up = arena.view_slot(slots.gate_up)?;
-        let v_gate_up_raw = slots.gate_up_raw.map(|s| arena.view_slot(s)).transpose()?;
-        let v_lora_low = slots.lora_low.map(|s| arena.view_slot(s)).transpose()?;
-
+        let views = BackboneScratchViews {
+            hidden: arena.view_slot(slots.hidden)?,
+            normed: arena.view_slot(slots.normed)?,
+            qkv: arena.view_slot(slots.qkv)?,
+            q_rot: arena.view_slot(slots.q_rot)?,
+            attn: arena.view_slot(slots.attn_out)?,
+            gate_up: arena.view_slot(slots.gate_up)?,
+            gate_up_raw: slots.gate_up_raw.map(|s| arena.view_slot(s)).transpose()?,
+            lora_low: slots.lora_low.map(|s| arena.view_slot(s)).transpose()?,
+        };
         let active_loras: Vec<(usize, f32)> = self
             .loras
             .iter()
@@ -1583,13 +1538,12 @@ impl MetalBi12lModel {
                 (s.abs() > 1e-4).then_some((i, s))
             })
             .collect();
-
         let wa = &self.weights.weight_arena;
 
         // 1. Embedding lookup (`embed_tokens` 8-bit group-64) -> `hidden`
         let emb_p = EmbedParams {
-            m: m_u32,
-            hidden: h_u32,
+            m: params.m_u32,
+            hidden: params.h_u32,
             g: self.weights.embed_tokens.group_size,
             vocab_size: u32::try_from(cfg.vocab_size).unwrap_or(0),
         };
@@ -1598,261 +1552,71 @@ impl MetalBi12lModel {
         batch.set_buffer(1, self.weights.embed_tokens.w_q.view(wa)?)?;
         batch.set_buffer(2, self.weights.embed_tokens.scales.view(wa)?)?;
         batch.set_buffer(3, self.weights.embed_tokens.biases.view(wa)?)?;
-        batch.set_buffer(4, v_hidden)?;
+        batch.set_buffer(4, views.hidden)?;
         batch.set_bytes(5, &emb_p)?;
         batch.dispatch_threads((cfg.hidden_size, m, 1), (64.min(cfg.hidden_size), 1, 1))?;
 
-        let norm_p = NormParams {
-            m: m_u32,
-            d: h_u32,
-            eps: cfg.rms_norm_eps,
-        };
-        let qk_p = QkRopeParams {
-            m: m_u32,
-            n_heads: n_heads_u32,
-            n_kv: n_kv_u32,
-            head_dim: head_dim_u32,
-            eps: cfg.rms_norm_eps,
-            rope_theta: cfg.rope_theta,
-            has_qk_norm: 1,
-        };
-        let attn_p = PagedAttnParams {
-            m: m_u32,
-            n_heads: n_heads_u32,
-            n_kv: n_kv_u32,
-            head_dim: head_dim_u32,
-            max_seq_stride: u32::try_from(max_seq_stride).unwrap_or(1),
-            scale: attn_scale,
-        };
-
         // 2. All 12 Transformer layers inside the same single encoder (7 dispatches/layer)!
-        for (l_idx, layer) in self.weights.layers.iter().enumerate() {
-            let k_view = kv_pool.slice(l_idx * 2 * self.kv_layer_bytes, self.kv_layer_bytes)?;
-            let v_view =
-                kv_pool.slice((l_idx * 2 + 1) * self.kv_layer_bytes, self.kv_layer_bytes)?;
+        for l_idx in 0..self.weights.layers.len() {
+            self.encode_backbone_layer(batch, l_idx, m, params, views, &active_loras)?;
+        }
 
-            // 2a. Zero-barrier 1-SG Input RMSNorm -> `normed`
-            batch.set_pipeline(&self.pipes.rms_norm)?;
-            batch.set_buffer(0, v_hidden)?;
-            batch.set_buffer(1, layer.input_norm.view(wa)?)?;
-            batch.set_buffer(2, v_normed)?;
-            batch.set_bytes(3, &norm_p)?;
-            batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+        // 3. Final RMSNorm -> `normed`
+        batch.set_pipeline(&self.pipes.rms_norm)?;
+        batch.set_buffer(0, views.hidden)?;
+        batch.set_buffer(1, self.weights.final_norm.view(wa)?)?;
+        batch.set_buffer(2, views.normed)?;
+        batch.set_bytes(3, &params.norm_p)?;
+        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))
+    }
 
-            // 2b. Fused QKV projection -> `qkv` (+ optional Multi-LoRA deltas)
-            self.encode_quant_matmul(batch, v_normed, wa, &layer.qkv_proj, v_qkv, m, false, false)?;
-            if let Some(low_buf) = v_lora_low {
-                for &(a_idx, scale) in &active_loras {
-                    let adapter = &self.loras[a_idx];
-                    let ll = &adapter.layers[l_idx];
-                    if let Some(pair) = ll.q {
+    fn encode_backbone_layer(
+        &self,
+        batch: &mut CommandBatch,
+        l_idx: usize,
+        m: usize,
+        p: BackboneLayerParams,
+        v: BackboneScratchViews<'_>,
+        active_loras: &[(usize, f32)],
+    ) -> Result<()> {
+        let cfg = &self.weights.config;
+        let layer = &self.weights.layers[l_idx];
+        let wa = &self.weights.weight_arena;
+        let kv_pool = self.kv_pool_ref()?;
+        let k_view = kv_pool.slice(l_idx * 2 * self.kv_layer_bytes, self.kv_layer_bytes)?;
+        let v_view = kv_pool.slice((l_idx * 2 + 1) * self.kv_layer_bytes, self.kv_layer_bytes)?;
+
+        // 2a. Zero-barrier 1-SG Input RMSNorm -> `normed`
+        batch.set_pipeline(&self.pipes.rms_norm)?;
+        batch.set_buffer(0, v.hidden)?;
+        batch.set_buffer(1, layer.input_norm.view(wa)?)?;
+        batch.set_buffer(2, v.normed)?;
+        batch.set_bytes(3, &p.norm_p)?;
+        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+
+        // 2b. Fused QKV projection -> `qkv` (+ optional Multi-LoRA deltas)
+        self.encode_quant_matmul(batch, v.normed, wa, &layer.qkv_proj, v.qkv, m, false, false)?;
+        if let Some(low_buf) = v.lora_low {
+            for &(a_idx, scale) in active_loras {
+                let adapter = &self.loras[a_idx];
+                let ll = &adapter.layers[l_idx];
+                for (pair_opt, col_offset) in [
+                    (ll.q, 0),
+                    (ll.k, p.q_dim_u32),
+                    (ll.v, p.q_dim_u32 + p.kv_dim_u32),
+                ] {
+                    if let Some(pair) = pair_opt {
                         self.encode_lora_pair(
                             batch,
-                            v_normed,
+                            v.normed,
                             &adapter.arena,
                             pair,
                             low_buf,
-                            v_qkv,
+                            v.qkv,
                             m,
                             scale,
-                            qkv_stride_u32,
-                            0,
-                            1,
-                        )?;
-                    }
-                    if let Some(pair) = ll.k {
-                        self.encode_lora_pair(
-                            batch,
-                            v_normed,
-                            &adapter.arena,
-                            pair,
-                            low_buf,
-                            v_qkv,
-                            m,
-                            scale,
-                            qkv_stride_u32,
-                            q_dim_u32,
-                            1,
-                        )?;
-                    }
-                    if let Some(pair) = ll.v {
-                        self.encode_lora_pair(
-                            batch,
-                            v_normed,
-                            &adapter.arena,
-                            pair,
-                            low_buf,
-                            v_qkv,
-                            m,
-                            scale,
-                            qkv_stride_u32,
-                            q_dim_u32 + kv_dim_u32,
-                            1,
-                        )?;
-                    }
-                }
-            }
-
-            // 2c. Fused QK-Norm + Neox RoPE + in-place KV pool scatter
-            batch.set_pipeline(&self.pipes.qk_rope_scatter)?;
-            batch.set_buffer(0, v_qkv)?;
-            batch.set_buffer(1, layer.q_norm.view(wa)?)?;
-            batch.set_buffer(2, layer.k_norm.view(wa)?)?;
-            batch.set_buffer(3, self.rope_offsets_buf.view())?;
-            batch.set_buffer(4, self.write_slots_buf.view())?;
-            batch.set_buffer(5, v_q_rot)?;
-            batch.set_buffer(6, k_view)?;
-            batch.set_buffer(7, v_view)?;
-            batch.set_bytes(8, &qk_p)?;
-            batch.dispatch_threadgroups(
-                (cfg.num_attention_heads + cfg.num_key_value_heads, m, 1),
-                (cfg.head_dim / 2, 1, 1),
-            )?;
-
-            // 2d. Zero-copy Tree-Indexed Paged GQA Attention -> `attn_out`
-            batch.set_pipeline(&self.pipes.paged_attn)?;
-            batch.set_buffer(0, v_q_rot)?;
-            batch.set_buffer(1, k_view)?;
-            batch.set_buffer(2, v_view)?;
-            batch.set_buffer(3, self.slot_tables_buf.view())?;
-            batch.set_buffer(4, self.seq_lens_buf.view())?;
-            batch.set_buffer(5, v_attn)?;
-            batch.set_bytes(6, &attn_p)?;
-            batch.dispatch_threadgroups((cfg.num_attention_heads, m, 1), (32, 1, 1))?;
-
-            // 2e. Output projection fused directly with residual add (`hidden += o_proj(attn)`)!
-            self.encode_quant_matmul(batch, v_attn, wa, &layer.o_proj, v_hidden, m, true, false)?;
-            if let Some(low_buf) = v_lora_low {
-                for &(a_idx, scale) in &active_loras {
-                    let adapter = &self.loras[a_idx];
-                    if let Some(pair) = adapter.layers[l_idx].o {
-                        self.encode_lora_pair(
-                            batch,
-                            v_attn,
-                            &adapter.arena,
-                            pair,
-                            low_buf,
-                            v_hidden,
-                            m,
-                            scale,
-                            h_u32,
-                            0,
-                            1,
-                        )?;
-                    }
-                }
-            }
-
-            // 2f. Zero-barrier 1-SG Post-attention RMSNorm -> `normed`
-            batch.set_pipeline(&self.pipes.rms_norm)?;
-            batch.set_buffer(0, v_hidden)?;
-            batch.set_buffer(1, layer.post_attn_norm.view(wa)?)?;
-            batch.set_buffer(2, v_normed)?;
-            batch.set_bytes(3, &norm_p)?;
-            batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
-
-            // 2g. Output-fused Gate+Up+SwiGLU (zero-LoRA fast path) or unfused Gate/Up + LoRA +
-            // interleaved SwiGLU (active-LoRA path), followed by Down+Residual (+ optional LoRA).
-            let layer_has_gate_up_lora = active_loras
-                .iter()
-                .any(|&(a_idx, _)| self.loras[a_idx].layers[l_idx].has_gate_or_up());
-            if layer_has_gate_up_lora
-                && let (Some(raw_buf), Some(low_buf)) = (v_gate_up_raw, v_lora_low)
-            {
-                self.encode_quant_matmul(
-                    batch,
-                    v_normed,
-                    wa,
-                    &layer.gate_up_proj,
-                    raw_buf,
-                    m,
-                    false,
-                    false,
-                )?;
-                for &(a_idx, scale) in &active_loras {
-                    let adapter = &self.loras[a_idx];
-                    let ll = &adapter.layers[l_idx];
-                    if let Some(pair) = ll.gate {
-                        self.encode_lora_pair(
-                            batch,
-                            v_normed,
-                            &adapter.arena,
-                            pair,
-                            low_buf,
-                            raw_buf,
-                            m,
-                            scale,
-                            inter_u32 * 2,
-                            0,
-                            2,
-                        )?;
-                    }
-                    if let Some(pair) = ll.up {
-                        self.encode_lora_pair(
-                            batch,
-                            v_normed,
-                            &adapter.arena,
-                            pair,
-                            low_buf,
-                            raw_buf,
-                            m,
-                            scale,
-                            inter_u32 * 2,
-                            1,
-                            2,
-                        )?;
-                    }
-                }
-                let swi_pipe = self.pipes.swiglu_interleaved.as_ref().ok_or_else(|| {
-                    MetalError::Execution("swiglu_interleaved pipeline not initialized".to_owned())
-                })?;
-                let swi_p = SwiGluParams {
-                    m: m_u32,
-                    inter: inter_u32,
-                };
-                batch.set_pipeline(swi_pipe)?;
-                batch.set_buffer(0, raw_buf)?;
-                batch.set_buffer(1, v_gate_up)?;
-                batch.set_bytes(2, &swi_p)?;
-                batch.dispatch_threads((cfg.intermediate_size, m, 1), (64, 1, 1))?;
-            } else {
-                self.encode_quant_matmul(
-                    batch,
-                    v_normed,
-                    wa,
-                    &layer.gate_up_proj,
-                    v_gate_up,
-                    m,
-                    false,
-                    true,
-                )?;
-            }
-
-            self.encode_quant_matmul(
-                batch,
-                v_gate_up,
-                wa,
-                &layer.down_proj,
-                v_hidden,
-                m,
-                true,
-                false,
-            )?;
-            if let Some(low_buf) = v_lora_low {
-                for &(a_idx, scale) in &active_loras {
-                    let adapter = &self.loras[a_idx];
-                    if let Some(pair) = adapter.layers[l_idx].down {
-                        self.encode_lora_pair(
-                            batch,
-                            v_gate_up,
-                            &adapter.arena,
-                            pair,
-                            low_buf,
-                            v_hidden,
-                            m,
-                            scale,
-                            h_u32,
-                            0,
+                            p.qkv_stride_u32,
+                            col_offset,
                             1,
                         )?;
                     }
@@ -1860,14 +1624,172 @@ impl MetalBi12lModel {
             }
         }
 
-        // 3. Final RMSNorm -> `normed`
+        // 2c. Fused QK-Norm + Neox RoPE + in-place KV pool scatter
+        batch.set_pipeline(&self.pipes.qk_rope_scatter)?;
+        batch.set_buffer(0, v.qkv)?;
+        batch.set_buffer(1, layer.q_norm.view(wa)?)?;
+        batch.set_buffer(2, layer.k_norm.view(wa)?)?;
+        batch.set_buffer(3, self.rope_offsets_buf.view())?;
+        batch.set_buffer(4, self.write_slots_buf.view())?;
+        batch.set_buffer(5, v.q_rot)?;
+        batch.set_buffer(6, k_view)?;
+        batch.set_buffer(7, v_view)?;
+        batch.set_bytes(8, &p.qk_p)?;
+        batch.dispatch_threadgroups(
+            (cfg.num_attention_heads + cfg.num_key_value_heads, m, 1),
+            (cfg.head_dim / 2, 1, 1),
+        )?;
+
+        // 2d. Zero-copy Tree-Indexed Paged GQA Attention -> `attn_out`
+        batch.set_pipeline(&self.pipes.paged_attn)?;
+        batch.set_buffer(0, v.q_rot)?;
+        batch.set_buffer(1, k_view)?;
+        batch.set_buffer(2, v_view)?;
+        batch.set_buffer(3, self.slot_tables_buf.view())?;
+        batch.set_buffer(4, self.seq_lens_buf.view())?;
+        batch.set_buffer(5, v.attn)?;
+        batch.set_bytes(6, &p.attn_p)?;
+        batch.dispatch_threadgroups((cfg.num_attention_heads, m, 1), (32, 1, 1))?;
+
+        // 2e. Output projection fused directly with residual add (`hidden += o_proj(attn)`)!
+        self.encode_quant_matmul(batch, v.attn, wa, &layer.o_proj, v.hidden, m, true, false)?;
+        if let Some(low_buf) = v.lora_low {
+            for &(a_idx, scale) in active_loras {
+                let adapter = &self.loras[a_idx];
+                if let Some(pair) = adapter.layers[l_idx].o {
+                    self.encode_lora_pair(
+                        batch,
+                        v.attn,
+                        &adapter.arena,
+                        pair,
+                        low_buf,
+                        v.hidden,
+                        m,
+                        scale,
+                        p.h_u32,
+                        0,
+                        1,
+                    )?;
+                }
+            }
+        }
+
+        // 2f. Zero-barrier 1-SG Post-attention RMSNorm -> `normed`
         batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, v_hidden)?;
-        batch.set_buffer(1, self.weights.final_norm.view(wa)?)?;
-        batch.set_buffer(2, v_normed)?;
-        batch.set_bytes(3, &norm_p)?;
+        batch.set_buffer(0, v.hidden)?;
+        batch.set_buffer(1, layer.post_attn_norm.view(wa)?)?;
+        batch.set_buffer(2, v.normed)?;
+        batch.set_bytes(3, &p.norm_p)?;
         batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
 
+        self.encode_backbone_mlp(batch, l_idx, m, p, v, active_loras)
+    }
+
+    fn encode_backbone_mlp(
+        &self,
+        batch: &mut CommandBatch,
+        l_idx: usize,
+        m: usize,
+        p: BackboneLayerParams,
+        v: BackboneScratchViews<'_>,
+        active_loras: &[(usize, f32)],
+    ) -> Result<()> {
+        let cfg = &self.weights.config;
+        let layer = &self.weights.layers[l_idx];
+        let wa = &self.weights.weight_arena;
+
+        let layer_has_gate_up_lora = active_loras
+            .iter()
+            .any(|&(a_idx, _)| self.loras[a_idx].layers[l_idx].has_gate_or_up());
+        if layer_has_gate_up_lora
+            && let (Some(raw_buf), Some(low_buf)) = (v.gate_up_raw, v.lora_low)
+        {
+            self.encode_quant_matmul(
+                batch,
+                v.normed,
+                wa,
+                &layer.gate_up_proj,
+                raw_buf,
+                m,
+                false,
+                false,
+            )?;
+            for &(a_idx, scale) in active_loras {
+                let adapter = &self.loras[a_idx];
+                let ll = &adapter.layers[l_idx];
+                for (pair_opt, col_offset) in [(ll.gate, 0), (ll.up, 1)] {
+                    if let Some(pair) = pair_opt {
+                        self.encode_lora_pair(
+                            batch,
+                            v.normed,
+                            &adapter.arena,
+                            pair,
+                            low_buf,
+                            raw_buf,
+                            m,
+                            scale,
+                            p.inter_u32 * 2,
+                            col_offset,
+                            2,
+                        )?;
+                    }
+                }
+            }
+            let swi_pipe = self.pipes.swiglu_interleaved.as_ref().ok_or_else(|| {
+                MetalError::Execution("swiglu_interleaved pipeline not initialized".to_owned())
+            })?;
+            let swi_p = SwiGluParams {
+                m: p.m_u32,
+                inter: p.inter_u32,
+            };
+            batch.set_pipeline(swi_pipe)?;
+            batch.set_buffer(0, raw_buf)?;
+            batch.set_buffer(1, v.gate_up)?;
+            batch.set_bytes(2, &swi_p)?;
+            batch.dispatch_threads((cfg.intermediate_size, m, 1), (64, 1, 1))?;
+        } else {
+            self.encode_quant_matmul(
+                batch,
+                v.normed,
+                wa,
+                &layer.gate_up_proj,
+                v.gate_up,
+                m,
+                false,
+                true,
+            )?;
+        }
+
+        self.encode_quant_matmul(
+            batch,
+            v.gate_up,
+            wa,
+            &layer.down_proj,
+            v.hidden,
+            m,
+            true,
+            false,
+        )?;
+        if let Some(low_buf) = v.lora_low {
+            for &(a_idx, scale) in active_loras {
+                let adapter = &self.loras[a_idx];
+                if let Some(pair) = adapter.layers[l_idx].down {
+                    self.encode_lora_pair(
+                        batch,
+                        v.gate_up,
+                        &adapter.arena,
+                        pair,
+                        low_buf,
+                        v.hidden,
+                        m,
+                        scale,
+                        p.h_u32,
+                        0,
+                        1,
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1958,4 +1880,139 @@ struct ScratchSlots {
     gate_up: (usize, usize),
     gate_up_raw: Option<(usize, usize)>,
     lora_low: Option<(usize, usize)>,
+}
+
+struct FlattenedCandidateBatch {
+    flat_tokens: Vec<u32>,
+    rope_offsets: Vec<u32>,
+    write_slots: Vec<u32>,
+    seq_lens: Vec<u32>,
+    slot_tables: Vec<u32>,
+    per_row_gather: Vec<u32>,
+    cand_row_ranges: Vec<(usize, usize, usize)>,
+    max_seq_stride: usize,
+}
+
+struct EagleScratchSlots {
+    tok_emb: (usize, usize),
+    fused: (usize, usize),
+    hidden: (usize, usize),
+    normed: (usize, usize),
+    qkv: (usize, usize),
+    q_rot: (usize, usize),
+    attn: (usize, usize),
+    gate_up: (usize, usize),
+}
+
+#[derive(Clone, Copy)]
+struct EagleScratchViews<'a> {
+    tok_emb: BufferView<'a>,
+    fused: BufferView<'a>,
+    hidden: BufferView<'a>,
+    normed: BufferView<'a>,
+    qkv: BufferView<'a>,
+    q_rot: BufferView<'a>,
+    attn: BufferView<'a>,
+    gate_up: BufferView<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct BackboneScratchViews<'a> {
+    hidden: BufferView<'a>,
+    normed: BufferView<'a>,
+    qkv: BufferView<'a>,
+    q_rot: BufferView<'a>,
+    attn: BufferView<'a>,
+    gate_up: BufferView<'a>,
+    gate_up_raw: Option<BufferView<'a>>,
+    lora_low: Option<BufferView<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct BackboneLayerParams {
+    m_u32: u32,
+    h_u32: u32,
+    q_dim_u32: u32,
+    kv_dim_u32: u32,
+    qkv_stride_u32: u32,
+    inter_u32: u32,
+    norm_p: NormParams,
+    qk_p: QkRopeParams,
+    attn_p: PagedAttnParams,
+}
+
+impl BackboneLayerParams {
+    #[allow(clippy::cast_precision_loss)]
+    fn new(cfg: &MetalModelConfig, m: usize, max_seq_stride: usize) -> Self {
+        let m_u32 = u32::try_from(m).unwrap_or(0);
+        let h_u32 = u32::try_from(cfg.hidden_size).unwrap_or(0);
+        let n_heads_u32 = u32::try_from(cfg.num_attention_heads).unwrap_or(0);
+        let n_kv_u32 = u32::try_from(cfg.num_key_value_heads).unwrap_or(0);
+        let head_dim_u32 = u32::try_from(cfg.head_dim).unwrap_or(0);
+        let q_dim_u32 = n_heads_u32 * head_dim_u32;
+        let kv_dim_u32 = n_kv_u32 * head_dim_u32;
+        let qkv_stride_u32 = q_dim_u32 + 2 * kv_dim_u32;
+        let inter_u32 = u32::try_from(cfg.intermediate_size).unwrap_or(0);
+        Self {
+            m_u32,
+            h_u32,
+            q_dim_u32,
+            kv_dim_u32,
+            qkv_stride_u32,
+            inter_u32,
+            norm_p: NormParams {
+                m: m_u32,
+                d: h_u32,
+                eps: cfg.rms_norm_eps,
+            },
+            qk_p: QkRopeParams {
+                m: m_u32,
+                n_heads: n_heads_u32,
+                n_kv: n_kv_u32,
+                head_dim: head_dim_u32,
+                eps: cfg.rms_norm_eps,
+                rope_theta: cfg.rope_theta,
+                has_qk_norm: 1,
+            },
+            attn_p: PagedAttnParams {
+                m: m_u32,
+                n_heads: n_heads_u32,
+                n_kv: n_kv_u32,
+                head_dim: head_dim_u32,
+                max_seq_stride: u32::try_from(max_seq_stride).unwrap_or(1),
+                scale: 1.0_f32 / (cfg.head_dim as f32).sqrt(),
+            },
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_candidate_scores(
+    cands: &[Vec<u32>],
+    cand_row_ranges: &[(usize, usize, usize)],
+    out_lps: &[f32],
+    gather_width: usize,
+    closure_len: usize,
+    closure_weight: f32,
+    use_closure: bool,
+    results: &mut [f32],
+) {
+    for &(c_idx, start_row, active_steps) in cand_row_ranges {
+        let cand_len = cands[c_idx].len();
+        for s in 0..cand_len.saturating_sub(1) {
+            let row = start_row + s;
+            results[c_idx] += out_lps[row * gather_width];
+        }
+        if use_closure && active_steps >= 1 {
+            let last_row = start_row + active_steps - 1;
+            let p_base = last_row * gather_width + 1;
+            let p_slice = &out_lps[p_base..p_base + closure_len];
+            let max_lp = p_slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if max_lp.is_finite() {
+                let sum_exp: f32 = p_slice.iter().map(|&x| (x - max_lp).exp()).sum();
+                let closure_lp = (max_lp + sum_exp.max(1e-12).ln()).clamp(-9.5, 0.0);
+                results[c_idx] += closure_weight * closure_lp;
+            }
+        }
+    }
 }
