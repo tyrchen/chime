@@ -579,7 +579,92 @@ pub(crate) fn plan_f16_norm<'a, S: TensorSource>(
     Ok(builder.push_chunks(vec![chunk]))
 }
 
-#[allow(clippy::too_many_lines)]
+fn plan_qwen3_layer<'a, S: TensorSource>(
+    builder: &mut ArenaBuilder<'a>,
+    src: &'a S,
+    idx: usize,
+    linear_bits: u32,
+    group_size: u32,
+) -> Result<MetalQwen3Layer> {
+    let p = format!("model.layers.{idx}");
+    if src
+        .tensor_view(&format!("{p}.self_attn.q_proj.bias"))
+        .is_some()
+        || src
+            .tensor_view(&format!("{p}.self_attn.k_proj.bias"))
+            .is_some()
+        || src
+            .tensor_view(&format!("{p}.self_attn.v_proj.bias"))
+            .is_some()
+    {
+        return Err(MetalError::Weights(format!(
+            "layer {idx} has attention biases (unsupported by Qwen3 native Metal 3.1 path)"
+        )));
+    }
+    let input_norm = plan_f16_norm(builder, src, &format!("{p}.input_layernorm.weight"))?;
+    let qkv_proj = plan_quant_linear(
+        builder,
+        src,
+        &[
+            format!("{p}.self_attn.q_proj"),
+            format!("{p}.self_attn.k_proj"),
+            format!("{p}.self_attn.v_proj"),
+        ],
+        linear_bits,
+        group_size,
+    )?;
+    let qn_name = format!("{p}.self_attn.q_norm.weight");
+    let kn_name = format!("{p}.self_attn.k_norm.weight");
+    let (q_norm, k_norm, has_qk_norm) =
+        if src.tensor_view(&qn_name).is_some() && src.tensor_view(&kn_name).is_some() {
+            (
+                plan_f16_norm(builder, src, &qn_name)?,
+                plan_f16_norm(builder, src, &kn_name)?,
+                true,
+            )
+        } else {
+            (input_norm, input_norm, false)
+        };
+    let o_proj = plan_quant_linear(
+        builder,
+        src,
+        &[format!("{p}.self_attn.o_proj")],
+        linear_bits,
+        group_size,
+    )?;
+    let post_attn_norm = plan_f16_norm(
+        builder,
+        src,
+        &format!("{p}.post_attention_layernorm.weight"),
+    )?;
+    let gate_up_proj = plan_interleaved_gate_up(
+        builder,
+        src,
+        &format!("{p}.mlp.gate_proj"),
+        &format!("{p}.mlp.up_proj"),
+        linear_bits,
+        group_size,
+    )?;
+    let down_proj = plan_quant_linear(
+        builder,
+        src,
+        &[format!("{p}.mlp.down_proj")],
+        linear_bits,
+        group_size,
+    )?;
+    Ok(MetalQwen3Layer {
+        input_norm,
+        qkv_proj,
+        q_norm,
+        k_norm,
+        has_qk_norm,
+        o_proj,
+        post_attn_norm,
+        gate_up_proj,
+        down_proj,
+    })
+}
+
 fn load_qwen3_from_source<S: TensorSource>(
     ctx: &MetalContext,
     config: MetalModelConfig,
@@ -621,83 +706,7 @@ fn load_qwen3_from_source<S: TensorSource>(
 
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
     for idx in 0..config.num_hidden_layers {
-        let p = format!("model.layers.{idx}");
-        if src
-            .tensor_view(&format!("{p}.self_attn.q_proj.bias"))
-            .is_some()
-            || src
-                .tensor_view(&format!("{p}.self_attn.k_proj.bias"))
-                .is_some()
-            || src
-                .tensor_view(&format!("{p}.self_attn.v_proj.bias"))
-                .is_some()
-        {
-            return Err(MetalError::Weights(format!(
-                "layer {idx} has attention biases (unsupported by Qwen3 native Metal 3.1 path)"
-            )));
-        }
-        let input_norm = plan_f16_norm(&mut builder, src, &format!("{p}.input_layernorm.weight"))?;
-        let qkv_proj = plan_quant_linear(
-            &mut builder,
-            src,
-            &[
-                format!("{p}.self_attn.q_proj"),
-                format!("{p}.self_attn.k_proj"),
-                format!("{p}.self_attn.v_proj"),
-            ],
-            linear_bits,
-            g,
-        )?;
-        let qn_name = format!("{p}.self_attn.q_norm.weight");
-        let kn_name = format!("{p}.self_attn.k_norm.weight");
-        let (q_norm, k_norm, has_qk_norm) =
-            if src.tensor_view(&qn_name).is_some() && src.tensor_view(&kn_name).is_some() {
-                (
-                    plan_f16_norm(&mut builder, src, &qn_name)?,
-                    plan_f16_norm(&mut builder, src, &kn_name)?,
-                    true,
-                )
-            } else {
-                (input_norm, input_norm, false)
-            };
-        let o_proj = plan_quant_linear(
-            &mut builder,
-            src,
-            &[format!("{p}.self_attn.o_proj")],
-            linear_bits,
-            g,
-        )?;
-        let post_attn_norm = plan_f16_norm(
-            &mut builder,
-            src,
-            &format!("{p}.post_attention_layernorm.weight"),
-        )?;
-        let gate_up_proj = plan_interleaved_gate_up(
-            &mut builder,
-            src,
-            &format!("{p}.mlp.gate_proj"),
-            &format!("{p}.mlp.up_proj"),
-            linear_bits,
-            g,
-        )?;
-        let down_proj = plan_quant_linear(
-            &mut builder,
-            src,
-            &[format!("{p}.mlp.down_proj")],
-            linear_bits,
-            g,
-        )?;
-        layers.push(MetalQwen3Layer {
-            input_norm,
-            qkv_proj,
-            q_norm,
-            k_norm,
-            has_qk_norm,
-            o_proj,
-            post_attn_norm,
-            gate_up_proj,
-            down_proj,
-        });
+        layers.push(plan_qwen3_layer(&mut builder, src, idx, linear_bits, g)?);
     }
 
     let final_norm = plan_f16_norm(&mut builder, src, "model.norm.weight")?;
@@ -832,4 +841,66 @@ pub fn load_optional_tensors_f32(path: &Path, names: &[&str]) -> Result<F32Tenso
 /// Returns [`MetalError`] if files are missing, shapes/dtypes mismatch, or Metal allocation fails.
 pub fn load_bi12l_weights(ctx: &MetalContext, model_dir: &Path) -> Result<LoadedBi12lWeights> {
     load_qwen3_weights(ctx, model_dir, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arena_builder_aligns_spans_and_reads_back_exact_bytes() {
+        if !MetalContext::is_available() {
+            return;
+        }
+        let ctx = MetalContext::new().expect("MetalContext::new");
+        let a = [0x11u8; 7];
+        let b1 = [0x22u8; 10];
+        let b2 = [0x33u8; 20];
+        let mut builder = ArenaBuilder::new();
+        let span_a = builder.push_slices_borrowed(vec![&a]);
+        let span_b = builder.push_slices_borrowed(vec![&b1, &b2]);
+
+        assert_eq!(span_a.offset, 0);
+        assert_eq!(span_a.len, 7);
+        assert_eq!(span_b.offset, ARENA_ALIGN);
+        assert_eq!(span_b.len, 30);
+
+        let (buf, total_bytes) = builder.build(&ctx).expect("ArenaBuilder::build");
+        assert_eq!(total_bytes, ARENA_ALIGN + 30);
+
+        let v_b = span_b.view(&buf).expect("span_b view");
+        assert_eq!(v_b.offset(), ARENA_ALIGN);
+        assert_eq!(v_b.len_bytes(), 30);
+
+        let raw = buf.read_vec::<u8>(total_bytes).expect("read_vec");
+        assert_eq!(&raw[0..7], &a);
+        assert_eq!(&raw[ARENA_ALIGN..ARENA_ALIGN + 10], &b1);
+        assert_eq!(&raw[ARENA_ALIGN + 10..ARENA_ALIGN + 30], &b2);
+
+        let oob = WeightSpan {
+            offset: total_bytes,
+            len: 64,
+        };
+        assert!(oob.view(&buf).is_err());
+    }
+
+    #[test]
+    fn model_config_effective_quant_and_head_dim_fallbacks() {
+        let json = r#"{
+            "vocab_size": 51648,
+            "hidden_size": 1024,
+            "num_hidden_layers": 12,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 0,
+            "intermediate_size": 3072,
+            "quantization": { "group_size": 64, "bits": 4, "embed_bits": 8 }
+        }"#;
+        let cfg: MetalModelConfig = serde_json::from_str(json).expect("parse MetalModelConfig");
+        assert_eq!(cfg.effective_head_dim(), 64);
+        let q = cfg.effective_quant();
+        assert_eq!(q.group_size, 64);
+        assert_eq!(q.bits, 4);
+        assert_eq!(q.embed_bits, Some(8));
+    }
 }
