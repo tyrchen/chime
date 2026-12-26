@@ -20,7 +20,17 @@ enum CandidateAppearance {
 
     /// 高度预算恒为 height/2：1.5287 是沿边肩部，不是高度。详见 docs/candidate-corner-geometry.md
     static func clampedRadius(_ radius: CGFloat, height: CGFloat) -> CGFloat {
-        min(max(0, radius), max(0, floor(height / 2)))
+        guard height.isFinite else {
+            if height == .infinity, radius.isFinite {
+                return max(0, radius)
+            }
+            return 0
+        }
+        let cap = max(0, floor(height / 2))
+        guard radius.isFinite else {
+            return radius == .infinity ? cap : 0
+        }
+        return min(max(0, radius), cap)
     }
 
     static func cellHeight(fontSize: CGFloat) -> CGFloat {
@@ -34,11 +44,13 @@ enum CandidateAppearance {
         cellHeight: CGFloat,
         continuous: Bool
     ) -> CornerStyle {
-        let resolvedPanel = clampedRadius(panelRadius, height: cellHeight + paddingV * 2)
-        let badgeInset = paddingV + (cellHeight - badgeHeight) / 2
+        let safePadV = paddingV.isFinite ? paddingV : 0
+        let safeCellH = cellHeight.isFinite ? cellHeight : 0
+        let resolvedPanel = clampedRadius(panelRadius, height: safeCellH + safePadV * 2)
+        let badgeInset = safePadV + (safeCellH - badgeHeight) / 2
         return CornerStyle(
             panelRadius: resolvedPanel,
-            cellRadius: clampedRadius(resolvedPanel - paddingV, height: cellHeight),
+            cellRadius: clampedRadius(resolvedPanel - safePadV, height: safeCellH),
             badgeRadius: clampedRadius(resolvedPanel - badgeInset, height: badgeHeight),
             continuous: continuous
         )

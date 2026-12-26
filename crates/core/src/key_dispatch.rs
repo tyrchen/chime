@@ -424,12 +424,16 @@ impl ChimeEngine {
         new_raw: &str,
         now_epoch_secs: u64,
     ) -> EngineResponse {
+        /// Maximum composing keystroke length accepted by `edit_preedit_raw` (~80+ syllables) to
+        /// prevent multi-second Viterbi UI freezes on adversarial or buggy client payloads.
+        const MAX_PREEDIT_RAW_BYTES: usize = 256;
         let Some(idx) = self.touch_session(session_id) else {
             return EngineResponse::default();
         };
         let cleaned: String = new_raw
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '\'')
+            .take(MAX_PREEDIT_RAW_BYTES)
             .collect();
         self.sessions[idx].composing.initial_rejected_top1 = None;
         self.sessions[idx]
