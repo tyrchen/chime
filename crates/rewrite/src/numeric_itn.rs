@@ -1432,8 +1432,10 @@ fn reduce_canonical_multi_zh_numerals(input: &str) -> String {
             continue;
         }
         let prev_is_zh_clock_or_lunar = span.start >= 2
-            && matches!(chars[span.start - 1], '点' | '月')
-            && is_zh_int_char(chars[span.start - 2]);
+            && ((chars[span.start - 1] == '点' && is_zh_int_char(chars[span.start - 2]))
+                || (chars[span.start - 1] == '月'
+                    && (is_zh_int_char(chars[span.start - 2])
+                        || matches!(chars[span.start - 2], '正' | '腊'))));
         if prev_is_zh_clock_or_lunar {
             continue;
         }

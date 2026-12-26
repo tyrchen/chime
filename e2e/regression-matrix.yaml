@@ -1,5 +1,5 @@
-# Chime macOS / Cross-Layer Regression Matrix (`clade:VP-52`, `clade:VP-54`, `UMEM-01MA7VK4XNZJZ9AP5DZ6GJHEAV`)
-# Maps REG-001..REG-080 1:1 to Swift XCTest E2E and regression tests verified by `make swift-test` / `make e2e`.
+# Chime macOS / Cross-Layer Regression Matrix (`clade:VP-52`, `clade:VP-54`, `clade:VP-55`, `UMEM-01MA7VK4XNZJZ9AP5DZ6GJHEAV`)
+# Maps REG-001..REG-144 1:1 to Swift XCTest E2E and regression tests verified by `make swift-test` / `make e2e`.
 version: 1
 suite: ChimeIMETests
 entries:
@@ -404,3 +404,345 @@ entries:
     test: EndToEndDeepLifecycleTests/testInputSourceRegistrarEmptyLegacyListReturnsNil
     area: macos15-registration
     summary: Empty legacy HIToolbox enabled sources list returns nil without writes
+  - id: REG-081
+    e2e_id: E2E-1985
+    test: EndToEndMatrixLifecycleTests/testModifierToggleAllSevenRulesPairwiseKeyAndSideMatrix
+    area: modifier-chords
+    summary: Pairwise truth table across all 7 modifier toggle rules and 4 physical shift/control keys
+  - id: REG-082
+    e2e_id: E2E-1986
+    test: EndToEndMatrixLifecycleTests/testModifierToggleChordTaintingAcrossCmdOptCtrlShiftCombos
+    area: modifier-chords
+    summary: Chord tainting across Cmd/Opt/Ctrl/Shift release tails prevents spurious flips and recovers on clean tap
+  - id: REG-083
+    e2e_id: E2E-1987
+    test: EndToEndMatrixLifecycleTests/testModifierToggleHoldDurationBoundaryAndCooldownMatrix
+    area: modifier-chords
+    summary: Modifier tap duration boundary (0.35s) and 150ms toggle cooldown enforcement
+  - id: REG-084
+    e2e_id: E2E-1988
+    test: EndToEndMatrixLifecycleTests/testModifierToggleCapsLockRuleAndNonTargetKeyRejection
+    area: modifier-caps-lock
+    summary: Modifier state machine caps_lock rule rejects non-Caps keys, chords, and IPC duplicates
+  - id: REG-085
+    e2e_id: E2E-1989
+    issue: "#118"
+    test: EndToEndMatrixLifecycleTests/testCapsLockFullActionMatrixTapShiftChordTimestampAndHardware
+    area: modifier-caps-lock
+    summary: CapsLock toggle state full action matrix across hardware lock, 5ms timestamp dedup, chords, and Shift+Caps
+  - id: REG-086
+    e2e_id: E2E-1990
+    issue: "#87"
+    test: EndToEndMatrixLifecycleTests/testVoiceTriggerPolicyFullModePhaseMatrix
+    area: voice-trigger
+    summary: Exhaustive VoiceTriggerPolicy matrix across hold/hybrid/toggle modes and idle/arming/recording/finishing phases
+  - id: REG-087
+    e2e_id: E2E-1991
+    issue: "#87"
+    test: EndToEndMatrixLifecycleTests/testVoiceTriggerModeResolutionAliasesAndHotkeySpecMatrix
+    area: voice-trigger
+    summary: VoiceTriggerMode alias resolution and VoiceHotkeySpec matching across all 6 hotkeys with stripped IMK bit fallback
+  - id: REG-088
+    e2e_id: E2E-1992
+    test: EndToEndMatrixLifecycleTests/testCandidateThemePaletteAllSevenThemesLightAndDarkColors
+    area: appearance-geometry
+    summary: All 7 CandidateThemePalette themes resolve valid dynamic colors under Aqua and DarkAqua appearances
+  - id: REG-089
+    e2e_id: E2E-1993
+    issue: "#61"
+    test: EndToEndMatrixLifecycleTests/testCandidateAppearanceMaterialRadiiPaddingAndFontSizeMatrix
+    area: appearance-geometry
+    summary: Pairwise CandidateAppearance matrix across materials, radii, paddings, continuous/circular curves, and font sizes 12-48
+  - id: REG-090
+    e2e_id: E2E-1994
+    issue: "#42"
+    test: EndToEndMatrixLifecycleTests/testNetworkProxyAllSchemesBareHostPortsAndApplyConfiguration
+    area: network-proxy
+    summary: NetworkProxy parses http/https/socks/socks5/socks5h and bare host:port and applies to URLSessionConfiguration
+  - id: REG-091
+    e2e_id: E2E-1995
+    test: EndToEndMatrixLifecycleTests/testEditableVoiceTargetPolicyRolesTerminalsOverlaysAndBackground
+    area: voice-target-policy
+    summary: Editable voice target policy matrix covering foreground inputs, overlays, terminals, own windows, background apps, and AX roles
+  - id: REG-092
+    e2e_id: E2E-1996
+    test: EndToEndMatrixLifecycleTests/testClientKeyInputQwertyFallbackAll26LettersWithShiftAndCaps
+    area: keyboard-sandbox
+    summary: Hardware keyCode ASCII fallback resolves all 26 US-QWERTY letters in lower/upper/CapsLock and blocks shortcut mods
+  - id: REG-093
+    e2e_id: E2E-1997
+    test: EndToEndMatrixLifecycleTests/testClientMarkUpdateAllStateTransitionsAndAttributedPayload
+    area: imk-marked-text
+    summary: Exhaustive 8-case ClientMarkUpdate transition table and TSM NSAttributedString marked payload construction
+  - id: REG-094
+    e2e_id: E2E-1998
+    issue: "#118"
+    test: EndToEndMatrixLifecycleTests/testMenuIconRendererAllFourBadgeStylesAndCustomGlyphTrim
+    area: menu-bar-badge
+    summary: Menu icon renderer generates 16x16 template images across all 4 badge styles and trimmed custom glyphs
+  - id: REG-095
+    e2e_id: E2E-1999
+    test: EndToEndMatrixLifecycleTests/testVoiceConfigEffectiveIdleTimeoutAndChunkTextBoundaryMatrix
+    area: voice-commit-diff
+    summary: VoiceConfig idle timeout clamping and chunkTextForIMK boundary splitting across maxChars limits
+  - id: REG-096
+    e2e_id: E2E-2000
+    issue: "#118"
+    test: EndToEndMatrixLifecycleTests/testHardwareCapsLockDelayOverrideParserAllValidAndInvalidOutputs
+    area: modifier-caps-lock
+    summary: hidutil CapsLockDelayOverride output parser handles valid 0-200ms integers and rejects out-of-range/garbage output
+  - id: REG-097
+    e2e_id: E2E-2001
+    test: EndToEndMatrixLifecycleTests/testSlotStoreMultiControllerActivateSwitchClientSwapAndTeardown
+    area: lifecycle-slot-store
+    summary: Multi-controller slot store activation, client-swap transient reset, mouse-click invalidation gating, and teardown
+  - id: REG-098
+    e2e_id: E2E-2002
+    test: EndToEndMatrixLifecycleTests/testSlotStoreReactivationAndNilSessionAllocatorSafety
+    area: lifecycle-slot-store
+    summary: Slot store ignores nil session allocation and resets transient state on reactivation without leaking sessions
+  - id: REG-099
+    e2e_id: E2E-2003
+    issue: "#117"
+    test: EndToEndMatrixLifecycleTests/testInputSourceActivationPolicyMultiSwitchTisVsWindowFocusSequence
+    area: input-source-policy
+    summary: Multi-step TIS input source switching vs intra-Chime focus transitions with resetEnabled toggle
+  - id: REG-100
+    e2e_id: E2E-2004
+    issue: "#124"
+    test: EndToEndMatrixLifecycleTests/testSurroundingSyncStateRealClientStubClientInterleavedLifecycle
+    area: surrounding-context
+    summary: Interleaved stub-client and real-client surrounding sync transitions preserve rolling context and clear at real doc start
+  - id: REG-101
+    e2e_id: E2E-2005
+    test: EndToEndMatrixLifecycleTests/testVoiceModelPackInstallVersionTierSwitchAdapterToggleAndCleanup
+    area: voice-pack-storage
+    summary: VoiceModelPack install, version/quant-parity inspection, personal adapter toggle/remove, Standard-to-Pro upgrade, and full cleanup
+  - id: REG-102
+    e2e_id: E2E-2006
+    test: EndToEndMatrixLifecycleTests/testVoiceModelPackEditTaggerInstallVersionAndCleanupLifecycle
+    area: voice-pack-storage
+    summary: VoiceModelPack edit_tagger validation, version tagging, and zero-residue removal
+  - id: REG-103
+    e2e_id: E2E-2007
+    issue: "#111"
+    test: EndToEndMatrixLifecycleTests/testInputSourceRegistrarMacOS15StagingDedupDiskRoundtripAndRestore
+    area: macos15-registration
+    summary: On-disk binary plist HIToolbox deduplication idempotency, third-party preservation, and active-source restore policy
+  - id: REG-104
+    e2e_id: E2E-2008
+    test: EndToEndMatrixLifecycleTests/testBridgeMultiTurnComposeSelectCommitAndSessionResetLifecycle
+    area: ffi-bridge
+    summary: Real CChimeFFI multi-turn compose, candidate selection, session reset, and forced commit lifecycle
+  - id: REG-105
+    e2e_id: E2E-2009
+    test: EndToEndMatrixLifecycleTests/testBridgeTwoConcurrentSessionsIsolatedCompositionAndModes
+    area: ffi-bridge
+    summary: Two concurrent CChimeFFI sessions isolate composition preedit/commits while sharing engine-global inline English state
+  - id: REG-106
+    e2e_id: E2E-2010
+    test: EndToEndMatrixLifecycleTests/testBridgeCandidatesSliceEditPreeditAndDemoteGlobalLifecycle
+    area: ffi-bridge
+    summary: Real CChimeFFI candidates_slice pagination, global candidate demotion, and raw preedit editing
+  - id: REG-107
+    e2e_id: E2E-2011
+    test: EndToEndMatrixLifecycleTests/testBridgeSyncContextExLiveContextAndVoiceBiasPromptLifecycle
+    area: ffi-bridge
+    summary: Bilateral surrounding sync_context_ex, live context ingestion, voice bias prompt generation, and live context clear
+  - id: REG-108
+    e2e_id: E2E-2012
+    test: EndToEndMatrixLifecycleTests/testBridgeUserSyncExportImportAndClearHabitsLifecycle
+    area: sync-and-import
+    summary: Two-engine CChimeFFI user habit export/import roundtrip, clear habits, and reload habits lifecycle
+  - id: REG-109
+    e2e_id: E2E-2013
+    test: EndToEndMatrixLifecycleTests/testBridgeConfusionToggleRollbackResetAndStatusJsonLifecycle
+    area: ffi-bridge
+    summary: Personal confusion upsert/disable/enable, evolution status DTO decode, entity consolidation, rollback, and reset via CChimeFFI
+  - id: REG-110
+    e2e_id: E2E-2014
+    test: EndToEndMatrixLifecycleTests/testBridgeTogglePunctuationPanguGridAndRuntimeCountersLifecycle
+    area: ffi-bridge
+    summary: Punctuation, pangu spacing, grid expansion toggles, status DTO, and runtime counters JSON via CChimeFFI
+  - id: REG-111
+    e2e_id: E2E-2015
+    test: EndToEndMatrixLifecycleTests/testBridgeVoiceRecordCommitCorrectionDebugAndPolishLifecycle
+    area: ffi-bridge
+    summary: Voice commit recording, correction feedback, debug telemetry event logging, and transcript polishing via CChimeFFI
+  - id: REG-112
+    e2e_id: E2E-2016
+    issue: "#61"
+    test: EndToEndMatrixLifecycleTests/testPanelBackdropVibrancyUpdateTintAndContentHostLifecycle
+    area: appearance-geometry
+    summary: PanelBackdrop MainActor content-host attach/replace, chrome tint/border update, and window size calculation
+  - id: REG-113
+    e2e_id: E2E-2017
+    test: EndToEndMatrixLifecycleTests/testMinimalSuffixEditRoundtripReconstructionOracle32Cases
+    area: voice-commit-diff
+    summary: Algebraic roundtrip oracle verifying apply(old, minimalSuffixEdit(old, new)) == new across 32 CJK/ASCII/emoji/surrogate cases
+  - id: REG-114
+    e2e_id: E2E-2018
+    test: EndToEndMatrixLifecycleTests/testMinimalSuffixEditMinimalityAndIdentityInvariants
+    area: voice-commit-diff
+    summary: MinimalSuffixEdit identity (0, empty) and pure-append zero-drop invariants
+  - id: REG-115
+    e2e_id: E2E-2019
+    test: EndToEndMatrixLifecycleTests/testVoiceResamplerSampleCountRatioOracleAcrossNineRates
+    area: voice-audio
+    summary: VoiceAudioResampler exact sample count ratio oracle across 9 hardware rates (8kHz to 192kHz)
+  - id: REG-116
+    e2e_id: E2E-2020
+    test: EndToEndMatrixLifecycleTests/testVoiceResamplerLinearScalingAndSuperpositionHomogeneity
+    area: voice-audio
+    summary: VoiceAudioResampler linearity (homogeneity and superposition) across boxcar decimation and linear interpolation
+  - id: REG-117
+    e2e_id: E2E-2021
+    test: EndToEndMatrixLifecycleTests/testVoiceResamplerDCPreservationAcrossAllRates
+    area: voice-audio
+    summary: VoiceAudioResampler preserves constant DC signal amplitude across all 9 sample rates
+  - id: REG-118
+    e2e_id: E2E-2022
+    issue: "#61"
+    test: EndToEndMatrixLifecycleTests/testCandidateAppearanceConcentricOrderingAndFormulaOracle
+    area: appearance-geometry
+    summary: Concentric corner geometry ordering (panel >= cell >= badge >= 0) and half-height upper bound invariants
+  - id: REG-119
+    e2e_id: E2E-2023
+    test: EndToEndMatrixLifecycleTests/testCandidateAppearanceCornerStyleApplyLayerContract
+    area: appearance-geometry
+    summary: CornerStyle applies exact cornerRadius and continuous/circular cornerCurve to CALayer and safely ignores nil
+  - id: REG-120
+    e2e_id: E2E-2024
+    issue: "#118"
+    test: EndToEndMatrixLifecycleTests/testMenuIconRendererCustomGlyphIdempotencyAndMaxLengthOracle
+    area: menu-bar-badge
+    summary: Menu icon custom glyph resolution idempotency, non-emptiness, and 2-character upper bound oracle
+  - id: REG-121
+    e2e_id: E2E-2025
+    issue: "#123"
+    test: EndToEndMatrixLifecycleTests/testSurroundingRangeDocumentBoundAndStaleLengthContractOracle
+    area: imk-safety
+    summary: SurroundingRange document-bound oracle and stale-length (#123) bounded-left/nil-right contract
+  - id: REG-122
+    e2e_id: E2E-2026
+    test: EndToEndMatrixLifecycleTests/testBridgeDTOsChimeConfigAndFuzzyCodableRoundtripInvariance
+    area: ffi-contract
+    summary: Non-default ChimeConfigDTO, ChimeFuzzyDTO, and ChimeVoiceConfigDTO lossless JSON Codable roundtrip
+  - id: REG-123
+    e2e_id: E2E-2027
+    test: EndToEndMatrixLifecycleTests/testBridgeDTOsEvolutionReportAndConfusionCodableRoundtrip
+    area: ffi-contract
+    summary: ChimePersonalConfusionDTO, ChimeDailyEvolutionReportDTO, and ChimeEvolutionStatusDTO Codable roundtrip and Identifiable IDs
+  - id: REG-124
+    e2e_id: E2E-2028
+    test: EndToEndMatrixLifecycleTests/testVoiceChunkTextForIMKLosslessConcatenationAndBoundOracle
+    area: voice-commit-diff
+    summary: chunkTextForIMK lossless concatenation and per-chunk length bound across diverse Unicode/CJK/emoji corpora
+  - id: REG-125
+    e2e_id: E2E-2029
+    test: EndToEndMatrixLifecycleTests/testDiagnosticsFeedbackURLContainsSummaryAndValidEncoding
+    area: diagnostics-privacy
+    summary: Diagnostics GitHub feedback URL query encoding preserves full diagnostic summary and title prefix
+  - id: REG-126
+    e2e_id: E2E-2030
+    test: EndToEndMatrixLifecycleTests/testVoiceModelPackFormatByteCountMonotonicAndUnitsOracle
+    area: voice-pack-storage
+    summary: VoiceModelPack byte count formatting units (MB/GB) and exact recursive directory byte sum
+  - id: REG-127
+    e2e_id: E2E-2031
+    test: EndToEndMatrixLifecycleTests/testVoiceModelPackSha256HexKnownVectorAndDeterminism
+    area: voice-pack-storage
+    summary: VoiceModelPack.sha256Hex matches FIPS 180-4 test vectors deterministically
+  - id: REG-128
+    e2e_id: E2E-2032
+    test: EndToEndMatrixLifecycleTests/testBridgeConfigJsonRoundtripPreservesAllModifiedFields
+    area: ffi-contract
+    summary: CChimeFFI set_config_json -> get_config_json roundtrip persists scheme, page_size, font size, fuzzy, and voice trigger mode
+  - id: REG-129
+    e2e_id: E2E-2033
+    test: EndToEndMatrixLifecycleTests/testVoiceResamplerHostileRatesAndNonFiniteSamplesSafe
+    area: voice-audio
+    summary: VoiceAudioResampler safely rejects negative/zero/NaN/Inf rates and tolerates non-finite samples without crashing
+  - id: REG-130
+    e2e_id: E2E-2034
+    issue: "#61"
+    test: EndToEndMatrixLifecycleTests/testCandidateAppearanceNonFiniteAndExtremeRadiiAndFontSizes
+    area: appearance-geometry
+    summary: CandidateAppearance.cornerStyle guarantees finite non-negative radii across NaN/Inf/-Inf/extreme panelRadius, paddingV, and cellHeight
+  - id: REG-131
+    e2e_id: E2E-2035
+    issue: "#42"
+    test: EndToEndMatrixLifecycleTests/testNetworkProxyMalformedBadSchemeBadPortAndWhitespaceURLs
+    area: network-proxy
+    summary: NetworkProxy rejects malformed, bad-scheme, bad-port, and whitespace proxy URLs without mutating URLSessionConfiguration
+  - id: REG-132
+    e2e_id: E2E-2036
+    test: EndToEndMatrixLifecycleTests/testVoiceModelPackCorruptJsonZeroByteFilesAndMissingDirs
+    area: voice-pack-storage
+    summary: VoiceModelPack rejects missing dirs and zero-byte model files and falls back cleanly on corrupt metadata JSON
+  - id: REG-133
+    e2e_id: E2E-2037
+    issue: "#118"
+    test: EndToEndMatrixLifecycleTests/testMenuIconRendererHostileBidiControlZeroWidthAndZwjTorture
+    area: menu-bar-badge
+    summary: Menu icon renderer strips BiDi overrides/isolates, zero-width chars, NUL/control bytes, and bounds ZWJ/long glyphs
+  - id: REG-134
+    e2e_id: E2E-2038
+    issue: "#105"
+    test: EndToEndMatrixLifecycleTests/testSurroundingRangeHostileOverflowNegativeAndNSNotFoundBounds
+    area: imk-safety
+    summary: SurroundingRange handles NSNotFound, Int.max overflow, negative document lengths, and negative limits without crashing
+  - id: REG-135
+    e2e_id: E2E-2039
+    test: EndToEndMatrixLifecycleTests/testModifierToggle200EventAlternatingChordFuzzTorture
+    area: modifier-chords
+    summary: 200-event alternating chord/activity/long-hold/clean-tap fuzz produces exact expected toggle count
+  - id: REG-136
+    e2e_id: E2E-2040
+    issue: "#118"
+    test: EndToEndMatrixLifecycleTests/testCapsLock200EventFuzzWithBouncesDuplicatesChordsAndShiftCaps
+    area: modifier-caps-lock
+    summary: 200-event CapsLock fuzz with timestamp duplicates, stale key-ups, Cmd chords, and Shift+Caps cycles remains exact
+  - id: REG-137
+    e2e_id: E2E-2041
+    issue: "#87"
+    test: EndToEndMatrixLifecycleTests/testVoiceTriggerPolicy200StepFuzzAcrossAllModesAndPhases
+    area: voice-trigger
+    summary: 200-step VoiceTriggerPolicy fuzz preserves chord-guard, disarmed-guard, and activity-guard invariants across all modes
+  - id: REG-138
+    e2e_id: E2E-2042
+    issue: "#111"
+    test: EndToEndMatrixLifecycleTests/testInputSourceRegistrarHostileAndCorruptPlistFilesNoCrash
+    area: macos15-registration
+    summary: InputSourceRegistrar safely handles corrupt binary plist files and wrong-typed plist entries
+  - id: REG-139
+    e2e_id: E2E-2043
+    test: EndToEndMatrixLifecycleTests/testDiagnosticsRingBufferOverflowCapAt20EventsAndThreadSafety
+    area: diagnostics-privacy
+    summary: Concurrent IMK exception logging enforces 20-event ring buffer cap safely across threads
+  - id: REG-140
+    e2e_id: E2E-2044
+    test: EndToEndMatrixLifecycleTests/testBridgeNullHandlesInvalidSessionsAndMalformedJsonSafety
+    area: ffi-bridge
+    summary: Exhaustive CChimeFFI null handle, invalid session ID, malformed JSON, and missing asset safety checks
+  - id: REG-141
+    e2e_id: E2E-2045
+    test: EndToEndMatrixLifecycleTests/testBridgeVoiceNullHandleAndInvalidStylePolishSafety
+    area: ffi-bridge
+    summary: Voice CChimeFFI null handles, empty/unknown style polish, and null selection intent classifier safety
+  - id: REG-142
+    e2e_id: E2E-2046
+    test: EndToEndMatrixLifecycleTests/testBridgeRescoreGuidedWithNullCallbackAndZeroGenSafety
+    area: ffi-bridge
+    summary: Guided rescore C-ABI safely handles null engine, nil scorer callback, and invalid session IDs
+  - id: REG-143
+    e2e_id: E2E-2047
+    test: EndToEndMatrixLifecycleTests/testClientKeyInputHostileKeyCodesControlBytesAndMultiScalarCharacters
+    area: keyboard-sandbox
+    summary: ChimeKeyInput ASCII fallback handles unknown keyCodes, emoji/CJK characters, control bytes, and shortcut mods safely
+  - id: REG-144
+    e2e_id: E2E-2048
+    issue: "#42"
+    test: EndToEndMatrixLifecycleTests/testNetworkProxyConcurrentReadsAndWritesThreadSafety
+    area: network-proxy
+    summary: Concurrent 200-iteration read/write stress test confirms ChimeNetworkProxy NSLock thread safety

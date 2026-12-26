@@ -172,6 +172,9 @@ pub unsafe extern "C" fn chime_set_config_json(
     unsafe {
         with_engine_mut(engine, false, |eng| {
             let raw = CStr::from_ptr(config_json).to_string_lossy();
+            if !raw.trim_start().starts_with('{') {
+                return false;
+            }
             let Ok(new_cfg) = serde_json::from_str::<ChimeConfig>(&raw) else {
                 return false;
             };

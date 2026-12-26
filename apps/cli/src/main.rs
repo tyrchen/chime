@@ -22,8 +22,9 @@ use chime_core::{
 };
 use chime_decoder::{Candidate, DecodeContext, LatticeDecoder, NeuralReranker};
 use chime_lexicon::{
-    CompiledDict, CompiledDictBuilder, Lexicon, build_comprehensive_lexicon, parse_bdict_bytes,
-    parse_rime_dict_yaml, parse_scel_bytes, parse_tsv_dict,
+    CompiledDict, CompiledDictBuilder, Lexicon, build_comprehensive_lexicon,
+    decode_dict_text_bytes, parse_bdict_bytes, parse_rime_dict_yaml, parse_scel_bytes,
+    parse_tsv_dict,
 };
 use chime_neural::{AsyncRerankHandle, LoraMountSpec, LoraRouting, TinyModelBuilder};
 use chime_phonetics::ShuangpinScheme;
@@ -1301,7 +1302,8 @@ fn load_third_party_to_lexicon(path: &Path) -> Result<Lexicon> {
     } else if ext == "bdict" {
         parse_bdict_bytes(&fs::read(path)?, &mut lex)?;
     } else {
-        let text = fs::read_to_string(path)?;
+        let bytes = fs::read(path)?;
+        let text = decode_dict_text_bytes(&bytes);
         if path.to_string_lossy().ends_with(".dict.yaml") {
             let _ = parse_rime_dict_yaml(&text, &mut lex);
         } else {
