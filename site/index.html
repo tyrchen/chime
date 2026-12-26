@@ -155,7 +155,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.45.1 · Tensa 0.12 零 unsafe 原生 Metal 3.1 + 1,024 项正交 E2E 并发与数值加固 + 强类型生命周期闭环 + 无冲突 Caps Lock + 统一中文数字 ITN）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.45.2 · Tensa 0.12 零 unsafe 原生 Metal 3.1 + 2,048 项正交 E2E 全链路加固 + 强类型生命周期闭环 + 无冲突 Caps Lock + 统一中文数字 ITN）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -247,7 +247,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.36.0–v0.45.1</code> · <strong>Tensa 0.12 全栈零 MLX / 零 <code>unsafe</code> 原生 Metal 3.1（键盘 + <code>tensa-qwen3</code>/<code>tensa-qwen3-asr</code> + 1,024 项正交 E2E 并发/数值加固 + OOV 人名原生记忆 + 强类型生命周期闭环 + 双拼模糊音/日期防闪烁 + 无冲突 Caps Lock + 端侧夜间自进化 <code>BI-12L</code> Micro-LoRA + 三阶段正交语音管线 + 统一数字 ITN 引擎 + <code>Rewrite-LoRA v16</code> · 0 C++ 依赖）</strong></td>
+                <td><code>v0.36.0–v0.45.2</code> · <strong>Tensa 0.12 全栈零 MLX / 零 <code>unsafe</code> 原生 Metal 3.1（键盘 + <code>tensa-qwen3</code>/<code>tensa-qwen3-asr</code> + 2,048 项正交 E2E 全链路加固 + OOV 人名原生记忆 + 强类型生命周期闭环 + 双拼模糊音/日期防闪烁 + 无冲突 Caps Lock + 端侧夜间自进化 <code>BI-12L</code> Micro-LoRA + 三阶段正交语音管线 + 统一数字 ITN 引擎 + <code>Rewrite-LoRA v16</code> · 0 C++ 依赖）</strong></td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
                 <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
@@ -262,9 +262,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.45.1 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
+                <th>v0.45.2 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.45.1 全栈零 MLX Metal 3.1</th>
+                <th class="num">v0.45.2 全栈零 MLX Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -429,7 +429,7 @@
                 <td class="num"><strong>短句 35 ms 极速 · 长句 &lt;=50% 占空比</strong></td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.43.0–v0.45.1</code> · <strong>Tensa 0.12 <code>tensa-qwen3-asr</code> 零 <code>unsafe</code> 底座 + Typeless 混合双模免提语音 + 异形词规范化 + 第一性原理统一中文数字 ITN 与数字守恒校验</strong></td>
+                <td><code>v0.43.0–v0.45.2</code> · <strong>Tensa 0.12 <code>tensa-qwen3-asr</code> 零 <code>unsafe</code> 底座 + Typeless 混合双模免提语音 + 异形词规范化 + 第一性原理统一中文数字 ITN 与数字守恒校验</strong></td>
                 <td class="num"><strong>0 额外权重</strong></td>
                 <td class="num"><strong>100 条门禁 100/100</strong></td>
                 <td class="num"><strong>反误伤 0.00% (0/27)</strong></td>
@@ -625,8 +625,25 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.45.1</span>
+                <span class="release-tag">v0.45.2</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-26</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.45.2" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>2,048 项正交全栈 E2E 门禁与 28 项并发、DoS、Metal GPU、VAD、词库、FFI、CLI 及 Swift 深度加固修复</h3>
+            <ul class="release-list">
+              <li><strong>并发安全、DoS 防护与配置持久化（<code>PR #152</code>–<code>#155</code>）</strong>：为 <code>edit_preedit_raw</code> 增加 256 字节安全上限消除超长载荷 Viterbi 卡顿；<code>LiveWorker</code> 主动关闭新增 <code>intentional_shutdown</code> 隔离旧 stdout 线程竞态；<code>chime_set_config_json</code> 拒绝非对象 JSON（如 <code>[]</code>）避免静默重置 <code>config.toml</code>；修复 <code>update_config</code> 内存/磁盘配置漂移与并发解压 <code>.imepack.zip</code> 临时目录冲突。</li>
+              <li><strong>Metal GPU / 神经 / 声学 VAD / 解码数值加固（<code>PR #152</code>–<code>#155</code>）</strong>：修复 <code>BI-12L</code> Q8 MLP 融合路径、<code>lora_trainer</code> 参数校验、<code>heads.rs</code> 行步幅与 <code>NaN</code> 透传、<code>pinyin_trie</code> 5 处 UTF-8 边界 panic、<code>voice_rescue</code> 排序确定性、<code>mel</code> STFT 溢出与单脉冲误放大、<code>vad</code> 损坏权重与 GRU 污染，以及解码重排与 SwiftUI <code>CandidateAppearance</code> <code>.infinity</code> 透传。</li>
+              <li><strong>词库、语义与隐私脱敏（<code>PR #152</code>–<code>#155</code>）</strong>：补齐 <code>.imedict</code> 内部记录偏移校验与内存态 CJK 二元组一致性；<code>EntityContextBus</code> 保留数字键（<code>Phase 1</code> / <code>H100</code>）；保护农历「正月十五」「腊月二十三」与含数字短句 / Mode-K 短句；CLI 词典工具支持 UTF-16/GB18030；脱敏补齐 Stripe/JWT/DB URL/AWS <code>ASIA</code>。</li>
+              <li><strong>2,048 项正交全栈 E2E 门禁（<code>clade:VP-55</code>）</strong>：覆盖全部 16 域 × 128 项（45 个 Rust E2E 二进制 1,920 项 + 128 项 Swift 编号用例与 <code>REG-001</code>..<code>REG-144</code> 回归矩阵），零 <code>#[ignore]</code> 全量通过。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.45.1</span>
                 <span class="release-date">2026-12-26</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.45.1" target="_blank" rel="noopener">GitHub ↗</a>
