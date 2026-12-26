@@ -205,6 +205,7 @@ pub struct Lexicon {
     pub(crate) skeleton_map: HashMap<String, Vec<WordEntry>>,
     pub(crate) english_casing: HashMap<String, WordEntry>,
     pub(crate) bigram_boosts: HashMap<PairKey, f32>,
+    pub(crate) has_non_ascii_bigram: bool,
     pub(crate) trigram_boosts: HashMap<TripleKey, f32>,
     pub(crate) continuations: HashMap<String, String>,
 }
@@ -529,8 +530,12 @@ impl Lexicon {
         right_word: impl Into<String>,
         bonus: f32,
     ) {
-        self.bigram_boosts
-            .insert(PairKey(left_word.into(), right_word.into()), bonus);
+        let left = left_word.into();
+        let right = right_word.into();
+        if !left.is_ascii() && !right.is_ascii() {
+            self.has_non_ascii_bigram = true;
+        }
+        self.bigram_boosts.insert(PairKey(left, right), bonus);
     }
 
     /// Inserts a contextual trigram transition bonus `log P(w3 | w1, w2)` boost.
@@ -1257,7 +1262,7 @@ impl Lexicon {
             return 0.0;
         }
         if !self.bigram_boosts.is_empty()
-            && (prev.is_ascii() || next.is_ascii())
+            && (self.has_non_ascii_bigram || prev.is_ascii() || next.is_ascii())
             && let Some(&b) = self.bigram_boosts.get(&(prev, next) as &dyn PairKeyRef)
         {
             return b;

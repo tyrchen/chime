@@ -458,7 +458,8 @@ impl ChimeConfig {
     ///
     /// Radii are clamped loosely on purpose: the drawable ceiling depends on the live panel height,
     /// which only the macOS host knows, so the Swift layer re-clamps against the real geometry.
-    fn normalized(&self) -> Self {
+    #[must_use]
+    pub fn normalized(&self) -> Self {
         let mut clean = self.clone();
         clean.page_size = clean.page_size.clamp(3, 9);
         clean.candidate_font_size = clean.candidate_font_size.clamp(13, 48);
@@ -477,6 +478,12 @@ impl ChimeConfig {
                 v.clamp(lo, hi)
             }
         };
+        clean.fuzzy.fuzzy_penalty = clamp_f32(
+            clean.fuzzy.fuzzy_penalty,
+            0.0,
+            5.0,
+            FuzzyConfig::default().fuzzy_penalty,
+        );
         clean.candidate_panel_radius = clamp_f64(
             clean.candidate_panel_radius,
             0.0,

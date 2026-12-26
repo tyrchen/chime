@@ -57,12 +57,23 @@ fn load_f32_tensor(st: &SafeTensors<'_>, name: &str) -> Result<(Vec<usize>, Vec<
 }
 
 #[inline]
-fn linear_f32(x: &[f32], w_row_major: &[f32], bias: &[f32], out_dim: usize) -> Vec<f32> {
-    let in_dim = x.len();
+fn linear_f32(
+    x: &[f32],
+    w_row_major: &[f32],
+    bias: &[f32],
+    out_dim: usize,
+    in_stride: usize,
+) -> Vec<f32> {
     let mut out = Vec::with_capacity(out_dim);
     for row in 0..out_dim {
-        let w_row = &w_row_major[row * in_dim..(row + 1) * in_dim];
-        let mut acc = bias[row];
+        let start = row * in_stride;
+        let end = (start + in_stride).min(w_row_major.len());
+        let w_row = if start < w_row_major.len() {
+            &w_row_major[start..end]
+        } else {
+            &[]
+        };
+        let mut acc = bias.get(row).copied().unwrap_or(0.0);
         for (&xv, &wv) in x.iter().zip(w_row.iter()) {
             acc = xv.mul_add(wv, acc);
         }
@@ -85,9 +96,11 @@ pub struct MetalSmartPunctHead {
     fc1_w: Vec<f32>,
     fc1_b: Vec<f32>,
     fc1_out: usize,
+    fc1_in: usize,
     fc2_w: Vec<f32>,
     fc2_b: Vec<f32>,
     fc2_out: usize,
+    fc2_in: usize,
     cs_w: Option<Vec<f32>>,
     cs_b: Option<Vec<f32>>,
 }
@@ -125,9 +138,11 @@ impl MetalSmartPunctHead {
             fc1_w,
             fc1_b,
             fc1_out: fc1_shape[0],
+            fc1_in: fc1_shape[1],
             fc2_w,
             fc2_b,
             fc2_out: fc2_shape[0],
+            fc2_in: fc2_shape[1],
             cs_w,
             cs_b,
         })
@@ -144,9 +159,9 @@ impl MetalSmartPunctHead {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn predict_with_codeswitch(&self, h_last: &[f32]) -> (usize, f32, Option<f32>) {
-        let mut h1 = linear_f32(h_last, &self.fc1_w, &self.fc1_b, self.fc1_out);
+        let mut h1 = linear_f32(h_last, &self.fc1_w, &self.fc1_b, self.fc1_out, self.fc1_in);
         silu_in_place(&mut h1);
-        let logits = linear_f32(&h1, &self.fc2_w, &self.fc2_b, self.fc2_out);
+        let logits = linear_f32(&h1, &self.fc2_w, &self.fc2_b, self.fc2_out, self.fc2_in);
 
         let mut best_i = 0usize;
         let mut best_v = f32::NEG_INFINITY;
@@ -157,16 +172,20 @@ impl MetalSmartPunctHead {
             }
         }
         let sum_exp: f64 = logits.iter().map(|&v| f64::from((v - best_v).exp())).sum();
-        let prob = if sum_exp > 0.0 {
+        let prob = if sum_exp > 0.0 && sum_exp.is_finite() {
             (1.0 / sum_exp) as f32
         } else {
             0.0
         };
 
         let cs_prob = if let (Some(cw), Some(cb)) = (self.cs_w.as_deref(), self.cs_b.as_deref()) {
-            let cs = linear_f32(&h1, cw, cb, 2);
+            let cs = linear_f32(&h1, cw, cb, 2, self.fc1_out);
             let diff = f64::from(cs[1] - cs[0]);
-            Some((1.0 / (1.0 + (-diff).exp())) as f32)
+            if diff.is_finite() {
+                Some((1.0 / (1.0 + (-diff).exp())) as f32)
+            } else {
+                Some(0.5)
+            }
         } else {
             None
         };
@@ -181,6 +200,7 @@ pub struct MetalLoraRouterHead {
     fc1_w: Vec<f32>,
     fc1_b: Vec<f32>,
     fc1_out: usize,
+    fc1_in: usize,
     fc2_w: Vec<f32>,
     fc2_b: Vec<f32>,
 }
@@ -209,6 +229,7 @@ impl MetalLoraRouterHead {
             fc1_w,
             fc1_b,
             fc1_out: fc1_shape[0],
+            fc1_in: fc1_shape[1],
             fc2_w,
             fc2_b,
         })
@@ -241,9 +262,9 @@ impl MetalLoraRouterHead {
             *val *= inv_t;
         }
 
-        let mut h1 = linear_f32(&feat, &self.fc1_w, &self.fc1_b, self.fc1_out);
+        let mut h1 = linear_f32(&feat, &self.fc1_w, &self.fc1_b, self.fc1_out, self.fc1_in);
         silu_in_place(&mut h1);
-        let v = linear_f32(&h1, &self.fc2_w, &self.fc2_b, 3);
+        let v = linear_f32(&h1, &self.fc2_w, &self.fc2_b, 3, self.fc1_out);
         let m = v[0].max(v[1]).max(v[2]);
         let e0 = f64::from((v[0] - m).exp());
         let e1 = f64::from((v[1] - m).exp());

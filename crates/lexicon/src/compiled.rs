@@ -160,8 +160,79 @@ impl CompiledDict {
             first_syl_ranges: Vec::new(),
             english_byte_ranges: [(0, english_count); 26],
         };
+        dict.validate_record_offsets(syl_arena_bytes)?;
         dict.build_range_indices();
         Ok(dict)
+    }
+
+    /// Bounds-checks internal record offsets against their target arenas so corrupt binaries fail
+    /// cleanly at load time rather than silently returning truncated/empty records.
+    fn validate_record_offsets(&self, syl_arena_bytes: usize) -> Result<(), LexiconError> {
+        let buf = self.backing.as_ref();
+        let syl_arena_len = syl_arena_bytes / 2;
+        for idx in 0..self.pinyin_group_count {
+            let off = self.pinyin_groups_off + idx * 16;
+            let syl_idx = read_u32(buf, off) as usize;
+            let syl_len = usize::from(read_u16(buf, off + 4));
+            let rec_start = read_u32(buf, off + 8) as usize;
+            let rec_count = read_u32(buf, off + 12) as usize;
+            if syl_idx.saturating_add(syl_len) > syl_arena_len
+                || rec_start.saturating_add(rec_count) > self.word_record_count
+            {
+                return Err(LexiconError::InvalidCompiledDict(
+                    "pinyin group offset out of bounds",
+                ));
+            }
+        }
+        for idx in 0..self.skeleton_group_count {
+            let off = self.skeleton_groups_off + idx * 16;
+            let key_off = read_u32(buf, off) as usize;
+            let key_len = usize::from(read_u16(buf, off + 4));
+            let rec_start = read_u32(buf, off + 8) as usize;
+            let rec_count = read_u32(buf, off + 12) as usize;
+            if key_off.saturating_add(key_len) > self.str_arena_len
+                || rec_start.saturating_add(rec_count) > self.word_record_count
+            {
+                return Err(LexiconError::InvalidCompiledDict(
+                    "skeleton group offset out of bounds",
+                ));
+            }
+        }
+        for idx in 0..self.english_count {
+            let off = self.english_off + idx * 16;
+            let low_off = read_u32(buf, off) as usize;
+            let low_len = usize::from(read_u16(buf, off + 4));
+            let surf_off = read_u32(buf, off + 8) as usize;
+            let surf_len = usize::from(read_u16(buf, off + 12));
+            if low_off.saturating_add(low_len) > self.str_arena_len
+                || surf_off.saturating_add(surf_len) > self.str_arena_len
+            {
+                return Err(LexiconError::InvalidCompiledDict(
+                    "english record offset out of bounds",
+                ));
+            }
+        }
+        for idx in 0..self.word_record_count {
+            let off = self.word_records_off + idx * 12;
+            let str_off = read_u32(buf, off) as usize;
+            let str_len = usize::from(read_u16(buf, off + 4));
+            if str_off.saturating_add(str_len) > self.str_arena_len {
+                return Err(LexiconError::InvalidCompiledDict(
+                    "word record string offset out of bounds",
+                ));
+            }
+        }
+        for idx in 0..self.continuation_count {
+            let off = self.continuations_off + idx * 16;
+            let str_off = read_u32(buf, off + 8) as usize;
+            let str_len = usize::from(read_u16(buf, off + 12));
+            if str_off.saturating_add(str_len) > self.str_arena_len {
+                return Err(LexiconError::InvalidCompiledDict(
+                    "continuation string offset out of bounds",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn build_range_indices(&mut self) {
