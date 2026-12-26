@@ -32,6 +32,9 @@ impl LoraRouting {
         candidate_texts: &[String],
         domain_probs: Option<[f32; 3]>,
     ) -> f32 {
+        if !base_scale.is_finite() || base_scale <= 0.0 {
+            return 0.0;
+        }
         let max_cand_chars = candidate_texts
             .iter()
             .map(|c| c.chars().count())

@@ -276,7 +276,14 @@ impl Stft400Tables {
                     sum_i += yr[n2] * w25_i[n2] + yi[n2] * w25_r[n2];
                 }
                 let power = sum_r * sum_r + sum_i * sum_i;
-                out[k_base + k1] = power.max(POWER_FLOOR).ln();
+                let safe_power = if power.is_finite() {
+                    power.max(POWER_FLOOR)
+                } else if power.is_infinite() && power.is_sign_positive() {
+                    f32::MAX
+                } else {
+                    POWER_FLOOR
+                };
+                out[k_base + k1] = safe_power.ln();
             }
         }
     }
@@ -340,6 +347,11 @@ impl CausalMelVad {
             if shape != expected_shape {
                 return Err(VoiceError::InvalidPack(format!(
                     "VAD tensor {key} shape {shape:?} != expected {expected_shape:?}"
+                )));
+            }
+            if !values.iter().all(|v| v.is_finite()) {
+                return Err(VoiceError::InvalidPack(format!(
+                    "VAD tensor {key} contains non-finite values"
                 )));
             }
             Ok(values)
@@ -410,6 +422,17 @@ impl CausalMelVad {
     /// head`, advancing `state` in place and returning `(speech_prob, eou_prob)`.
     #[must_use]
     pub fn step_frame(&self, feat: &[f32; NUM_MEL_BINS], state: &mut VadStreamState) -> VadFrame {
+        let mut safe_feat = [0.0_f32; NUM_MEL_BINS];
+        for (dst, &v) in safe_feat.iter_mut().zip(feat.iter()) {
+            *dst = if v.is_finite() {
+                v.clamp(-1e4, 1e4)
+            } else if v.is_infinite() && v.is_sign_positive() {
+                1e4
+            } else {
+                0.0
+            };
+        }
+
         // 1. Causal Conv1d(128 -> 48, k=3) + SiLU
         let mut c1 = self.conv1_b;
         let t0_w = &self.conv1_w[0..HIDDEN_DIM * NUM_MEL_BINS];
@@ -420,11 +443,11 @@ impl CausalMelVad {
             let mut acc = *out_slot;
             acc += dot(&state.c1_hist[0], &t0_w[off..off + NUM_MEL_BINS]);
             acc += dot(&state.c1_hist[1], &t1_w[off..off + NUM_MEL_BINS]);
-            acc += dot(feat, &t2_w[off..off + NUM_MEL_BINS]);
+            acc += dot(&safe_feat, &t2_w[off..off + NUM_MEL_BINS]);
             *out_slot = silu(acc);
         }
         state.c1_hist[0] = state.c1_hist[1];
-        state.c1_hist[1] = *feat;
+        state.c1_hist[1] = safe_feat;
 
         // 2. Causal Conv1d(48 -> 48, k=3) + SiLU
         let mut c2 = self.conv2_b;
@@ -453,8 +476,10 @@ impl CausalMelVad {
         for i in 0..HIDDEN_DIM {
             let r = sigmoid(ih[i] + hh[i]);
             let z = sigmoid(ih[HIDDEN_DIM + i] + hh[HIDDEN_DIM + i]);
-            let n = (ih[2 * HIDDEN_DIM + i] + r * hh[2 * HIDDEN_DIM + i]).tanh();
-            state.gru_h[i] = (1.0 - z) * n + z * state.gru_h[i];
+            let n_in = ih[2 * HIDDEN_DIM + i] + r * hh[2 * HIDDEN_DIM + i];
+            let n = if n_in.is_nan() { 0.0 } else { n_in.tanh() };
+            let next_h = (1.0 - z) * n + z * state.gru_h[i];
+            state.gru_h[i] = if next_h.is_finite() { next_h } else { 0.0 };
         }
 
         // 4. Linear head (48 -> 2) + sigmoid
@@ -840,12 +865,19 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 #[inline]
 fn sigmoid(x: f32) -> f32 {
+    if x.is_nan() {
+        return 0.5;
+    }
     1.0 / (1.0 + (-x.clamp(-40.0, 40.0)).exp())
 }
 
 #[inline]
 fn silu(x: f32) -> f32 {
-    x * sigmoid(x)
+    if x.is_nan() {
+        return 0.0;
+    }
+    let clamped = x.clamp(-1e4, 1e4);
+    clamped * sigmoid(clamped)
 }
 
 #[inline]

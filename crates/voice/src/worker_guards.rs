@@ -202,12 +202,13 @@ pub fn should_allow_noop(draft: &str) -> bool {
     if count_substantive_chars(&stripped_zh) == 0 {
         return true;
     }
-    // Also allow pure English hesitation utterances (`"um, uh..."`) with no real words.
+    // Also allow pure English hesitation utterances (`"um, uh..."`) with no real words or digits.
     let ascii_words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphabetic())
         .filter(|w| !w.is_empty())
         .collect();
     !ascii_words.is_empty()
+        && !lower.bytes().any(|b| b.is_ascii_digit())
         && !stripped_zh
             .chars()
             .any(|c| !c.is_ascii() && c.is_alphanumeric())
@@ -430,6 +431,48 @@ pub fn is_character_gloss_sentence(seg: &str) -> bool {
     single_char_gloss_hits >= 2
 }
 
+fn split_draft_sentences(draft: &str) -> Vec<&str> {
+    let mut sentences = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in draft.char_indices() {
+        if matches!(ch, '？' | '！' | '。' | '?' | '!') {
+            let end = idx + ch.len_utf8();
+            let seg = draft[start..end].trim();
+            if !seg.is_empty() {
+                sentences.push(seg);
+            }
+            start = end;
+        }
+    }
+    if start < draft.len() {
+        let tail = draft[start..].trim();
+        if !tail.is_empty() {
+            sentences.push(tail);
+        }
+    }
+    sentences
+}
+
+fn strip_trailing_gloss_sentences<'a>(
+    draft: &'a str,
+    all_sentences: &[&str],
+    has_mixed_gloss: bool,
+) -> std::borrow::Cow<'a, str> {
+    if has_mixed_gloss
+        && all_sentences
+            .last()
+            .is_some_and(|s| is_character_gloss_sentence(s))
+    {
+        let mut kept_end = all_sentences.len();
+        while kept_end > 1 && is_character_gloss_sentence(all_sentences[kept_end - 1]) {
+            kept_end -= 1;
+        }
+        std::borrow::Cow::Owned(all_sentences[..kept_end].concat())
+    } else {
+        std::borrow::Cow::Borrowed(draft)
+    }
+}
+
 /// Returns `true` when Pass 2 `[APPEND]` dropped an implausibly large fraction (`> 42%`) of a
 /// substantive draft (`>= 12` content chars) OR silently deleted an entire complete sentence
 /// (`>= 6` substantive chars ending in `？`/`！`/`。`, e.g. live flight-recorder #15:
@@ -467,27 +510,16 @@ pub fn is_severe_append_truncation(draft: &str, body: &str) -> bool {
     }
     let b_cnt = count_substantive_chars(body);
 
-    // Split `draft` into sentence segments once so both Rule 1 (whole-sentence deletion) and
-    // Rule 4 (overall retention ratio) can cleanly exempt Mode-K spoken spelling-gloss sentences
-    // (flight-recorder #73: Wave 10 natively elided `骨架的，呃，那两个字是骨头的骨和架构的架。`).
-    let mut sentences: Vec<&str> = Vec::new();
-    let mut start = 0usize;
-    for (idx, ch) in draft.char_indices() {
-        if matches!(ch, '？' | '！' | '。' | '?' | '!') {
-            let end = idx + ch.len_utf8();
-            let seg = draft[start..end].trim();
-            if count_substantive_chars(seg) >= 6 {
-                sentences.push(seg);
-            }
-            start = end;
-        }
-    }
-    if start < draft.len() {
-        let tail = draft[start..].trim();
-        if count_substantive_chars(tail) >= 6 {
-            sentences.push(tail);
-        }
-    }
+    // Split `draft` into sentence segments once so Rule 1 (whole-sentence deletion), Rule 2
+    // (self-correction tail), and Rule 4 (overall retention ratio) can cleanly exempt Mode-K
+    // spoken spelling-gloss sentences even when the target sentence is short (< 6 chars, e.g.
+    // `"她的姓是张。这两个字是弓长张的张和敏捷的敏。"` or flight-recorder #73).
+    let all_sentences = split_draft_sentences(draft);
+    let sentences: Vec<&str> = all_sentences
+        .iter()
+        .copied()
+        .filter(|s| count_substantive_chars(s) >= 6)
+        .collect();
 
     // 1. Whole-sentence deletion guard (#15): if `draft` has >= 2 sentences separated by
     //    `？`/`！`/`。` and NO explicit contradiction cue, Pass 2 must never wipe out an entire
@@ -516,8 +548,14 @@ pub fn is_severe_append_truncation(draft: &str, body: &str) -> bool {
         }
     }
 
-    // 2. Self-correction tail swallow guard (#29).
-    if dropped_self_correction_tail(draft, body) {
+    // 2. Self-correction tail swallow guard (#29), excluding trailing Mode-K gloss sentences that
+    //    Pass 2 is supposed to elide cleanly.
+    let has_mixed_gloss = all_sentences.len() >= 2
+        && all_sentences
+            .iter()
+            .any(|s| !is_character_gloss_sentence(s));
+    let non_gloss_draft = strip_trailing_gloss_sentences(draft, &all_sentences, has_mixed_gloss);
+    if dropped_self_correction_tail(&non_gloss_draft, body) {
         return true;
     }
 
@@ -528,16 +566,15 @@ pub fn is_severe_append_truncation(draft: &str, body: &str) -> bool {
 
     // 4. Overall ratio truncation guard (#5, #8, #12), discounting both elided Mode-K gloss
     //    sentences and legitimate stutter / exact-repetition deduplication (`A，A，A -> A`, #135).
-    let gloss_chars: usize =
-        if sentences.len() >= 2 && sentences.iter().any(|s| !is_character_gloss_sentence(s)) {
-            sentences
-                .iter()
-                .filter(|s| is_character_gloss_sentence(s))
-                .map(|s| count_substantive_chars(s))
-                .sum()
-        } else {
-            0
-        };
+    let gloss_chars: usize = if has_mixed_gloss {
+        all_sentences
+            .iter()
+            .filter(|s| is_character_gloss_sentence(s))
+            .map(|s| count_substantive_chars(s))
+            .sum()
+    } else {
+        0
+    };
     let dedup_d_cnt = count_dedup_substantive_chars(draft);
     let effective_d_cnt = d_cnt.min(dedup_d_cnt).saturating_sub(gloss_chars).max(1);
     if b_cnt.saturating_mul(100) >= effective_d_cnt.saturating_mul(58) {

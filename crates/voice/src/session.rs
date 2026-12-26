@@ -415,6 +415,7 @@ struct LiveWorker {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     dead: Arc<AtomicBool>,
+    intentional_shutdown: Arc<AtomicBool>,
 }
 
 impl LiveWorker {
@@ -447,6 +448,8 @@ impl LiveWorker {
 
         let dead = Arc::new(AtomicBool::new(false));
         let dead_flag = Arc::clone(&dead);
+        let intentional_shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&intentional_shutdown);
         // Apply worker replies directly into `SharedState` as soon as the JSON frame arrives on
         // stdout (0 ms latency instead of waiting on `supervisor_loop`'s 25 ms `recv_timeout`).
         let _ = thread::Builder::new()
@@ -454,6 +457,9 @@ impl LiveWorker {
             .spawn(move || {
                 loop {
                     if let Ok(Some(msg)) = read_worker_msg(&mut stdout) {
+                        if shutdown_flag.load(Ordering::Acquire) {
+                            break;
+                        }
                         if let WorkerMsg::LmRescueRequest {
                             session_id,
                             request_id,
@@ -496,24 +502,33 @@ impl LiveWorker {
                         apply_worker_msg(msg, &shared, &worker_warm);
                     } else {
                         dead_flag.store(true, Ordering::Release);
-                        worker_warm.store(false, Ordering::Release);
-                        let mut g = lock(&shared);
-                        if matches!(
-                            g.snapshot.state,
-                            VoiceState::Recording | VoiceState::Finishing
-                        ) {
-                            g.snapshot.error = Some("语音推理进程已退出，请重试".into());
-                            g.snapshot.state = VoiceState::Done;
-                            g.snapshot.busy = false;
-                            g.snapshot.loading_model = false;
-                            g.snapshot.level = 0.0;
+                        // An intentional teardown (`shutdown_worker` / respawn) must NEVER clobber
+                        // `worker_warm` or poison a newly started session with a stale exit error.
+                        if !shutdown_flag.load(Ordering::Acquire) {
+                            worker_warm.store(false, Ordering::Release);
+                            let mut g = lock(&shared);
+                            if matches!(
+                                g.snapshot.state,
+                                VoiceState::Recording | VoiceState::Finishing
+                            ) {
+                                g.snapshot.error = Some("语音推理进程已退出，请重试".into());
+                                g.snapshot.state = VoiceState::Done;
+                                g.snapshot.busy = false;
+                                g.snapshot.loading_model = false;
+                                g.snapshot.level = 0.0;
+                            }
                         }
                         break;
                     }
                 }
             });
 
-        Ok(Self { child, stdin, dead })
+        Ok(Self {
+            child,
+            stdin,
+            dead,
+            intentional_shutdown,
+        })
     }
 
     fn write_json<T: Serialize>(&self, msg: &T) -> Result<(), VoiceError> {
@@ -531,6 +546,7 @@ impl LiveWorker {
     }
 
     fn shutdown(mut self) {
+        self.intentional_shutdown.store(true, Ordering::Release);
         let _ = self.write_json(&HostMsg::Shutdown);
         drop(self.stdin);
         for _ in 0..10 {

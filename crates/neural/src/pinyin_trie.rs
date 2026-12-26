@@ -450,9 +450,12 @@ impl TokenPinyinIndex {
                 }
                 continue;
             }
+            if !bytes[start].is_ascii_lowercase() {
+                continue;
+            }
             let max_end = (start + 6).min(cap);
             for end in (start + 1)..=max_end {
-                if bytes[end - 1] == b'\'' {
+                if !bytes[end - 1].is_ascii_lowercase() {
                     break;
                 }
                 let slice = &lower[start..end];
@@ -529,6 +532,9 @@ impl TokenPinyinIndex {
             }
             let max_end = (start + 4).min(n);
             for end in (start + 1)..=max_end {
+                if !bytes[end - 1].is_ascii_lowercase() {
+                    break;
+                }
                 let slice = &lower[start..end];
                 if end - start == 1 {
                     let b = bytes[start];
@@ -1378,6 +1384,9 @@ fn has_local_left_boundary(lower: &str, start: usize, in_non_pinyin_en: &[bool])
     }
     let max_back = start.min(6);
     for len in 1..=max_back {
+        if !bytes[start - len].is_ascii_alphabetic() {
+            break;
+        }
         if lookup_syllable(&lower[start - len..start]).is_some() {
             return true;
         }
@@ -1396,6 +1405,9 @@ fn has_local_right_boundary(lower: &str, end: usize, in_non_pinyin_en: &[bool]) 
     }
     let max_fwd = (n - end).min(6);
     for len in 1..=max_fwd {
+        if !bytes[end + len - 1].is_ascii_alphabetic() {
+            break;
+        }
         if lookup_syllable(&lower[end..end + len]).is_some() {
             return true;
         }
@@ -1407,14 +1419,21 @@ fn has_local_right_boundary(lower: &str, end: usize, in_non_pinyin_en: &[bool]) 
 /// (e.g., `bun` inside `buneng` = `bu + neng`, `mac` inside `mache` = `ma + che`) so 3-letter
 /// short-English protection never breaks valid Chinese Pinyin words.
 fn straddles_canonical_pinyin(lower: &str, s: usize, e: usize) -> bool {
-    let n = lower.len();
+    let bytes = lower.as_bytes();
+    let n = bytes.len();
     if e >= n {
         return false;
     }
     for m in (s + 1)..e {
+        if !bytes[m - 1].is_ascii_alphabetic() {
+            break;
+        }
         if lookup_syllable(&lower[s..m]).is_some() {
             let max_fwd = (n - m).min(6);
             for len in (e - m + 1)..=max_fwd {
+                if !bytes[m + len - 1].is_ascii_alphabetic() {
+                    break;
+                }
                 if lookup_syllable(&lower[m..m + len]).is_some() {
                     return true;
                 }
