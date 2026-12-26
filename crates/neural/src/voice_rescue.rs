@@ -540,6 +540,7 @@ fn extract_intra_entities(surprisals: &[TokenSurprisal]) -> Vec<String> {
         b.1.cmp(&a.1)
             .then_with(|| b.0.chars().count().cmp(&a.0.chars().count()))
             .then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
     });
     ranked.into_iter().take(8).map(|(w, _, _)| w).collect()
 }

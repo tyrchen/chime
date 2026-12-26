@@ -255,7 +255,14 @@ impl WhisperMelExtractor {
                 for (&p, &w) in p_slice.iter().zip(bin.weights.iter()) {
                     acc = p.mul_add(w, acc);
                 }
-                let log10_v = acc.max(1e-10_f32).log10();
+                let safe_acc = if acc.is_finite() {
+                    acc.max(1e-10_f32)
+                } else if acc.is_infinite() && acc.is_sign_positive() {
+                    f32::MAX
+                } else {
+                    1e-10_f32
+                };
+                let log10_v = safe_acc.log10();
                 if log10_v > max_val {
                     max_val = log10_v;
                 }
@@ -473,8 +480,14 @@ pub fn normalize_low_gain_speech_pcm(pcm: &[f32]) -> Cow<'_, [f32]> {
     nonzero_rms.sort_by(f32::total_cmp);
     let floor_nz = nonzero_rms[nonzero_rms.len() * 15 / 100];
     let rmax = nonzero_rms[nonzero_rms.len() - 1];
-    // Never amplify steady noise floor; only boost genuine high-SNR low-gain speech.
+    // Never amplify steady noise floor or isolated 1-sample clicks; only boost genuine high-SNR
+    // low-gain speech spanning >= 100 ms (5 frames).
     if floor_nz >= MAX_FLOOR_RMS || rmax < floor_nz * 5.0 {
+        return Cow::Borrowed(pcm);
+    }
+    let active_thr = (floor_nz * 3.5).max(0.00025);
+    let active_frames = nonzero_rms.iter().filter(|&&r| r >= active_thr).count();
+    if active_frames < 5 {
         return Cow::Borrowed(pcm);
     }
     let gain = (TARGET_PEAK / sample_peak).clamp(1.0, MAX_GAIN);
