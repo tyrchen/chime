@@ -1,811 +1,177 @@
-//! Generic native Apple Metal 3.1 Qwen3 engines (`clade:RFC-67`):
-//! - [`MetalBidirQwen3`]: Unmasked bidirectional Qwen3 encoder backbone (`BidirEditTagger` 6L,
-//!   `Tier-2 BidirListwiseJudge` 4L/6L/8L) with zero new attention kernels (`max_seq_stride = 0`).
-//! - [`MetalCausalQwen3`]: Causal Qwen3 decoder (`Qwen3-1.7B/4B-Instruct` + Rank-16 `rewrite_lora`
-//!   + `k=8` PLD speculative verification + `CausalTier2`), with O(1) linear KV prefix caching,
-//!     chunked prefill, 2-stage GPU `argmax`, and idle `trim_memory()`.
+//! Thin Chime wrappers over [`tensa_qwen3::BidirQwen3`] and [`tensa_qwen3::CausalQwen3`]
+//! (`clade:RFC-67`, `clade:DES-509`).
+//!
+//! All generic Qwen3 bidirectional encoding, causal decoding, `LoRA` hot-mounting, linear KV
+//! prefix caching, chunked prefill, and batch GPU `argmax` live in `tensa-qwen3`.
 
 use std::path::Path;
 
-use half::f16;
+use tensa_metal::MetalContext as TensaMetalContext;
+pub use tensa_qwen3::Qwen3Config;
+use tensa_qwen3::{BidirQwen3, CausalQwen3};
 
-use crate::{
-    buffer::{BufferView, MetalBuffer, ScratchArena, StorageMode},
-    context::{CommandBatch, MetalContext},
-    error::{MetalError, Result},
-    loader::{LoadedQwen3Weights, MetalModelConfig, QuantLinear, load_qwen3_weights},
-    lora::{MetalLoraAdapter, MetalLoraPair, load_lora_adapter},
-    params::{
-        ArgmaxParams, CausalAttnParams, EmbedParams, LoraDownParams, LoraUpAddParams, NormParams,
-        PagedAttnParams, QkRopeParams, QuantParams, SwiGluParams,
-    },
-};
+use crate::error::Result;
 
-/// Chunk size for long causal prefills so the private `ScratchArena` stays compact (`~16 MiB`).
-const PREFILL_CHUNK: usize = 64;
-/// Number of threadgroups per row in Stage 1 of the two-stage GPU `argmax`.
-const ARGMAX_BLOCKS: usize = 256;
-
-#[allow(clippy::too_many_arguments)]
-fn encode_quant_matmul(
-    ctx: &MetalContext,
-    batch: &mut CommandBatch,
-    x: BufferView<'_>,
-    wa: &MetalBuffer,
-    proj: &QuantLinear,
-    y: BufferView<'_>,
-    m: usize,
-    add_residual: bool,
-    fused_gate_up: bool,
-) -> Result<()> {
-    let qp = QuantParams {
-        m: u32::try_from(m).unwrap_or(1),
-        n: proj.out_dim,
-        k: proj.in_dim,
-        g: proj.group_size,
-        add_residual: u32::from(add_residual),
-    };
-    let ops = ctx.infer_ops();
-    let xv = x.into_tensa();
-    let wq = proj.w_q.view(wa)?.into_tensa();
-    let sc = proj.scales.view(wa)?.into_tensa();
-    let bi = proj.biases.view(wa)?.into_tensa();
-    let yv = y.into_tensa();
-    if fused_gate_up {
-        ops.gate_up_swiglu_affine(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
-    } else if m == 1 {
-        if proj.bits == 4 && proj.out_dim <= 1024 {
-            ops.qmv_narrow_4b(batch.encoder(), xv, wq, sc, bi, yv, qp)?;
-        } else {
-            ops.qmv_affine(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
-        }
-    } else if proj.bits == 4 && m > 8 && proj.in_dim.is_multiple_of(64) {
-        ops.qmm_tiled(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
-    } else {
-        ops.qmm_fixed_m(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_lora_pair(
-    ctx: &MetalContext,
-    batch: &mut CommandBatch,
-    x: BufferView<'_>,
-    lora_arena: &MetalBuffer,
-    pair: MetalLoraPair,
-    low_buf: BufferView<'_>,
-    y: BufferView<'_>,
-    m: usize,
-    scale: f32,
-    out_row_stride: u32,
-    col_offset: u32,
-    col_stride: u32,
-) -> Result<()> {
-    let m_u32 = u32::try_from(m).unwrap_or(1);
-    let ops = ctx.infer_ops();
-    ops.lora_down(
-        batch.encoder(),
-        x.into_tensa(),
-        pair.a_mat.view(lora_arena)?.into_tensa(),
-        low_buf.into_tensa(),
-        LoraDownParams {
-            m: m_u32,
-            r: pair.rank,
-            k: pair.in_dim,
-            scale,
-        },
-    )?;
-    ops.lora_up_add(
-        batch.encoder(),
-        low_buf.into_tensa(),
-        pair.b_mat.view(lora_arena)?.into_tensa(),
-        y.into_tensa(),
-        LoraUpAddParams {
-            m: m_u32,
-            n: pair.out_dim,
-            r: pair.rank,
-            out_row_stride,
-            col_offset,
-            col_stride,
-        },
-    )?;
-    Ok(())
-}
-
-/// Computes the byte budget for a `ScratchArena` supporting `max_rows` Transformer rows plus
-/// optional `logits` / `LoRA` scratch.
-const fn compute_scratch_bytes(
-    cfg: &MetalModelConfig,
-    max_rows: usize,
-    max_logits_rows: usize,
-    max_lora_rank: usize,
-) -> usize {
-    let head_dim = cfg.effective_head_dim();
-    let q_dim = cfg.num_attention_heads * head_dim;
-    let kv_dim = cfg.num_key_value_heads * head_dim;
-    let qkv_dim = q_dim + 2 * kv_dim;
-    let base =
-        max_rows * (cfg.hidden_size * 2 + qkv_dim + q_dim * 2 + cfg.intermediate_size * 3) * 2;
-    let lora = max_rows * max_lora_rank * 4 + 4096;
-    let logits = max_logits_rows * cfg.vocab_size * 2 + max_logits_rows * ARGMAX_BLOCKS * 8;
-    let total = base + lora + logits + 2 * 1024 * 1024;
-    if total < 16 * 1024 * 1024 {
-        16 * 1024 * 1024
-    } else {
-        total
-    }
-}
-
-/// Native Metal 3.1 unmasked **Bidirectional Qwen3** backbone (`BidirEditTagger` 6L and
-/// `BidirListwiseJudge` 4L/6L/8L).
-///
-/// Reuses `paged_gqa_attn` with `max_seq_stride = 0` and `seq_lens[m] = seq_len` so all tokens
-/// attend globally across `[0..seq_len)` in ONE single `CommandBatch` with zero new kernels.
+/// Native Metal unmasked bidirectional Qwen3 encoder backbone backed by
+/// [`tensa_qwen3::BidirQwen3`].
 #[derive(Debug)]
 pub struct MetalBidirQwen3 {
-    ctx: MetalContext,
-    weights: LoadedQwen3Weights,
-    max_seq_len: usize,
-    kv_layer_bytes: usize,
-    scratch_bytes: usize,
-    arena: Option<ScratchArena>,
-    kv_pool: Option<MetalBuffer>,
-    token_ids_buf: MetalBuffer,
-    rope_offsets_buf: MetalBuffer,
-    write_slots_buf: MetalBuffer,
-    slot_tables_buf: MetalBuffer,
-    seq_lens_buf: MetalBuffer,
-    hidden_out_buf: MetalBuffer,
+    inner: BidirQwen3<TensaMetalContext>,
 }
 
 impl MetalBidirQwen3 {
     /// Loads a quantized bidirectional Qwen3 model from `model_dir` (and optional explicit
-    /// safetensors file such as `judge_fp16.safetensors`).
+    /// `.safetensors` file) onto Apple Metal.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError`] if GPU initialization, weight loading, or buffer allocation fails.
+    /// Returns [`crate::MetalError`] if GPU initialization, weight loading, or buffer allocation
+    /// fails.
     pub fn load(
         model_dir: &Path,
         explicit_st_file: Option<&Path>,
         max_seq_len: usize,
     ) -> Result<Self> {
-        let ctx = MetalContext::new()?;
-        let weights = load_qwen3_weights(&ctx, model_dir, explicit_st_file)?;
-        let cfg = &weights.config;
-        let head_dim = cfg.effective_head_dim();
-        let max_seq = max_seq_len.max(16);
-
-        let kv_layer_bytes = max_seq * cfg.num_key_value_heads * head_dim * 2;
-        let scratch_bytes = compute_scratch_bytes(cfg, max_seq, 0, 0);
-
-        let token_ids_buf = ctx.alloc_buffer(max_seq * 4, StorageMode::Shared)?;
-        let mut rope_offsets_buf = ctx.alloc_buffer(max_seq * 4, StorageMode::Shared)?;
-        let mut write_slots_buf = ctx.alloc_buffer(max_seq * 4, StorageMode::Shared)?;
-        let mut slot_tables_buf = ctx.alloc_buffer(max_seq * 4, StorageMode::Shared)?;
-        let seq_lens_buf = ctx.alloc_buffer(max_seq * 4, StorageMode::Shared)?;
-        let hidden_out_buf =
-            ctx.alloc_buffer(max_seq * cfg.hidden_size * 2, StorageMode::Shared)?;
-
-        // Static identity index tables `[0, 1, ..., max_seq - 1]` shared by every forward pass!
-        let identity: Vec<u32> = (0..max_seq)
-            .map(|i| u32::try_from(i).unwrap_or(0))
-            .collect();
-        rope_offsets_buf.write_slice(&identity)?;
-        write_slots_buf.write_slice(&identity)?;
-        slot_tables_buf.write_slice(&identity)?;
-
         Ok(Self {
-            ctx,
-            weights,
-            max_seq_len: max_seq,
-            kv_layer_bytes,
-            scratch_bytes,
-            arena: None,
-            kv_pool: None,
-            token_ids_buf,
-            rope_offsets_buf,
-            write_slots_buf,
-            slot_tables_buf,
-            seq_lens_buf,
-            hidden_out_buf,
+            inner: BidirQwen3::load_metal(model_dir, explicit_st_file, max_seq_len)?,
         })
     }
 
     /// Returns parsed model hyperparameters.
     #[must_use]
-    pub const fn config(&self) -> &MetalModelConfig {
-        &self.weights.config
+    pub const fn config(&self) -> &Qwen3Config {
+        self.inner.config()
     }
 
     /// Returns GPU device name.
     #[must_use]
     pub fn device_name(&self) -> &str {
-        self.ctx.device_name()
+        self.inner.device_name()
     }
 
-    /// Releases Private KV pool & scratchpad back to macOS unified memory while idle.
+    /// Releases Private KV pool & scratchpad back to unified memory while idle.
     pub fn trim_memory(&mut self) {
-        self.arena = None;
-        self.kv_pool = None;
+        self.inner.trim_memory();
     }
 
-    fn ensure_working_memory(&mut self) -> Result<()> {
-        if self.arena.is_none() {
-            self.arena = Some(self.ctx.alloc_arena(self.scratch_bytes)?);
-        }
-        if self.kv_pool.is_none() {
-            let total = self.weights.config.num_hidden_layers * 2 * self.kv_layer_bytes;
-            self.kv_pool = Some(self.ctx.alloc_buffer(total, StorageMode::Private)?);
-        }
-        Ok(())
-    }
-
-    /// Runs ONE unmasked bidirectional Metal 3.1 forward pass + final `RMSNorm` over `token_ids`
-    /// and returns row-major FP32 hidden states `[seq_len, hidden_size]`.
+    /// Runs one unmasked bidirectional forward pass + final `RMSNorm` over `token_ids` and returns
+    /// row-major FP32 hidden states `[seq_len, hidden_size]`.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError`] if `token_ids` is empty, exceeds `max_seq_len`, or Metal fails.
-    #[allow(clippy::cast_precision_loss)]
+    /// Returns [`crate::MetalError`] if `token_ids` exceeds `max_seq_len` or Metal execution fails.
     pub fn forward_hidden_f32(&mut self, token_ids: &[u32]) -> Result<Vec<f32>> {
-        let s = token_ids.len();
-        if s == 0 {
-            return Ok(Vec::new());
-        }
-        if s > self.max_seq_len {
-            return Err(MetalError::InvalidArgs {
-                kernel: "MetalBidirQwen3::forward_hidden_f32",
-                reason: format!("seq_len {s} exceeds max_seq_len {}", self.max_seq_len),
-            });
-        }
-
-        self.ensure_working_memory()?;
-
-        self.token_ids_buf.write_slice(token_ids)?;
-        let s_u32 = u32::try_from(s).unwrap_or(1);
-        let seq_lens = vec![s_u32; s];
-        self.seq_lens_buf.write_slice(&seq_lens)?;
-
-        let cfg = &self.weights.config;
-        let h_u32 = u32::try_from(cfg.hidden_size).unwrap_or(1024);
-        let vocab_u32 = u32::try_from(cfg.vocab_size).unwrap_or(51648);
-
-        let slots = self.alloc_bidir_scratch_slots(s)?;
-        let arena = self.arena.as_ref().ok_or_else(|| {
-            MetalError::Execution("bidir scratch arena not initialized".to_owned())
-        })?;
-        let views = BidirScratchViews {
-            hidden: arena.view_slot(slots.hidden)?,
-            normed: arena.view_slot(slots.normed)?,
-            qkv: arena.view_slot(slots.qkv)?,
-            q_rot: arena.view_slot(slots.q_rot)?,
-            attn: arena.view_slot(slots.attn)?,
-            mlp: arena.view_slot(slots.mlp)?,
-            gate_up_raw: slots
-                .gate_up_raw
-                .map(|sl| arena.view_slot(sl))
-                .transpose()?,
-        };
-        let cfg = &self.weights.config;
-        let wa = &self.weights.weight_arena;
-
-        let mut batch = self.ctx.begin_batch()?;
-
-        // 1. Token embedding lookup
-        let emb_p = EmbedParams {
-            m: s_u32,
-            hidden: h_u32,
-            g: self.weights.embed_tokens.group_size,
-            vocab_size: vocab_u32,
-        };
-        self.ctx.infer_ops().embed_lookup_quant(
-            batch.encoder(),
-            self.token_ids_buf.view().into_tensa(),
-            self.weights.embed_tokens.w_q.view(wa)?.into_tensa(),
-            self.weights.embed_tokens.scales.view(wa)?.into_tensa(),
-            self.weights.embed_tokens.biases.view(wa)?.into_tensa(),
-            views.hidden.into_tensa(),
-            self.weights.embed_tokens.bits,
-            emb_p,
-        )?;
-
-        let norm_p = NormParams {
-            m: s_u32,
-            d: h_u32,
-            eps: cfg.rms_norm_eps,
-        };
-        // 2. All bidirectional Transformer layers inside the same single CommandBatch
-        for l_idx in 0..self.weights.layers.len() {
-            self.encode_bidir_layer(&mut batch, l_idx, s, norm_p, &views)?;
-        }
-
-        // 3. Final RMSNorm directly into shared `hidden_out_buf`
-        self.ctx.infer_ops().rms_norm(
-            batch.encoder(),
-            views.hidden.into_tensa(),
-            self.weights.final_norm.view(wa)?.into_tensa(),
-            self.hidden_out_buf.view().into_tensa(),
-            norm_p,
-        )?;
-
-        batch.commit_and_wait()?;
-
-        let count = s * cfg.hidden_size;
-        let out_f16: Vec<f16> = self.hidden_out_buf.read_vec(count)?;
-        Ok(out_f16.into_iter().map(f16::to_f32).collect())
-    }
-
-    fn alloc_bidir_scratch_slots(&mut self, s: usize) -> Result<BidirScratchSlots> {
-        let cfg = &self.weights.config;
-        let head_dim = cfg.effective_head_dim();
-        let q_dim = cfg.num_attention_heads * head_dim;
-        let kv_dim = cfg.num_key_value_heads * head_dim;
-        let qkv_stride = q_dim + 2 * kv_dim;
-        let arena = self.arena.as_mut().ok_or_else(|| {
-            MetalError::Execution("bidir scratch arena not initialized".to_owned())
-        })?;
-        arena.reset();
-        Ok(BidirScratchSlots {
-            hidden: arena.alloc_slot(s * cfg.hidden_size * 2)?,
-            normed: arena.alloc_slot(s * cfg.hidden_size * 2)?,
-            qkv: arena.alloc_slot(s * qkv_stride * 2)?,
-            q_rot: arena.alloc_slot(s * q_dim * 2)?,
-            attn: arena.alloc_slot(s * q_dim * 2)?,
-            mlp: arena.alloc_slot(s * cfg.intermediate_size * 2)?,
-            gate_up_raw: if s >= 8 {
-                Some(arena.alloc_slot(s * cfg.intermediate_size * 4)?)
-            } else {
-                None
-            },
-        })
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn encode_bidir_layer(
-        &self,
-        batch: &mut CommandBatch,
-        l_idx: usize,
-        s: usize,
-        norm_p: NormParams,
-        v: &BidirScratchViews<'_>,
-    ) -> Result<()> {
-        let cfg = &self.weights.config;
-        let layer = &self.weights.layers[l_idx];
-        let wa = &self.weights.weight_arena;
-        let kv_pool = self
-            .kv_pool
-            .as_ref()
-            .ok_or_else(|| MetalError::Execution("bidir kv pool not initialized".to_owned()))?;
-        let head_dim = cfg.effective_head_dim();
-        let s_u32 = u32::try_from(s).unwrap_or(1);
-        let n_heads_u32 = u32::try_from(cfg.num_attention_heads).unwrap_or(16);
-        let n_kv_u32 = u32::try_from(cfg.num_key_value_heads).unwrap_or(8);
-        let head_dim_u32 = u32::try_from(head_dim).unwrap_or(128);
-        let attn_p = PagedAttnParams {
-            m: s_u32,
-            n_heads: n_heads_u32,
-            n_kv: n_kv_u32,
-            head_dim: head_dim_u32,
-            max_seq_stride: 0,
-            scale: 1.0_f32 / (head_dim as f32).sqrt(),
-        };
-        let qk_p = QkRopeParams {
-            m: s_u32,
-            n_heads: n_heads_u32,
-            n_kv: n_kv_u32,
-            head_dim: head_dim_u32,
-            eps: cfg.rms_norm_eps,
-            rope_theta: cfg.rope_theta,
-            has_qk_norm: u32::from(layer.has_qk_norm),
-        };
-
-        let k_view = kv_pool.slice(l_idx * 2 * self.kv_layer_bytes, self.kv_layer_bytes)?;
-        let v_view = kv_pool.slice((l_idx * 2 + 1) * self.kv_layer_bytes, self.kv_layer_bytes)?;
-
-        self.ctx.infer_ops().rms_norm(
-            batch.encoder(),
-            v.hidden.into_tensa(),
-            layer.input_norm.view(wa)?.into_tensa(),
-            v.normed.into_tensa(),
-            norm_p,
-        )?;
-
-        encode_quant_matmul(
-            &self.ctx,
-            batch,
-            v.normed,
-            wa,
-            &layer.qkv_proj,
-            v.qkv,
-            s,
-            false,
-            false,
-        )?;
-
-        self.ctx.infer_ops().qk_norm_rope_scatter_kv(
-            batch.encoder(),
-            v.qkv.into_tensa(),
-            layer.q_norm.view(wa)?.into_tensa(),
-            layer.k_norm.view(wa)?.into_tensa(),
-            self.rope_offsets_buf.view().into_tensa(),
-            self.write_slots_buf.view().into_tensa(),
-            v.q_rot.into_tensa(),
-            k_view.into_tensa(),
-            v_view.into_tensa(),
-            qk_p,
-        )?;
-
-        self.ctx.infer_ops().paged_gqa_attn(
-            batch.encoder(),
-            v.q_rot.into_tensa(),
-            k_view.into_tensa(),
-            v_view.into_tensa(),
-            self.slot_tables_buf.view().into_tensa(),
-            self.seq_lens_buf.view().into_tensa(),
-            v.attn.into_tensa(),
-            attn_p,
-        )?;
-
-        encode_quant_matmul(
-            &self.ctx,
-            batch,
-            v.attn,
-            wa,
-            &layer.o_proj,
-            v.hidden,
-            s,
-            true,
-            false,
-        )?;
-
-        self.encode_bidir_mlp(batch, l_idx, s, norm_p, v)
-    }
-
-    fn encode_bidir_mlp(
-        &self,
-        batch: &mut CommandBatch,
-        l_idx: usize,
-        s: usize,
-        norm_p: NormParams,
-        v: &BidirScratchViews<'_>,
-    ) -> Result<()> {
-        let cfg = &self.weights.config;
-        let layer = &self.weights.layers[l_idx];
-        let wa = &self.weights.weight_arena;
-        let s_u32 = u32::try_from(s).unwrap_or(1);
-        let inter_u32 = u32::try_from(cfg.intermediate_size).unwrap_or(3072);
-
-        self.ctx.infer_ops().rms_norm(
-            batch.encoder(),
-            v.hidden.into_tensa(),
-            layer.post_attn_norm.view(wa)?.into_tensa(),
-            v.normed.into_tensa(),
-            norm_p,
-        )?;
-
-        if let Some(raw_gu) = v.gate_up_raw
-            && layer.gate_up_proj.bits == 4
-            && layer.gate_up_proj.in_dim.is_multiple_of(64)
-        {
-            encode_quant_matmul(
-                &self.ctx,
-                batch,
-                v.normed,
-                wa,
-                &layer.gate_up_proj,
-                raw_gu,
-                s,
-                false,
-                false,
-            )?;
-            self.ctx.infer_ops().swiglu_interleaved(
-                batch.encoder(),
-                raw_gu.into_tensa(),
-                v.mlp.into_tensa(),
-                SwiGluParams {
-                    m: s_u32,
-                    inter: inter_u32,
-                },
-            )?;
-        } else {
-            encode_quant_matmul(
-                &self.ctx,
-                batch,
-                v.normed,
-                wa,
-                &layer.gate_up_proj,
-                v.mlp,
-                s,
-                false,
-                true,
-            )?;
-        }
-
-        encode_quant_matmul(
-            &self.ctx,
-            batch,
-            v.mlp,
-            wa,
-            &layer.down_proj,
-            v.hidden,
-            s,
-            true,
-            false,
-        )
+        Ok(self.inner.forward_hidden_f32(token_ids)?)
     }
 }
 
-/// Native Metal 3.1 **Causal Qwen3** engine with optional Rank-16 Multi-LoRA, O(1) linear KV
-/// prefix caching, chunked prefill, 2-stage GPU `argmax`, and idle `trim_memory()`.
+/// Native Metal causal Qwen3 decoder backed by [`tensa_qwen3::CausalQwen3`] with hot-mounted
+/// `LoRA`, O(1) linear KV prefix caching, and batch GPU `argmax`.
 #[derive(Debug)]
 pub struct MetalCausalQwen3 {
-    ctx: MetalContext,
-    weights: LoadedQwen3Weights,
-    max_kv_slots: usize,
-    kv_layer_bytes: usize,
-    scratch_bytes: usize,
-    arena: Option<ScratchArena>,
-    kv_pool: Option<MetalBuffer>,
-    lora: Option<(MetalLoraAdapter, f32)>,
-    token_ids_buf: MetalBuffer,
-    rope_offsets_buf: MetalBuffer,
-    write_slots_buf: MetalBuffer,
-    last_logits_buf: MetalBuffer,
-    argmax_out_buf: MetalBuffer,
-    /// Cached linear KV prefix tokens occupying slots `0..cached_prefix.len()`.
-    cached_prefix: Vec<u32>,
-    /// Cached final-position logits immediately after `cached_prefix` (for `CausalTier2`).
-    cached_prefix_last_logits: Vec<f32>,
+    inner: CausalQwen3<TensaMetalContext>,
 }
 
 impl MetalCausalQwen3 {
-    /// Loads a quantized causal Qwen3 model directory (`config.json` + single or sharded
-    /// safetensors) onto native Metal 3.1.
+    /// Loads a quantized causal Qwen3 model directory (`config.json` + `.safetensors`) onto Apple
+    /// Metal.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError`] if GPU init, weight loading, or buffer allocation fails.
+    /// Returns [`crate::MetalError`] if GPU initialization, weight loading, or buffer allocation
+    /// fails.
     pub fn load(model_dir: &Path, max_kv_slots: usize) -> Result<Self> {
-        let ctx = MetalContext::new()?;
-        let weights = load_qwen3_weights(&ctx, model_dir, None)?;
-        let cfg = &weights.config;
-        let head_dim = cfg.effective_head_dim();
-        let max_slots = max_kv_slots.max(64);
-
-        let kv_layer_bytes = max_slots * cfg.num_key_value_heads * head_dim * 2;
-        // Support up to `PREFILL_CHUNK` rows for prefill, up to 16 rows for PLD/scoring logits,
-        // and up to rank 64 LoRA.
-        let scratch_bytes = compute_scratch_bytes(cfg, PREFILL_CHUNK, 16, 64);
-
-        let token_ids_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, StorageMode::Shared)?;
-        let rope_offsets_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, StorageMode::Shared)?;
-        let write_slots_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, StorageMode::Shared)?;
-        let last_logits_buf = ctx.alloc_buffer(cfg.vocab_size * 2, StorageMode::Shared)?;
-        let argmax_out_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, StorageMode::Shared)?;
-
         Ok(Self {
-            ctx,
-            weights,
-            max_kv_slots: max_slots,
-            kv_layer_bytes,
-            scratch_bytes,
-            arena: None,
-            kv_pool: None,
-            lora: None,
-            token_ids_buf,
-            rope_offsets_buf,
-            write_slots_buf,
-            last_logits_buf,
-            argmax_out_buf,
-            cached_prefix: Vec::new(),
-            cached_prefix_last_logits: Vec::new(),
+            inner: CausalQwen3::load_metal(model_dir, max_kv_slots)?,
         })
     }
 
-    /// Mounts a single active `LoRA` adapter (e.g., Rank-16 `rewrite_lora.safetensors`) with
-    /// explicit scaling factor `scale` (e.g. `alpha / rank = 2.0`).
+    /// Mounts a single active `LoRA` adapter with explicit scaling factor `scale` (e.g.
+    /// `alpha / rank`). Invalidates any cached KV prefix.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError`] if loading the `LoRA` safetensors fails or layer count mismatches.
+    /// Returns [`crate::MetalError`] if loading fails or adapter dimensions mismatch the model.
     pub fn mount_lora(&mut self, id: &str, path: &Path, scale: f32) -> Result<()> {
-        let adapter =
-            load_lora_adapter(&self.ctx, id, path, self.weights.config.num_hidden_layers)?;
-        self.lora = Some((adapter, scale));
-        self.cached_prefix.clear();
-        self.cached_prefix_last_logits.clear();
-        Ok(())
+        Ok(self.inner.mount_lora(id, path, scale)?)
     }
 
-    /// Returns parsed model configuration.
+    /// Detaches any mounted `LoRA` adapter and invalidates the cached KV prefix.
+    pub fn unmount_lora(&mut self) {
+        self.inner.unmount_lora();
+    }
+
+    /// Returns parsed model hyperparameters.
     #[must_use]
-    pub const fn config(&self) -> &MetalModelConfig {
-        &self.weights.config
+    pub const fn config(&self) -> &Qwen3Config {
+        self.inner.config()
     }
 
     /// Returns GPU device name.
     #[must_use]
     pub fn device_name(&self) -> &str {
-        self.ctx.device_name()
+        self.inner.device_name()
     }
 
     /// Maximum supported KV sequence length.
     #[must_use]
     pub const fn max_kv_slots(&self) -> usize {
-        self.max_kv_slots
+        self.inner.max_kv_slots()
     }
 
-    /// Releases Private KV pool & scratchpad back to macOS unified memory while idle.
+    /// Releases Private KV pool & scratchpad back to unified memory while idle.
     pub fn trim_memory(&mut self) {
-        self.arena = None;
-        self.kv_pool = None;
-        self.cached_prefix.clear();
-        self.cached_prefix_last_logits.clear();
+        self.inner.trim_memory();
     }
 
-    fn ensure_working_memory(&mut self) -> Result<()> {
-        if self.arena.is_none() {
-            self.arena = Some(self.ctx.alloc_arena(self.scratch_bytes)?);
-        }
-        if self.kv_pool.is_none() {
-            let total = self.weights.config.num_hidden_layers * 2 * self.kv_layer_bytes;
-            self.kv_pool = Some(self.ctx.alloc_buffer(total, StorageMode::Private)?);
-        }
-        Ok(())
-    }
-
-    /// Computes longest reusable KV prefix length against `prompt_ids` (O(1) zero-copy!).
-    ///
-    /// Always leaves at least 1 token uncached (`lcp < prompt_ids.len()`) so the caller obtains
-    /// fresh last-position logits when forwarding `&prompt_ids[lcp..]`.
+    /// Computes longest reusable KV prefix length against `prompt_ids` (O(1) zero-copy).
     #[must_use]
     pub fn checkout_prefix_lcp(&self, prompt_ids: &[u32], min_reusable: usize) -> usize {
-        if self.kv_pool.is_none() || prompt_ids.len() <= 1 {
-            return 0;
-        }
-        let common = self
-            .cached_prefix
-            .iter()
-            .zip(prompt_ids.iter())
-            .take_while(|(a, b)| a == b)
-            .count()
-            .min(prompt_ids.len().saturating_sub(1));
-        if common >= min_reusable { common } else { 0 }
+        self.inner.checkout_prefix_lcp(prompt_ids, min_reusable)
     }
 
-    /// Records `prompt_ids[..keep_len]` as the active linear KV prefix (O(1) zero-copy!).
+    /// Records `prompt_ids[..keep_len]` as the active linear KV prefix (O(1) zero-copy).
     pub fn save_prefix(&mut self, prompt_ids: &[u32], max_keep: usize) {
-        let keep = prompt_ids
-            .len()
-            .min(max_keep)
-            .min(self.max_kv_slots.saturating_sub(1));
-        self.cached_prefix.clear();
-        self.cached_prefix.extend_from_slice(&prompt_ids[..keep]);
-        self.cached_prefix_last_logits.clear();
+        self.inner.save_prefix(prompt_ids, max_keep);
     }
 
-    /// Ensures `prefix_ids` is cached in slots `0..prefix_ids.len()` and keeps the exact last-token
-    /// FP32 logits (used by `CausalTier2`).
+    /// Ensures `prefix_ids` is cached in slots `0..prefix_ids.len()` and returns exact last-token
+    /// FP32 logits.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError`] if `prefix_ids` exceeds capacity or Metal execution fails.
+    /// Returns [`crate::MetalError`] if `prefix_ids` is empty, overflows `max_kv_slots`, or GPU
+    /// execution fails.
     pub fn ensure_prefix_with_logits(&mut self, prefix_ids: &[u32]) -> Result<&[f32]> {
-        if prefix_ids.is_empty() {
-            return Err(MetalError::InvalidArgs {
-                kernel: "ensure_prefix_with_logits",
-                reason: "empty prefix".to_owned(),
-            });
-        }
-        if self.kv_pool.is_some()
-            && self.cached_prefix == prefix_ids
-            && self.cached_prefix_last_logits.len() == self.weights.config.vocab_size
-        {
-            return Ok(&self.cached_prefix_last_logits);
-        }
-        let lcp = self.checkout_prefix_lcp(prefix_ids, 1);
-        let logits = self.forward_last_logits(&prefix_ids[lcp..], lcp)?;
-        self.cached_prefix.clear();
-        self.cached_prefix.extend_from_slice(prefix_ids);
-        self.cached_prefix_last_logits = logits;
-        Ok(&self.cached_prefix_last_logits)
+        Ok(self.inner.ensure_prefix_with_logits(prefix_ids)?)
     }
 
-    /// Runs chunked causal forward over `tokens` starting at linear KV position `start_pos`,
-    /// writing K/V into slots `start_pos..start_pos + tokens.len()`, and returns the FP32 logits
-    /// (`[vocab_size]`) for the final token only.
+    /// Runs chunked causal forward over `tokens` starting at linear KV position `start_pos` and
+    /// returns FP32 logits (`[vocab_size]`) for the final token only.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError`] if `tokens` is empty, overflows `max_kv_slots`, or Metal fails.
+    /// Returns [`crate::MetalError`] if `tokens` is empty, overflows `max_kv_slots`, or GPU fails.
     pub fn forward_last_logits(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>> {
-        if tokens.is_empty() {
-            return Err(MetalError::InvalidArgs {
-                kernel: "MetalCausalQwen3::forward_last_logits",
-                reason: "empty token slice".to_owned(),
-            });
-        }
-        if start_pos + tokens.len() > self.max_kv_slots {
-            return Err(MetalError::InvalidArgs {
-                kernel: "MetalCausalQwen3::forward_last_logits",
-                reason: format!(
-                    "sequence end {} exceeds max_kv_slots {}",
-                    start_pos + tokens.len(),
-                    self.max_kv_slots
-                ),
-            });
-        }
-
-        let mut offset = 0usize;
-        while offset < tokens.len() {
-            let chunk_len = (tokens.len() - offset).min(PREFILL_CHUNK);
-            let is_last = offset + chunk_len == tokens.len();
-            self.run_causal_chunk(
-                &tokens[offset..offset + chunk_len],
-                start_pos + offset,
-                if is_last {
-                    ChunkOutput::LastLogits
-                } else {
-                    ChunkOutput::KvOnly
-                },
-            )?;
-            offset += chunk_len;
-        }
-
-        let out_f16: Vec<f16> = self
-            .last_logits_buf
-            .read_vec(self.weights.config.vocab_size)?;
-        Ok(out_f16.into_iter().map(f16::to_f32).collect())
+        Ok(self.inner.forward_last_logits(tokens, start_pos)?)
     }
 
     /// Runs causal forward over `tokens` starting at `start_pos` and returns the GPU-computed
-    /// greedy `argmax` next token ID for EVERY position in `tokens` (`tokens.len() * 4` bytes
-    /// GPU->CPU transfer; ideal for `k=8` PLD speculative verification!).
+    /// greedy `argmax` next token ID for every position in `tokens`.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError`] if `tokens` is empty, overflows `max_kv_slots`, or Metal fails.
+    /// Returns [`crate::MetalError`] if sequence overflows `max_kv_slots` or GPU execution fails.
     pub fn forward_argmax_seq(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<u32>> {
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-        if start_pos + tokens.len() > self.max_kv_slots {
-            return Err(MetalError::InvalidArgs {
-                kernel: "MetalCausalQwen3::forward_argmax_seq",
-                reason: format!(
-                    "sequence end {} exceeds max_kv_slots {}",
-                    start_pos + tokens.len(),
-                    self.max_kv_slots
-                ),
-            });
-        }
-
-        let mut results = Vec::with_capacity(tokens.len());
-        let mut offset = 0usize;
-        while offset < tokens.len() {
-            // Keep per-chunk logits matrix compact (`<= 16` rows).
-            let chunk_len = (tokens.len() - offset).min(16);
-            self.run_causal_chunk(
-                &tokens[offset..offset + chunk_len],
-                start_pos + offset,
-                ChunkOutput::ArgmaxAll,
-            )?;
-            let ids: Vec<u32> = self.argmax_out_buf.read_vec(chunk_len)?;
-            results.extend_from_slice(&ids);
-            offset += chunk_len;
-        }
-        Ok(results)
+        Ok(self.inner.forward_argmax_seq(tokens, start_pos)?)
     }
 
-    /// Scores one candidate token sequence `suffix_ids` appended immediately after the currently
-    /// cached prefix (`prefix_len`), computing exact total log-probability plus optional
-    /// right-boundary `closure_weight * log_sum_exp(closure_token_ids)` for `CausalTier2`.
+    /// Scores a candidate suffix after a cached prefix with optional closure-token log-prob bonus.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError`] if sequence overflows `max_kv_slots` or Metal fails.
+    /// Returns [`crate::MetalError`] if prefix logits are missing, sequence overflows
+    /// `max_kv_slots`, or GPU execution fails.
     pub fn score_candidate_after_prefix(
         &mut self,
         prefix_len: usize,
@@ -813,687 +179,11 @@ impl MetalCausalQwen3 {
         closure_token_ids: &[u32],
         closure_weight: f32,
     ) -> Result<f32> {
-        if suffix_ids.is_empty() {
-            return Ok(0.0);
-        }
-        let mut total_lp = log_prob_of_token(&self.cached_prefix_last_logits, suffix_ids[0]);
-        if suffix_ids.len() == 1 && closure_weight <= 0.0 {
-            return Ok(total_lp);
-        }
-
-        // Evaluate `suffix_ids[0..n-1]` (or all `n` tokens when closure bonus is needed) step by
-        // step or in one small pass, reusing slots `prefix_len..prefix_len + n` without touching
-        // the immutable prefix slots `0..prefix_len`.
-        let eval_len = if closure_weight > 0.0 && !closure_token_ids.is_empty() {
-            suffix_ids.len()
-        } else {
-            suffix_ids.len().saturating_sub(1)
-        };
-        for pos in 0..eval_len {
-            let logits = self.forward_last_logits(&suffix_ids[pos..=pos], prefix_len + pos)?;
-            if pos + 1 < suffix_ids.len() {
-                total_lp += log_prob_of_token(&logits, suffix_ids[pos + 1]);
-            } else if closure_weight > 0.0 && !closure_token_ids.is_empty() {
-                total_lp += closure_weight * log_prob_of_set(&logits, closure_token_ids);
-            }
-        }
-        Ok(total_lp)
+        Ok(self.inner.score_candidate_after_prefix(
+            prefix_len,
+            suffix_ids,
+            closure_token_ids,
+            closure_weight,
+        )?)
     }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn run_causal_chunk(
-        &mut self,
-        tokens: &[u32],
-        start_pos: usize,
-        output_mode: ChunkOutput,
-    ) -> Result<()> {
-        let m = tokens.len();
-        self.ensure_working_memory()?;
-
-        self.token_ids_buf.write_slice(tokens)?;
-        let offsets: Vec<u32> = (0..m)
-            .map(|i| u32::try_from(start_pos + i).unwrap_or(0))
-            .collect();
-        self.rope_offsets_buf.write_slice(&offsets)?;
-        self.write_slots_buf.write_slice(&offsets)?;
-
-        let slots = self.alloc_causal_scratch_slots(m, output_mode)?;
-        let arena = self.arena.as_ref().ok_or_else(|| {
-            MetalError::Execution("causal scratch arena not initialized".to_owned())
-        })?;
-        let views = CausalScratchViews {
-            hidden: arena.view_slot(slots.hidden)?,
-            normed: arena.view_slot(slots.normed)?,
-            qkv: arena.view_slot(slots.qkv)?,
-            q_rot: arena.view_slot(slots.q_rot)?,
-            attn: arena.view_slot(slots.attn)?,
-            mlp: arena.view_slot(slots.mlp)?,
-            gate_up_raw: slots.gate_up_raw.map(|s| arena.view_slot(s)).transpose()?,
-            lora_low: slots.lora_low.map(|s| arena.view_slot(s)).transpose()?,
-            all_logits: slots.all_logits.map(|s| arena.view_slot(s)).transpose()?,
-            partial_vals: slots.partial_vals.map(|s| arena.view_slot(s)).transpose()?,
-            partial_idxs: slots.partial_idxs.map(|s| arena.view_slot(s)).transpose()?,
-        };
-
-        let cfg = &self.weights.config;
-        let wa = &self.weights.weight_arena;
-        let m_u32 = u32::try_from(m).unwrap_or(1);
-        let h_u32 = u32::try_from(cfg.hidden_size).unwrap_or(2048);
-        let vocab_u32 = u32::try_from(cfg.vocab_size).unwrap_or(151_936);
-
-        let mut batch = self.ctx.begin_batch()?;
-
-        // 1. Embedding lookup
-        let emb_p = EmbedParams {
-            m: m_u32,
-            hidden: h_u32,
-            g: self.weights.embed_tokens.group_size,
-            vocab_size: vocab_u32,
-        };
-        self.ctx.infer_ops().embed_lookup_quant(
-            batch.encoder(),
-            self.token_ids_buf.view().into_tensa(),
-            self.weights.embed_tokens.w_q.view(wa)?.into_tensa(),
-            self.weights.embed_tokens.scales.view(wa)?.into_tensa(),
-            self.weights.embed_tokens.biases.view(wa)?.into_tensa(),
-            views.hidden.into_tensa(),
-            self.weights.embed_tokens.bits,
-            emb_p,
-        )?;
-
-        // 2. All causal Transformer layers inside the same single CommandBatch
-        for l_idx in 0..self.weights.layers.len() {
-            self.encode_causal_layer(&mut batch, l_idx, m, start_pos, &views)?;
-        }
-
-        // 3. Optional final norm + LM head + GPU argmax
-        self.encode_causal_output(&mut batch, m, output_mode, slots.hidden, &views)?;
-
-        batch.commit_and_wait()
-    }
-
-    fn alloc_causal_scratch_slots(
-        &mut self,
-        m: usize,
-        output_mode: ChunkOutput,
-    ) -> Result<CausalScratchSlots> {
-        let cfg = &self.weights.config;
-        let head_dim = cfg.effective_head_dim();
-        let q_dim = cfg.num_attention_heads * head_dim;
-        let kv_dim = cfg.num_key_value_heads * head_dim;
-        let qkv_stride = q_dim + 2 * kv_dim;
-        let max_lora_rank: usize = self.lora.as_ref().map_or(0, |(adapter, _)| {
-            adapter
-                .layers
-                .iter()
-                .flat_map(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down])
-                .flatten()
-                .map(|p| p.rank as usize)
-                .max()
-                .unwrap_or(0)
-        });
-        let need_gate_up_raw = m > 8
-            || self.lora.as_ref().is_some_and(|(a, _)| {
-                a.layers
-                    .iter()
-                    .any(crate::lora::MetalLoraLayer::has_gate_or_up)
-            });
-
-        let arena = self.arena.as_mut().ok_or_else(|| {
-            MetalError::Execution("causal scratch arena not initialized".to_owned())
-        })?;
-        arena.reset();
-        let (all_logits, partial_vals, partial_idxs) = if output_mode == ChunkOutput::ArgmaxAll {
-            (
-                Some(arena.alloc_slot(m * cfg.vocab_size * 2)?),
-                Some(arena.alloc_slot(m * ARGMAX_BLOCKS * 4)?),
-                Some(arena.alloc_slot(m * ARGMAX_BLOCKS * 4)?),
-            )
-        } else {
-            (None, None, None)
-        };
-        Ok(CausalScratchSlots {
-            hidden: arena.alloc_slot(m * cfg.hidden_size * 2)?,
-            normed: arena.alloc_slot(m * cfg.hidden_size * 2)?,
-            qkv: arena.alloc_slot(m * qkv_stride * 2)?,
-            q_rot: arena.alloc_slot(m * q_dim * 2)?,
-            attn: arena.alloc_slot(m * q_dim * 2)?,
-            mlp: arena.alloc_slot(m * cfg.intermediate_size * 2)?,
-            gate_up_raw: if need_gate_up_raw {
-                Some(arena.alloc_slot(m * cfg.intermediate_size * 4)?)
-            } else {
-                None
-            },
-            lora_low: if max_lora_rank > 0 {
-                Some(arena.alloc_slot(m * max_lora_rank * 4)?)
-            } else {
-                None
-            },
-            all_logits,
-            partial_vals,
-            partial_idxs,
-        })
-    }
-
-    fn encode_causal_layer(
-        &self,
-        batch: &mut CommandBatch,
-        l_idx: usize,
-        m: usize,
-        start_pos: usize,
-        v: &CausalScratchViews<'_>,
-    ) -> Result<()> {
-        let cfg = &self.weights.config;
-        let layer = &self.weights.layers[l_idx];
-        let wa = &self.weights.weight_arena;
-        let kv_pool = self
-            .kv_pool
-            .as_ref()
-            .ok_or_else(|| MetalError::Execution("causal kv pool not initialized".to_owned()))?;
-        let lp = CausalLayerParams::new(cfg, m, start_pos, layer.has_qk_norm);
-
-        let k_view = kv_pool.slice(l_idx * 2 * self.kv_layer_bytes, self.kv_layer_bytes)?;
-        let v_view = kv_pool.slice((l_idx * 2 + 1) * self.kv_layer_bytes, self.kv_layer_bytes)?;
-
-        self.ctx.infer_ops().rms_norm(
-            batch.encoder(),
-            v.hidden.into_tensa(),
-            layer.input_norm.view(wa)?.into_tensa(),
-            v.normed.into_tensa(),
-            lp.norm_p,
-        )?;
-
-        encode_quant_matmul(
-            &self.ctx,
-            batch,
-            v.normed,
-            wa,
-            &layer.qkv_proj,
-            v.qkv,
-            m,
-            false,
-            false,
-        )?;
-        self.encode_causal_qkv_lora(batch, l_idx, m, lp, v)?;
-
-        self.ctx.infer_ops().qk_norm_rope_scatter_kv(
-            batch.encoder(),
-            v.qkv.into_tensa(),
-            layer.q_norm.view(wa)?.into_tensa(),
-            layer.k_norm.view(wa)?.into_tensa(),
-            self.rope_offsets_buf.view().into_tensa(),
-            self.write_slots_buf.view().into_tensa(),
-            v.q_rot.into_tensa(),
-            k_view.into_tensa(),
-            v_view.into_tensa(),
-            lp.qk_p,
-        )?;
-
-        self.ctx.infer_ops().causal_gqa_attn(
-            batch.encoder(),
-            v.q_rot.into_tensa(),
-            k_view.into_tensa(),
-            v_view.into_tensa(),
-            v.attn.into_tensa(),
-            lp.attn_p,
-        )?;
-
-        encode_quant_matmul(
-            &self.ctx,
-            batch,
-            v.attn,
-            wa,
-            &layer.o_proj,
-            v.hidden,
-            m,
-            true,
-            false,
-        )?;
-        if let (Some((adapter, scale)), Some(low_buf)) = (&self.lora, v.lora_low)
-            && let Some(pair) = adapter.layers[l_idx].o
-        {
-            encode_lora_pair(
-                &self.ctx,
-                batch,
-                v.attn,
-                &adapter.arena,
-                pair,
-                low_buf,
-                v.hidden,
-                m,
-                *scale,
-                lp.h_u32,
-                0,
-                1,
-            )?;
-        }
-
-        self.encode_causal_mlp(batch, l_idx, m, lp.norm_p, v)
-    }
-
-    fn encode_causal_qkv_lora(
-        &self,
-        batch: &mut CommandBatch,
-        l_idx: usize,
-        m: usize,
-        lp: CausalLayerParams,
-        v: &CausalScratchViews<'_>,
-    ) -> Result<()> {
-        if let (Some((adapter, scale)), Some(low_buf)) = (&self.lora, v.lora_low) {
-            let ll = &adapter.layers[l_idx];
-            for (pair_opt, col_offset) in [
-                (ll.q, 0),
-                (ll.k, lp.q_dim_u32),
-                (ll.v, lp.q_dim_u32 + lp.kv_dim_u32),
-            ] {
-                if let Some(pair) = pair_opt {
-                    encode_lora_pair(
-                        &self.ctx,
-                        batch,
-                        v.normed,
-                        &adapter.arena,
-                        pair,
-                        low_buf,
-                        v.qkv,
-                        m,
-                        *scale,
-                        lp.qkv_stride_u32,
-                        col_offset,
-                        1,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn encode_causal_mlp(
-        &self,
-        batch: &mut CommandBatch,
-        l_idx: usize,
-        m: usize,
-        norm_p: NormParams,
-        v: &CausalScratchViews<'_>,
-    ) -> Result<()> {
-        let cfg = &self.weights.config;
-        let layer = &self.weights.layers[l_idx];
-        let wa = &self.weights.weight_arena;
-        let h_u32 = u32::try_from(cfg.hidden_size).unwrap_or(2048);
-
-        self.ctx.infer_ops().rms_norm(
-            batch.encoder(),
-            v.hidden.into_tensa(),
-            layer.post_attn_norm.view(wa)?.into_tensa(),
-            v.normed.into_tensa(),
-            norm_p,
-        )?;
-
-        let has_gu_lora = self
-            .lora
-            .as_ref()
-            .is_some_and(|(a, _)| a.layers[l_idx].has_gate_or_up());
-        let use_tiled_gu =
-            m > 8 && layer.gate_up_proj.bits == 4 && layer.gate_up_proj.in_dim.is_multiple_of(64);
-        if (has_gu_lora || use_tiled_gu)
-            && let Some(raw_gu) = v.gate_up_raw
-        {
-            self.encode_causal_gate_up_unfused(batch, l_idx, m, has_gu_lora, raw_gu, v)?;
-        } else {
-            encode_quant_matmul(
-                &self.ctx,
-                batch,
-                v.normed,
-                wa,
-                &layer.gate_up_proj,
-                v.mlp,
-                m,
-                false,
-                true,
-            )?;
-        }
-
-        encode_quant_matmul(
-            &self.ctx,
-            batch,
-            v.mlp,
-            wa,
-            &layer.down_proj,
-            v.hidden,
-            m,
-            true,
-            false,
-        )?;
-        if let (Some((adapter, scale)), Some(low_buf)) = (&self.lora, v.lora_low)
-            && let Some(pair) = adapter.layers[l_idx].down
-        {
-            encode_lora_pair(
-                &self.ctx,
-                batch,
-                v.mlp,
-                &adapter.arena,
-                pair,
-                low_buf,
-                v.hidden,
-                m,
-                *scale,
-                h_u32,
-                0,
-                1,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn encode_causal_gate_up_unfused(
-        &self,
-        batch: &mut CommandBatch,
-        l_idx: usize,
-        m: usize,
-        has_gu_lora: bool,
-        raw_gu: BufferView<'_>,
-        v: &CausalScratchViews<'_>,
-    ) -> Result<()> {
-        let cfg = &self.weights.config;
-        let layer = &self.weights.layers[l_idx];
-        let wa = &self.weights.weight_arena;
-        let m_u32 = u32::try_from(m).unwrap_or(1);
-        let inter_u32 = u32::try_from(cfg.intermediate_size).unwrap_or(6144);
-
-        encode_quant_matmul(
-            &self.ctx,
-            batch,
-            v.normed,
-            wa,
-            &layer.gate_up_proj,
-            raw_gu,
-            m,
-            false,
-            false,
-        )?;
-        if has_gu_lora && let (Some((adapter, scale)), Some(low_buf)) = (&self.lora, v.lora_low) {
-            let ll = &adapter.layers[l_idx];
-            for (pair_opt, col_offset) in [(ll.gate, 0), (ll.up, 1)] {
-                if let Some(pair) = pair_opt {
-                    encode_lora_pair(
-                        &self.ctx,
-                        batch,
-                        v.normed,
-                        &adapter.arena,
-                        pair,
-                        low_buf,
-                        raw_gu,
-                        m,
-                        *scale,
-                        inter_u32 * 2,
-                        col_offset,
-                        2,
-                    )?;
-                }
-            }
-        }
-        self.ctx.infer_ops().swiglu_interleaved(
-            batch.encoder(),
-            raw_gu.into_tensa(),
-            v.mlp.into_tensa(),
-            SwiGluParams {
-                m: m_u32,
-                inter: inter_u32,
-            },
-        )?;
-        Ok(())
-    }
-
-    fn encode_causal_output(
-        &self,
-        batch: &mut CommandBatch,
-        m: usize,
-        output_mode: ChunkOutput,
-        hidden_slot: (usize, usize),
-        v: &CausalScratchViews<'_>,
-    ) -> Result<()> {
-        let cfg = &self.weights.config;
-        let wa = &self.weights.weight_arena;
-        let m_u32 = u32::try_from(m).unwrap_or(1);
-        let h_u32 = u32::try_from(cfg.hidden_size).unwrap_or(2048);
-        let vocab_u32 = u32::try_from(cfg.vocab_size).unwrap_or(151_936);
-        let norm_p = NormParams {
-            m: m_u32,
-            d: h_u32,
-            eps: cfg.rms_norm_eps,
-        };
-        match output_mode {
-            ChunkOutput::KvOnly => Ok(()),
-            ChunkOutput::LastLogits => {
-                let arena = self.arena.as_ref().ok_or_else(|| {
-                    MetalError::Execution("causal scratch arena not initialized".to_owned())
-                })?;
-                let last_row_off = (m - 1) * cfg.hidden_size * 2;
-                let last_h =
-                    arena.view_slot((hidden_slot.0 + last_row_off, cfg.hidden_size * 2))?;
-                let last_norm_p = NormParams {
-                    m: 1,
-                    d: h_u32,
-                    eps: cfg.rms_norm_eps,
-                };
-                self.ctx.infer_ops().rms_norm(
-                    batch.encoder(),
-                    last_h.into_tensa(),
-                    self.weights.final_norm.view(wa)?.into_tensa(),
-                    v.normed.into_tensa(),
-                    last_norm_p,
-                )?;
-
-                encode_quant_matmul(
-                    &self.ctx,
-                    batch,
-                    v.normed,
-                    wa,
-                    self.weights.lm_head_weights(),
-                    self.last_logits_buf.view(),
-                    1,
-                    false,
-                    false,
-                )
-            }
-            ChunkOutput::ArgmaxAll => {
-                let (Some(logits_v), Some(pvals_v), Some(pidxs_v)) =
-                    (v.all_logits, v.partial_vals, v.partial_idxs)
-                else {
-                    return Err(MetalError::Execution("argmax scratch missing".to_owned()));
-                };
-                self.ctx.infer_ops().rms_norm(
-                    batch.encoder(),
-                    v.hidden.into_tensa(),
-                    self.weights.final_norm.view(wa)?.into_tensa(),
-                    v.normed.into_tensa(),
-                    norm_p,
-                )?;
-
-                encode_quant_matmul(
-                    &self.ctx,
-                    batch,
-                    v.normed,
-                    wa,
-                    self.weights.lm_head_weights(),
-                    logits_v,
-                    m,
-                    false,
-                    false,
-                )?;
-
-                let ap = ArgmaxParams {
-                    m: m_u32,
-                    n: vocab_u32,
-                    num_blocks: u32::try_from(ARGMAX_BLOCKS).unwrap_or(256),
-                };
-                self.ctx.infer_ops().argmax_two_stage(
-                    batch.encoder(),
-                    logits_v.into_tensa(),
-                    pvals_v.into_tensa(),
-                    pidxs_v.into_tensa(),
-                    self.argmax_out_buf.view().into_tensa(),
-                    ap,
-                )?;
-                Ok(())
-            }
-        }
-    }
-}
-
-struct BidirScratchSlots {
-    hidden: (usize, usize),
-    normed: (usize, usize),
-    qkv: (usize, usize),
-    q_rot: (usize, usize),
-    attn: (usize, usize),
-    mlp: (usize, usize),
-    gate_up_raw: Option<(usize, usize)>,
-}
-
-#[derive(Clone, Copy)]
-struct BidirScratchViews<'a> {
-    hidden: BufferView<'a>,
-    normed: BufferView<'a>,
-    qkv: BufferView<'a>,
-    q_rot: BufferView<'a>,
-    attn: BufferView<'a>,
-    mlp: BufferView<'a>,
-    gate_up_raw: Option<BufferView<'a>>,
-}
-
-#[derive(Clone, Copy)]
-struct CausalLayerParams {
-    h_u32: u32,
-    q_dim_u32: u32,
-    kv_dim_u32: u32,
-    qkv_stride_u32: u32,
-    norm_p: NormParams,
-    qk_p: QkRopeParams,
-    attn_p: CausalAttnParams,
-}
-
-impl CausalLayerParams {
-    #[allow(clippy::cast_precision_loss)]
-    fn new(cfg: &MetalModelConfig, m: usize, start_pos: usize, has_qk_norm: bool) -> Self {
-        let head_dim = cfg.effective_head_dim();
-        let q_dim = cfg.num_attention_heads * head_dim;
-        let kv_dim = cfg.num_key_value_heads * head_dim;
-        let qkv_stride = q_dim + 2 * kv_dim;
-        let m_u32 = u32::try_from(m).unwrap_or(1);
-        let h_u32 = u32::try_from(cfg.hidden_size).unwrap_or(2048);
-        let n_heads_u32 = u32::try_from(cfg.num_attention_heads).unwrap_or(16);
-        let n_kv_u32 = u32::try_from(cfg.num_key_value_heads).unwrap_or(8);
-        let head_dim_u32 = u32::try_from(head_dim).unwrap_or(128);
-        Self {
-            h_u32,
-            q_dim_u32: u32::try_from(q_dim).unwrap_or(2048),
-            kv_dim_u32: u32::try_from(kv_dim).unwrap_or(1024),
-            qkv_stride_u32: u32::try_from(qkv_stride).unwrap_or(4096),
-            norm_p: NormParams {
-                m: m_u32,
-                d: h_u32,
-                eps: cfg.rms_norm_eps,
-            },
-            qk_p: QkRopeParams {
-                m: m_u32,
-                n_heads: n_heads_u32,
-                n_kv: n_kv_u32,
-                head_dim: head_dim_u32,
-                eps: cfg.rms_norm_eps,
-                rope_theta: cfg.rope_theta,
-                has_qk_norm: u32::from(has_qk_norm),
-            },
-            attn_p: CausalAttnParams {
-                m: m_u32,
-                start_pos: u32::try_from(start_pos).unwrap_or(0),
-                n_heads: n_heads_u32,
-                n_kv: n_kv_u32,
-                head_dim: head_dim_u32,
-                scale: 1.0_f32 / (head_dim as f32).sqrt(),
-            },
-        }
-    }
-}
-
-struct CausalScratchSlots {
-    hidden: (usize, usize),
-    normed: (usize, usize),
-    qkv: (usize, usize),
-    q_rot: (usize, usize),
-    attn: (usize, usize),
-    mlp: (usize, usize),
-    gate_up_raw: Option<(usize, usize)>,
-    lora_low: Option<(usize, usize)>,
-    all_logits: Option<(usize, usize)>,
-    partial_vals: Option<(usize, usize)>,
-    partial_idxs: Option<(usize, usize)>,
-}
-
-#[derive(Clone, Copy)]
-struct CausalScratchViews<'a> {
-    hidden: BufferView<'a>,
-    normed: BufferView<'a>,
-    qkv: BufferView<'a>,
-    q_rot: BufferView<'a>,
-    attn: BufferView<'a>,
-    mlp: BufferView<'a>,
-    gate_up_raw: Option<BufferView<'a>>,
-    lora_low: Option<BufferView<'a>>,
-    all_logits: Option<BufferView<'a>>,
-    partial_vals: Option<BufferView<'a>>,
-    partial_idxs: Option<BufferView<'a>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChunkOutput {
-    KvOnly,
-    LastLogits,
-    ArgmaxAll,
-}
-
-fn log_sum_exp(logits: &[f32]) -> f32 {
-    let mut max_v = f32::NEG_INFINITY;
-    for &v in logits {
-        if v > max_v {
-            max_v = v;
-        }
-    }
-    if !max_v.is_finite() {
-        return 0.0;
-    }
-    let sum: f64 = logits.iter().map(|&v| f64::from(v - max_v).exp()).sum();
-    #[allow(clippy::cast_possible_truncation)]
-    let lse = max_v + (sum.ln() as f32);
-    lse
-}
-
-fn log_prob_of_token(logits: &[f32], token_id: u32) -> f32 {
-    let idx = token_id as usize;
-    let Some(&v) = logits.get(idx) else {
-        return -30.0;
-    };
-    v - log_sum_exp(logits)
-}
-
-fn log_prob_of_set(logits: &[f32], token_ids: &[u32]) -> f32 {
-    let lse_all = log_sum_exp(logits);
-    let mut sub_max = f32::NEG_INFINITY;
-    for &id in token_ids {
-        if let Some(&v) = logits.get(id as usize)
-            && v > sub_max
-        {
-            sub_max = v;
-        }
-    }
-    if !sub_max.is_finite() {
-        return -30.0;
-    }
-    let sum: f64 = token_ids
-        .iter()
-        .filter_map(|&id| logits.get(id as usize))
-        .map(|&v| f64::from(v - sub_max).exp())
-        .sum();
-    #[allow(clippy::cast_possible_truncation)]
-    let sub_lse = sub_max + (sum.ln() as f32);
-    sub_lse - lse_all
 }

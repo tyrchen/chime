@@ -59,3 +59,24 @@ impl From<BackendError> for MetalError {
         }
     }
 }
+
+impl From<tensa_qwen3::Qwen3Error> for MetalError {
+    fn from(err: tensa_qwen3::Qwen3Error) -> Self {
+        match err {
+            tensa_qwen3::Qwen3Error::Backend(b) => Self::from(b),
+            tensa_qwen3::Qwen3Error::Weights(msg) => Self::Weights(msg),
+            tensa_qwen3::Qwen3Error::Io(io) => Self::Io(io),
+        }
+    }
+}
+
+impl From<tensa_qwen3_asr::AsrError> for MetalError {
+    fn from(err: tensa_qwen3_asr::AsrError) -> Self {
+        match err {
+            tensa_qwen3_asr::AsrError::Backend(b) => Self::from(b),
+            tensa_qwen3_asr::AsrError::Qwen3(q) => Self::from(q),
+            tensa_qwen3_asr::AsrError::Weights(msg) => Self::Weights(msg),
+            tensa_qwen3_asr::AsrError::Io(io) => Self::Io(io),
+        }
+    }
+}

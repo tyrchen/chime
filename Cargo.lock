@@ -222,6 +222,8 @@ dependencies = [
  "tensa-metal",
  "tensa-metal-build",
  "tensa-ops",
+ "tensa-qwen3",
+ "tensa-qwen3-asr",
  "thiserror",
 ]
 
@@ -1020,9 +1022,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-core"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71f3d0c4e310a7a9a252bc0171b1559c5447d85b1e38ccd6d8e3ffc3e3401359"
+checksum = "49af1844979a34aaa89f515919415e1098413bf792301ce37cdec430363e697b"
 dependencies = [
  "half",
  "safetensors",
@@ -1034,9 +1036,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80204ef917409492f597589edf4bde7fff2cad16a24b67d102fa5627020fd916"
+checksum = "9b0238c09acfd7d36ac649867c02a4ed603035ee36e5b56b9eb1ba6376683cf7"
 dependencies = [
  "blake3",
  "dispatch2",
@@ -1049,15 +1051,15 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal-build"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b772ab90158dd0e32eda094c052fdb99db0287d9f4f2e32bbe1f34e23cf26943"
+checksum = "a25bce4b85e745cecaecdbf9b23f405b028aa63b8076661498faead9541eed52"
 
 [[package]]
 name = "tensa-ops"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e3e81b005b0e6033e5724958ee06675d14d87f3d0ffe9b622d28928435da750"
+checksum = "dc94ed8eb50dac06c53291cd794236a91d9f82570d172d6603a30ca39f7d7329"
 dependencies = [
  "half",
  "serde",
@@ -1065,6 +1067,38 @@ dependencies = [
  "tensa-core",
  "tensa-metal",
  "tensa-metal-build",
+]
+
+[[package]]
+name = "tensa-qwen3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b2ec8c324232f7a4cb434023e182f4cdd923412ebd4a580fc85d4c0bd932d69"
+dependencies = [
+ "half",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tensa-core",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror",
+]
+
+[[package]]
+name = "tensa-qwen3-asr"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1072800c768e98e76257068cd148bdaf7062ccc7e37256353aea3424a8c9fb54"
+dependencies = [
+ "half",
+ "serde",
+ "serde_json",
+ "tensa-core",
+ "tensa-metal",
+ "tensa-ops",
+ "tensa-qwen3",
+ "thiserror",
 ]
 
 [[package]]
