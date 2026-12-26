@@ -55,6 +55,13 @@ pub enum MatchKind {
     Emoji,
 }
 
+/// Sanitizes externally supplied floating-point scores so `NaN` or `±Inf` never poison the
+/// lattice beam or candidate ranking.
+#[inline]
+pub(crate) const fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// Decoded candidate returned to the UI layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Candidate {
@@ -660,21 +667,31 @@ impl LatticeDecoder {
                             ctx.app_bundle_id,
                             &prefix_batch,
                         );
-                        if deltas.iter().any(|&d| d.abs() > 1e-4) {
+                        if deltas.iter().any(|&d| d.is_finite() && d.abs() > 1e-4) {
                             let env_before = top0_score;
-                            let min_delta = deltas.iter().copied().fold(0.0_f32, f32::min);
+                            let min_delta = deltas
+                                .iter()
+                                .copied()
+                                .filter(|d| d.is_finite())
+                                .fold(0.0_f32, f32::min);
                             let mut env_after = f32::NEG_INFINITY;
                             for (&nid, delta) in beams[i][..take_k].iter().zip(deltas) {
-                                let st = &mut nodes[nid as usize];
-                                st.score += delta;
-                                env_after = env_after.max(st.score);
+                                if delta.is_finite() {
+                                    let st = &mut nodes[nid as usize];
+                                    let next_score = st.score + delta;
+                                    if next_score.is_finite() {
+                                        st.score = next_score;
+                                        env_after = env_after.max(st.score);
+                                    }
+                                }
                             }
                             let tail_shift = (min_delta - 0.35).min(-0.35);
                             for &nid in &beams[i][take_k..] {
                                 nodes[nid as usize].score += tail_shift;
                             }
                             let drift = env_after - env_before;
-                            if drift.is_finite() {
+                            if env_after.is_finite() && env_before.is_finite() && drift.is_finite()
+                            {
                                 for &nid in &beams[i] {
                                     nodes[nid as usize].score -= drift;
                                 }
@@ -749,7 +766,8 @@ impl LatticeDecoder {
                         cached
                     } else {
                         let v = lexicon.bigram_bonus(last_word, &edge.surface)
-                            + user_store.bigram_boost(last_word, &edge.surface);
+                            + finite_or_zero(user_store.bigram_boost(last_word, &edge.surface))
+                                .clamp(-10.0, 10.0);
                         if bg_cache.len() < 16 {
                             bg_cache.push((last_word, v));
                         }
@@ -762,7 +780,10 @@ impl LatticeDecoder {
                             cached
                         } else {
                             let val = lexicon.bigram_bonus(prev_content_word, &edge.surface)
-                                + user_store.bigram_boost(prev_content_word, &edge.surface);
+                                + finite_or_zero(
+                                    user_store.bigram_boost(prev_content_word, &edge.surface),
+                                )
+                                .clamp(-10.0, 10.0);
                             if bg_cache.len() < 16 {
                                 bg_cache.push((prev_content_word, val));
                             }

@@ -106,9 +106,13 @@ impl LatticeDecoder {
                 {
                     0.0
                 } else {
-                    user_store
-                        .score_boost(raw_input, &st.text, ctx.app_bundle_id, ctx.now_epoch_secs)
-                        .clamp(-1.25, 2.20)
+                    crate::finite_or_zero(user_store.score_boost(
+                        raw_input,
+                        &st.text,
+                        ctx.app_bundle_id,
+                        ctx.now_epoch_secs,
+                    ))
+                    .clamp(-1.25, 2.20)
                 };
                 // Demote rare single characters (`哏`, `艮`, `揯`) below top everyday 2-character
                 // words (`根据`, `根本`) ONLY when `left_context` is empty! With surrounding
@@ -210,17 +214,17 @@ impl LatticeDecoder {
                 continue;
             }
             if !full_candidates.iter().any(|c| c.text == *surf) {
-                let boost = user_store
-                    .score_boost(
-                        custom_lookup_key,
-                        surf,
-                        ctx.app_bundle_id,
-                        ctx.now_epoch_secs,
-                    )
-                    .clamp(0.0, 2.5);
+                let boost = crate::finite_or_zero(user_store.score_boost(
+                    custom_lookup_key,
+                    surf,
+                    ctx.app_bundle_id,
+                    ctx.now_epoch_secs,
+                ))
+                .clamp(0.0, 2.5);
+                let safe_weight = crate::finite_or_zero(*weight).max(0.0);
                 full_candidates.push(Candidate {
                     text: surf.clone(),
-                    score: -2.0 + (1.0 + weight).ln() + boost * 0.45,
+                    score: -2.0 + (1.0 + safe_weight).ln() + boost * 0.45,
                     kind: MatchKind::Exact,
                     consumed_bytes: n,
                 });
@@ -464,9 +468,12 @@ impl LatticeDecoder {
                     let mut env_after = f32::NEG_INFINITY;
                     for (&idx, &bonus) in scored_indices.iter().zip(bonuses.iter()) {
                         if bonus.is_finite() {
-                            full_candidates[idx].score += bonus;
-                            env_after = env_after.max(full_candidates[idx].score);
-                            scored_mask[idx] = true;
+                            let next_score = full_candidates[idx].score + bonus;
+                            if next_score.is_finite() {
+                                full_candidates[idx].score = next_score;
+                                env_after = env_after.max(full_candidates[idx].score);
+                                scored_mask[idx] = true;
+                            }
                         }
                     }
                     let unscored_shift = (min_bonus - 0.40).min(-0.40);
@@ -688,7 +695,12 @@ impl LatticeDecoder {
                 &single_char_cands[..top_k],
             );
             for (cand, bonus) in single_char_cands[..top_k].iter_mut().zip(bonuses) {
-                cand.score += bonus;
+                if bonus.is_finite() {
+                    let next_score = cand.score + bonus;
+                    if next_score.is_finite() {
+                        cand.score = next_score;
+                    }
+                }
             }
             single_char_cands[..top_k].sort_by(|a, b| {
                 let a_exact = u8::from(a.kind == MatchKind::Exact);
