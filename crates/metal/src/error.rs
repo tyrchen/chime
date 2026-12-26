@@ -1,5 +1,6 @@
-//! Error types for the native Apple Metal 3.1 runtime (`clade:RFC-66`).
+//! Error types for the native Apple Metal inference runtime (`clade:RFC-66`, `clade:DES-509`).
 
+use tensa_core::BackendError;
 use thiserror::Error;
 
 /// Result alias for `chime-metal`.
@@ -43,4 +44,18 @@ pub enum MetalError {
     /// Underlying filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<BackendError> for MetalError {
+    fn from(err: BackendError) -> Self {
+        match err {
+            BackendError::NoDevice => Self::NoDevice,
+            BackendError::Allocation(msg) => Self::Allocation(msg),
+            BackendError::Pipeline { name, reason } => Self::Pipeline { name, reason },
+            BackendError::InvalidArgs { kernel, reason } => Self::InvalidArgs { kernel, reason },
+            BackendError::Execution(msg) => Self::Execution(msg),
+            BackendError::Io(io) => Self::Io(io),
+            BackendError::CreationFailed(msg) => Self::CreationFailed(msg),
+        }
+    }
 }

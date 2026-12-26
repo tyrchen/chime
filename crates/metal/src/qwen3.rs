@@ -11,7 +11,7 @@ use half::f16;
 
 use crate::{
     buffer::{BufferView, MetalBuffer, ScratchArena, StorageMode},
-    context::{CommandBatch, ComputePipeline, MetalContext},
+    context::{CommandBatch, MetalContext},
     error::{MetalError, Result},
     loader::{LoadedQwen3Weights, MetalModelConfig, QuantLinear, load_qwen3_weights},
     lora::{MetalLoraAdapter, MetalLoraPair, load_lora_adapter},
@@ -26,303 +26,91 @@ const PREFILL_CHUNK: usize = 64;
 /// Number of threadgroups per row in Stage 1 of the two-stage GPU `argmax`.
 const ARGMAX_BLOCKS: usize = 256;
 
-#[derive(Debug)]
-struct Qwen3Pipelines {
-    embed_q4: Option<ComputePipeline>,
-    embed_q8: Option<ComputePipeline>,
-    rms_norm: ComputePipeline,
-    qmv_4b: ComputePipeline,
-    qmv_narrow_4b: ComputePipeline,
-    qmv_gate_up_swiglu_4b: ComputePipeline,
-    qmv_8b: Option<ComputePipeline>,
-    /// Lazy-compiled zero-spill QMM for `M = 2..=8` (`index = M - 2`).
-    qmm_4b: [Option<ComputePipeline>; 7],
-    qmm_gate_up_4b: [Option<ComputePipeline>; 7],
-    qmm_8b: [Option<ComputePipeline>; 7],
-    /// Hardware `simdgroup_half8x8` tiled 4-bit QMM for `M >= 8`.
-    qmm_tiled_4b: Option<ComputePipeline>,
-    qk_rope_scatter: ComputePipeline,
-    paged_attn: ComputePipeline,
-    causal_gqa_attn: ComputePipeline,
-    swiglu_interleaved: Option<ComputePipeline>,
-    lora_down: Option<ComputePipeline>,
-    lora_up_add: Option<ComputePipeline>,
-    argmax_stage1: Option<ComputePipeline>,
-    argmax_stage2: Option<ComputePipeline>,
+#[allow(clippy::too_many_arguments)]
+fn encode_quant_matmul(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    x: BufferView<'_>,
+    wa: &MetalBuffer,
+    proj: &QuantLinear,
+    y: BufferView<'_>,
+    m: usize,
+    add_residual: bool,
+    fused_gate_up: bool,
+) -> Result<()> {
+    let qp = QuantParams {
+        m: u32::try_from(m).unwrap_or(1),
+        n: proj.out_dim,
+        k: proj.in_dim,
+        g: proj.group_size,
+        add_residual: u32::from(add_residual),
+    };
+    let ops = ctx.infer_ops();
+    let xv = x.into_tensa();
+    let wq = proj.w_q.view(wa)?.into_tensa();
+    let sc = proj.scales.view(wa)?.into_tensa();
+    let bi = proj.biases.view(wa)?.into_tensa();
+    let yv = y.into_tensa();
+    if fused_gate_up {
+        ops.gate_up_swiglu_affine(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
+    } else if m == 1 {
+        if proj.bits == 4 && proj.out_dim <= 1024 {
+            ops.qmv_narrow_4b(batch.encoder(), xv, wq, sc, bi, yv, qp)?;
+        } else {
+            ops.qmv_affine(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
+        }
+    } else if proj.bits == 4 && m > 8 && proj.in_dim.is_multiple_of(64) {
+        ops.qmm_tiled(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
+    } else {
+        ops.qmm_fixed_m(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
+    }
+    Ok(())
 }
 
-impl Qwen3Pipelines {
-    fn load(ctx: &MetalContext) -> Result<Self> {
-        Ok(Self {
-            embed_q4: None,
-            embed_q8: None,
-            rms_norm: ctx.pipeline("rms_norm_f16")?,
-            qmv_4b: ctx.pipeline("qmv_affine_4b")?,
-            qmv_narrow_4b: ctx.pipeline("qmv_narrow_4b")?,
-            qmv_gate_up_swiglu_4b: ctx.pipeline("qmv_gate_up_swiglu_4b")?,
-            qmv_8b: None,
-            qmm_4b: std::array::from_fn(|_| None),
-            qmm_gate_up_4b: std::array::from_fn(|_| None),
-            qmm_8b: std::array::from_fn(|_| None),
-            qmm_tiled_4b: None,
-            qk_rope_scatter: ctx.pipeline("qk_norm_rope_scatter_kv")?,
-            paged_attn: ctx.pipeline("paged_gqa_attn")?,
-            causal_gqa_attn: ctx.pipeline("causal_gqa_attn_f16")?,
-            swiglu_interleaved: None,
-            lora_down: None,
-            lora_up_add: None,
-            argmax_stage1: None,
-            argmax_stage2: None,
-        })
-    }
-
-    fn ensure_embed(&mut self, ctx: &MetalContext, bits: u32) -> Result<&ComputePipeline> {
-        match bits {
-            4 => {
-                if self.embed_q4.is_none() {
-                    self.embed_q4 = Some(ctx.pipeline("embed_lookup_q4")?);
-                }
-                self.embed_q4.as_ref().ok_or_else(|| MetalError::Pipeline {
-                    name: "embed_lookup_q4".to_owned(),
-                    reason: "missing".to_owned(),
-                })
-            }
-            8 => {
-                if self.embed_q8.is_none() {
-                    self.embed_q8 = Some(ctx.pipeline("embed_lookup_q8")?);
-                }
-                self.embed_q8.as_ref().ok_or_else(|| MetalError::Pipeline {
-                    name: "embed_lookup_q8".to_owned(),
-                    reason: "missing".to_owned(),
-                })
-            }
-            other => Err(MetalError::InvalidArgs {
-                kernel: "embed_lookup",
-                reason: format!("unsupported embed bits {other}"),
-            }),
-        }
-    }
-
-    fn ensure_qmv_8b(&mut self, ctx: &MetalContext) -> Result<()> {
-        if self.qmv_8b.is_none() {
-            self.qmv_8b = Some(ctx.pipeline("qmv_affine_8b")?);
-        }
-        Ok(())
-    }
-
-    fn ensure_qmm(&mut self, ctx: &MetalContext, bits: u32, rows: usize) -> Result<()> {
-        if rows < 2 {
-            if bits == 8 {
-                self.ensure_qmv_8b(ctx)?;
-            }
-            return Ok(());
-        }
-        let (slot, m_val) = if rows <= 8 { (rows - 2, rows) } else { (6, 8) };
-        match bits {
-            4 => {
-                if rows >= 8 {
-                    if self.qmm_tiled_4b.is_none() {
-                        self.qmm_tiled_4b = Some(ctx.pipeline("qmm_tiled_4b")?);
-                    }
-                    if self.swiglu_interleaved.is_none() {
-                        self.swiglu_interleaved = Some(ctx.pipeline("swiglu_interleaved_f16")?);
-                    }
-                }
-                if self.qmm_4b[slot].is_none() {
-                    self.qmm_4b[slot] = Some(ctx.pipeline(&format!("qmm_m{m_val}_4b"))?);
-                }
-                if self.qmm_gate_up_4b[slot].is_none() {
-                    self.qmm_gate_up_4b[slot] =
-                        Some(ctx.pipeline(&format!("qmm_gate_up_m{m_val}_4b"))?);
-                }
-            }
-            8 => {
-                if self.qmm_8b[slot].is_none() {
-                    self.qmm_8b[slot] = Some(ctx.pipeline(&format!("qmm_m{m_val}_8b"))?);
-                }
-            }
-            other => {
-                return Err(MetalError::InvalidArgs {
-                    kernel: "qmm",
-                    reason: format!("unsupported quant bits {other}"),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn ensure_lora(&mut self, ctx: &MetalContext) -> Result<()> {
-        if self.swiglu_interleaved.is_none() {
-            self.swiglu_interleaved = Some(ctx.pipeline("swiglu_interleaved_f16")?);
-        }
-        if self.lora_down.is_none() {
-            self.lora_down = Some(ctx.pipeline("lora_down_f16")?);
-        }
-        if self.lora_up_add.is_none() {
-            self.lora_up_add = Some(ctx.pipeline("lora_up_add_f16")?);
-        }
-        Ok(())
-    }
-
-    fn ensure_argmax(&mut self, ctx: &MetalContext) -> Result<()> {
-        if self.argmax_stage1.is_none() {
-            self.argmax_stage1 = Some(ctx.pipeline("argmax_f16_stage1")?);
-        }
-        if self.argmax_stage2.is_none() {
-            self.argmax_stage2 = Some(ctx.pipeline("argmax_f16_stage2")?);
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_quant_matmul(
-        &self,
-        batch: &mut CommandBatch,
-        x: BufferView<'_>,
-        wa: &MetalBuffer,
-        proj: &QuantLinear,
-        y: BufferView<'_>,
-        m: usize,
-        add_residual: bool,
-        fused_gate_up: bool,
-    ) -> Result<()> {
-        let m_u32 = u32::try_from(m).unwrap_or(1);
-        let qp = QuantParams {
-            m: m_u32,
-            n: proj.out_dim,
-            k: proj.in_dim,
-            g: proj.group_size,
-            add_residual: u32::from(add_residual),
-        };
-        let n_usize = proj.out_dim as usize;
-        if m == 1 {
-            let (pipe, nr) = if fused_gate_up {
-                (&self.qmv_gate_up_swiglu_4b, 4usize)
-            } else if proj.bits == 8 {
-                let p = self.qmv_8b.as_ref().ok_or_else(|| MetalError::Pipeline {
-                    name: "qmv_affine_8b".to_owned(),
-                    reason: "not loaded".to_owned(),
-                })?;
-                (p, 4usize)
-            } else if n_usize <= 1024 {
-                (&self.qmv_narrow_4b, 2usize)
-            } else {
-                (&self.qmv_4b, 4usize)
-            };
-            let sgs = n_usize.div_ceil(nr);
-            batch.set_pipeline(pipe)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, proj.w_q.view(wa)?)?;
-            batch.set_buffer(2, proj.scales.view(wa)?)?;
-            batch.set_buffer(3, proj.biases.view(wa)?)?;
-            batch.set_buffer(4, y)?;
-            batch.set_bytes(5, &qp)?;
-            batch.dispatch_threads((32, sgs, 1), (32, 4.min(sgs.max(1)), 1))?;
-            return Ok(());
-        }
-
-        if proj.bits == 4
-            && !fused_gate_up
-            && m > 8
-            && proj.in_dim.is_multiple_of(64)
-            && let Some(ref tiled) = self.qmm_tiled_4b
-        {
-            batch.set_pipeline(tiled)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, proj.w_q.view(wa)?)?;
-            batch.set_buffer(2, proj.scales.view(wa)?)?;
-            batch.set_buffer(3, proj.biases.view(wa)?)?;
-            batch.set_buffer(4, y)?;
-            batch.set_bytes(5, &qp)?;
-            batch.dispatch_threadgroups((n_usize.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))?;
-            return Ok(());
-        }
-
-        let (slot, m_tile_size) = if m <= 8 { (m - 2, m) } else { (6, 8) };
-        let pipe = if fused_gate_up {
-            self.qmm_gate_up_4b[slot].as_ref()
-        } else if proj.bits == 8 {
-            self.qmm_8b[slot].as_ref()
-        } else {
-            self.qmm_4b[slot].as_ref()
-        }
-        .ok_or_else(|| MetalError::Pipeline {
-            name: format!("qmm_m{m_tile_size}_{}b", proj.bits),
-            reason: "not loaded".to_owned(),
-        })?;
-        let sgs = n_usize.div_ceil(2);
-        let m_tiles = m.div_ceil(m_tile_size);
-        batch.set_pipeline(pipe)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, proj.w_q.view(wa)?)?;
-        batch.set_buffer(2, proj.scales.view(wa)?)?;
-        batch.set_buffer(3, proj.biases.view(wa)?)?;
-        batch.set_buffer(4, y)?;
-        batch.set_bytes(5, &qp)?;
-        batch.dispatch_threads((32, sgs, m_tiles), (32, 4.min(sgs.max(1)), 1))?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_lora_pair(
-        &self,
-        batch: &mut CommandBatch,
-        x: BufferView<'_>,
-        lora_arena: &MetalBuffer,
-        pair: MetalLoraPair,
-        low_buf: BufferView<'_>,
-        y: BufferView<'_>,
-        m: usize,
-        scale: f32,
-        out_row_stride: u32,
-        col_offset: u32,
-        col_stride: u32,
-    ) -> Result<()> {
-        let down_pipe = self
-            .lora_down
-            .as_ref()
-            .ok_or_else(|| MetalError::Pipeline {
-                name: "lora_down_f16".to_owned(),
-                reason: "not loaded".to_owned(),
-            })?;
-        let up_pipe = self
-            .lora_up_add
-            .as_ref()
-            .ok_or_else(|| MetalError::Pipeline {
-                name: "lora_up_add_f16".to_owned(),
-                reason: "not loaded".to_owned(),
-            })?;
-        let m_u32 = u32::try_from(m).unwrap_or(1);
-        let dp = LoraDownParams {
+#[allow(clippy::too_many_arguments)]
+fn encode_lora_pair(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    x: BufferView<'_>,
+    lora_arena: &MetalBuffer,
+    pair: MetalLoraPair,
+    low_buf: BufferView<'_>,
+    y: BufferView<'_>,
+    m: usize,
+    scale: f32,
+    out_row_stride: u32,
+    col_offset: u32,
+    col_stride: u32,
+) -> Result<()> {
+    let m_u32 = u32::try_from(m).unwrap_or(1);
+    let ops = ctx.infer_ops();
+    ops.lora_down(
+        batch.encoder(),
+        x.into_tensa(),
+        pair.a_mat.view(lora_arena)?.into_tensa(),
+        low_buf.into_tensa(),
+        LoraDownParams {
             m: m_u32,
             r: pair.rank,
             k: pair.in_dim,
             scale,
-        };
-        batch.set_pipeline(down_pipe)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, pair.a_mat.view(lora_arena)?)?;
-        batch.set_buffer(2, low_buf)?;
-        batch.set_bytes(3, &dp)?;
-        batch.dispatch_threadgroups((pair.rank as usize, m, 1), (32, 1, 1))?;
-
-        let up = LoraUpAddParams {
+        },
+    )?;
+    ops.lora_up_add(
+        batch.encoder(),
+        low_buf.into_tensa(),
+        pair.b_mat.view(lora_arena)?.into_tensa(),
+        y.into_tensa(),
+        LoraUpAddParams {
             m: m_u32,
             n: pair.out_dim,
             r: pair.rank,
             out_row_stride,
             col_offset,
             col_stride,
-        };
-        batch.set_pipeline(up_pipe)?;
-        batch.set_buffer(0, low_buf)?;
-        batch.set_buffer(1, pair.b_mat.view(lora_arena)?)?;
-        batch.set_buffer(2, y)?;
-        batch.set_bytes(3, &up)?;
-        let n_usize = pair.out_dim as usize;
-        batch.dispatch_threads((n_usize, m, 1), (64.min(n_usize.max(1)), 1, 1))?;
-        Ok(())
-    }
+        },
+    )?;
+    Ok(())
 }
 
 /// Computes the byte budget for a `ScratchArena` supporting `max_rows` Transformer rows plus
@@ -357,7 +145,6 @@ const fn compute_scratch_bytes(
 #[derive(Debug)]
 pub struct MetalBidirQwen3 {
     ctx: MetalContext,
-    pipes: Qwen3Pipelines,
     weights: LoadedQwen3Weights,
     max_seq_len: usize,
     kv_layer_bytes: usize,
@@ -385,17 +172,11 @@ impl MetalBidirQwen3 {
         max_seq_len: usize,
     ) -> Result<Self> {
         let ctx = MetalContext::new()?;
-        let mut pipes = Qwen3Pipelines::load(&ctx)?;
         let weights = load_qwen3_weights(&ctx, model_dir, explicit_st_file)?;
         let cfg = &weights.config;
         let head_dim = cfg.effective_head_dim();
         let max_seq = max_seq_len.max(16);
 
-        let _ = pipes.ensure_embed(&ctx, weights.embed_tokens.bits)?;
-        let linear_bits = weights.layers.first().map_or(4, |l| l.qkv_proj.bits);
-        for pre_m in 2..=8 {
-            pipes.ensure_qmm(&ctx, linear_bits, pre_m)?;
-        }
         let kv_layer_bytes = max_seq * cfg.num_key_value_heads * head_dim * 2;
         let scratch_bytes = compute_scratch_bytes(cfg, max_seq, 0, 0);
 
@@ -417,7 +198,6 @@ impl MetalBidirQwen3 {
 
         Ok(Self {
             ctx,
-            pipes,
             weights,
             max_seq_len: max_seq,
             kv_layer_bytes,
@@ -482,11 +262,6 @@ impl MetalBidirQwen3 {
         }
 
         self.ensure_working_memory()?;
-        let linear_bits = self.weights.layers.first().map_or(4, |l| l.qkv_proj.bits);
-        self.pipes.ensure_qmm(&self.ctx, linear_bits, s)?;
-        let _ = self
-            .pipes
-            .ensure_embed(&self.ctx, self.weights.embed_tokens.bits)?;
 
         self.token_ids_buf.write_slice(token_ids)?;
         let s_u32 = u32::try_from(s).unwrap_or(1);
@@ -519,29 +294,22 @@ impl MetalBidirQwen3 {
         let mut batch = self.ctx.begin_batch()?;
 
         // 1. Token embedding lookup
-        let emb_pipe = if self.weights.embed_tokens.bits == 4 {
-            self.pipes.embed_q4.as_ref()
-        } else {
-            self.pipes.embed_q8.as_ref()
-        }
-        .ok_or_else(|| MetalError::Pipeline {
-            name: "embed_lookup".to_owned(),
-            reason: "not loaded".to_owned(),
-        })?;
         let emb_p = EmbedParams {
             m: s_u32,
             hidden: h_u32,
             g: self.weights.embed_tokens.group_size,
             vocab_size: vocab_u32,
         };
-        batch.set_pipeline(emb_pipe)?;
-        batch.set_buffer(0, self.token_ids_buf.view())?;
-        batch.set_buffer(1, self.weights.embed_tokens.w_q.view(wa)?)?;
-        batch.set_buffer(2, self.weights.embed_tokens.scales.view(wa)?)?;
-        batch.set_buffer(3, self.weights.embed_tokens.biases.view(wa)?)?;
-        batch.set_buffer(4, views.hidden)?;
-        batch.set_bytes(5, &emb_p)?;
-        batch.dispatch_threads((cfg.hidden_size, s, 1), (64.min(cfg.hidden_size), 1, 1))?;
+        self.ctx.infer_ops().embed_lookup_quant(
+            batch.encoder(),
+            self.token_ids_buf.view().into_tensa(),
+            self.weights.embed_tokens.w_q.view(wa)?.into_tensa(),
+            self.weights.embed_tokens.scales.view(wa)?.into_tensa(),
+            self.weights.embed_tokens.biases.view(wa)?.into_tensa(),
+            views.hidden.into_tensa(),
+            self.weights.embed_tokens.bits,
+            emb_p,
+        )?;
 
         let norm_p = NormParams {
             m: s_u32,
@@ -550,16 +318,17 @@ impl MetalBidirQwen3 {
         };
         // 2. All bidirectional Transformer layers inside the same single CommandBatch
         for l_idx in 0..self.weights.layers.len() {
-            self.encode_bidir_layer(&mut batch, l_idx, s, norm_p, views)?;
+            self.encode_bidir_layer(&mut batch, l_idx, s, norm_p, &views)?;
         }
 
         // 3. Final RMSNorm directly into shared `hidden_out_buf`
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, views.hidden)?;
-        batch.set_buffer(1, self.weights.final_norm.view(wa)?)?;
-        batch.set_buffer(2, self.hidden_out_buf.view())?;
-        batch.set_bytes(3, &norm_p)?;
-        batch.dispatch_threadgroups((s, 1, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().rms_norm(
+            batch.encoder(),
+            views.hidden.into_tensa(),
+            self.weights.final_norm.view(wa)?.into_tensa(),
+            self.hidden_out_buf.view().into_tensa(),
+            norm_p,
+        )?;
 
         batch.commit_and_wait()?;
 
@@ -600,7 +369,7 @@ impl MetalBidirQwen3 {
         l_idx: usize,
         s: usize,
         norm_p: NormParams,
-        v: BidirScratchViews<'_>,
+        v: &BidirScratchViews<'_>,
     ) -> Result<()> {
         let cfg = &self.weights.config;
         let layer = &self.weights.layers[l_idx];
@@ -635,14 +404,16 @@ impl MetalBidirQwen3 {
         let k_view = kv_pool.slice(l_idx * 2 * self.kv_layer_bytes, self.kv_layer_bytes)?;
         let v_view = kv_pool.slice((l_idx * 2 + 1) * self.kv_layer_bytes, self.kv_layer_bytes)?;
 
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, v.hidden)?;
-        batch.set_buffer(1, layer.input_norm.view(wa)?)?;
-        batch.set_buffer(2, v.normed)?;
-        batch.set_bytes(3, &norm_p)?;
-        batch.dispatch_threadgroups((s, 1, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().rms_norm(
+            batch.encoder(),
+            v.hidden.into_tensa(),
+            layer.input_norm.view(wa)?.into_tensa(),
+            v.normed.into_tensa(),
+            norm_p,
+        )?;
 
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.normed,
             wa,
@@ -653,32 +424,32 @@ impl MetalBidirQwen3 {
             false,
         )?;
 
-        batch.set_pipeline(&self.pipes.qk_rope_scatter)?;
-        batch.set_buffer(0, v.qkv)?;
-        batch.set_buffer(1, layer.q_norm.view(wa)?)?;
-        batch.set_buffer(2, layer.k_norm.view(wa)?)?;
-        batch.set_buffer(3, self.rope_offsets_buf.view())?;
-        batch.set_buffer(4, self.write_slots_buf.view())?;
-        batch.set_buffer(5, v.q_rot)?;
-        batch.set_buffer(6, k_view)?;
-        batch.set_buffer(7, v_view)?;
-        batch.set_bytes(8, &qk_p)?;
-        batch.dispatch_threadgroups(
-            (cfg.num_attention_heads + cfg.num_key_value_heads, s, 1),
-            (head_dim / 2, 1, 1),
+        self.ctx.infer_ops().qk_norm_rope_scatter_kv(
+            batch.encoder(),
+            v.qkv.into_tensa(),
+            layer.q_norm.view(wa)?.into_tensa(),
+            layer.k_norm.view(wa)?.into_tensa(),
+            self.rope_offsets_buf.view().into_tensa(),
+            self.write_slots_buf.view().into_tensa(),
+            v.q_rot.into_tensa(),
+            k_view.into_tensa(),
+            v_view.into_tensa(),
+            qk_p,
         )?;
 
-        batch.set_pipeline(&self.pipes.paged_attn)?;
-        batch.set_buffer(0, v.q_rot)?;
-        batch.set_buffer(1, k_view)?;
-        batch.set_buffer(2, v_view)?;
-        batch.set_buffer(3, self.slot_tables_buf.view())?;
-        batch.set_buffer(4, self.seq_lens_buf.view())?;
-        batch.set_buffer(5, v.attn)?;
-        batch.set_bytes(6, &attn_p)?;
-        batch.dispatch_threadgroups((cfg.num_attention_heads, s, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().paged_gqa_attn(
+            batch.encoder(),
+            v.q_rot.into_tensa(),
+            k_view.into_tensa(),
+            v_view.into_tensa(),
+            self.slot_tables_buf.view().into_tensa(),
+            self.seq_lens_buf.view().into_tensa(),
+            v.attn.into_tensa(),
+            attn_p,
+        )?;
 
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.attn,
             wa,
@@ -698,7 +469,7 @@ impl MetalBidirQwen3 {
         l_idx: usize,
         s: usize,
         norm_p: NormParams,
-        v: BidirScratchViews<'_>,
+        v: &BidirScratchViews<'_>,
     ) -> Result<()> {
         let cfg = &self.weights.config;
         let layer = &self.weights.layers[l_idx];
@@ -706,18 +477,20 @@ impl MetalBidirQwen3 {
         let s_u32 = u32::try_from(s).unwrap_or(1);
         let inter_u32 = u32::try_from(cfg.intermediate_size).unwrap_or(3072);
 
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, v.hidden)?;
-        batch.set_buffer(1, layer.post_attn_norm.view(wa)?)?;
-        batch.set_buffer(2, v.normed)?;
-        batch.set_bytes(3, &norm_p)?;
-        batch.dispatch_threadgroups((s, 1, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().rms_norm(
+            batch.encoder(),
+            v.hidden.into_tensa(),
+            layer.post_attn_norm.view(wa)?.into_tensa(),
+            v.normed.into_tensa(),
+            norm_p,
+        )?;
 
         if let Some(raw_gu) = v.gate_up_raw
             && layer.gate_up_proj.bits == 4
             && layer.gate_up_proj.in_dim.is_multiple_of(64)
         {
-            self.pipes.encode_quant_matmul(
+            encode_quant_matmul(
+                &self.ctx,
                 batch,
                 v.normed,
                 wa,
@@ -727,28 +500,18 @@ impl MetalBidirQwen3 {
                 false,
                 false,
             )?;
-            let swi_pipe =
-                self.pipes
-                    .swiglu_interleaved
-                    .as_ref()
-                    .ok_or_else(|| MetalError::Pipeline {
-                        name: "swiglu_interleaved_f16".to_owned(),
-                        reason: "not loaded".to_owned(),
-                    })?;
-            let sp = SwiGluParams {
-                m: s_u32,
-                inter: inter_u32,
-            };
-            batch.set_pipeline(swi_pipe)?;
-            batch.set_buffer(0, raw_gu)?;
-            batch.set_buffer(1, v.mlp)?;
-            batch.set_bytes(2, &sp)?;
-            batch.dispatch_threads(
-                (cfg.intermediate_size, s, 1),
-                (64.min(cfg.intermediate_size), 1, 1),
+            self.ctx.infer_ops().swiglu_interleaved(
+                batch.encoder(),
+                raw_gu.into_tensa(),
+                v.mlp.into_tensa(),
+                SwiGluParams {
+                    m: s_u32,
+                    inter: inter_u32,
+                },
             )?;
         } else {
-            self.pipes.encode_quant_matmul(
+            encode_quant_matmul(
+                &self.ctx,
                 batch,
                 v.normed,
                 wa,
@@ -760,8 +523,17 @@ impl MetalBidirQwen3 {
             )?;
         }
 
-        self.pipes
-            .encode_quant_matmul(batch, v.mlp, wa, &layer.down_proj, v.hidden, s, true, false)
+        encode_quant_matmul(
+            &self.ctx,
+            batch,
+            v.mlp,
+            wa,
+            &layer.down_proj,
+            v.hidden,
+            s,
+            true,
+            false,
+        )
     }
 }
 
@@ -770,7 +542,6 @@ impl MetalBidirQwen3 {
 #[derive(Debug)]
 pub struct MetalCausalQwen3 {
     ctx: MetalContext,
-    pipes: Qwen3Pipelines,
     weights: LoadedQwen3Weights,
     max_kv_slots: usize,
     kv_layer_bytes: usize,
@@ -798,25 +569,10 @@ impl MetalCausalQwen3 {
     /// Returns [`MetalError`] if GPU init, weight loading, or buffer allocation fails.
     pub fn load(model_dir: &Path, max_kv_slots: usize) -> Result<Self> {
         let ctx = MetalContext::new()?;
-        let mut pipes = Qwen3Pipelines::load(&ctx)?;
         let weights = load_qwen3_weights(&ctx, model_dir, None)?;
         let cfg = &weights.config;
         let head_dim = cfg.effective_head_dim();
         let max_slots = max_kv_slots.max(64);
-
-        let _ = pipes.ensure_embed(&ctx, weights.embed_tokens.bits)?;
-        let linear_bits = weights.layers.first().map_or(4, |l| l.qkv_proj.bits);
-        let lm_bits = weights.lm_head_weights().bits;
-        for pre_m in 2..=8 {
-            pipes.ensure_qmm(&ctx, linear_bits, pre_m)?;
-            if lm_bits != linear_bits {
-                pipes.ensure_qmm(&ctx, lm_bits, pre_m)?;
-            }
-        }
-        pipes.ensure_argmax(&ctx)?;
-        if lm_bits == 8 {
-            pipes.ensure_qmv_8b(&ctx)?;
-        }
 
         let kv_layer_bytes = max_slots * cfg.num_key_value_heads * head_dim * 2;
         // Support up to `PREFILL_CHUNK` rows for prefill, up to 16 rows for PLD/scoring logits,
@@ -831,7 +587,6 @@ impl MetalCausalQwen3 {
 
         Ok(Self {
             ctx,
-            pipes,
             weights,
             max_kv_slots: max_slots,
             kv_layer_bytes,
@@ -858,7 +613,6 @@ impl MetalCausalQwen3 {
     pub fn mount_lora(&mut self, id: &str, path: &Path, scale: f32) -> Result<()> {
         let adapter =
             load_lora_adapter(&self.ctx, id, path, self.weights.config.num_hidden_layers)?;
-        self.pipes.ensure_lora(&self.ctx)?;
         self.lora = Some((adapter, scale));
         self.cached_prefix.clear();
         self.cached_prefix_last_logits.clear();
@@ -1028,7 +782,6 @@ impl MetalCausalQwen3 {
             });
         }
 
-        self.pipes.ensure_argmax(&self.ctx)?;
         let mut results = Vec::with_capacity(tokens.len());
         let mut offset = 0usize;
         while offset < tokens.len() {
@@ -1097,25 +850,6 @@ impl MetalCausalQwen3 {
         let m = tokens.len();
         self.ensure_working_memory()?;
 
-        let linear_bits = self.weights.layers.first().map_or(4, |l| l.qkv_proj.bits);
-        let lm_bits = self.weights.lm_head_weights().bits;
-        self.pipes.ensure_qmm(&self.ctx, linear_bits, m)?;
-        match output_mode {
-            ChunkOutput::KvOnly => {}
-            ChunkOutput::LastLogits => {
-                if lm_bits == 8 {
-                    self.pipes.ensure_qmv_8b(&self.ctx)?;
-                }
-            }
-            ChunkOutput::ArgmaxAll => {
-                self.pipes.ensure_qmm(&self.ctx, lm_bits, m)?;
-                self.pipes.ensure_argmax(&self.ctx)?;
-            }
-        }
-        let _ = self
-            .pipes
-            .ensure_embed(&self.ctx, self.weights.embed_tokens.bits)?;
-
         self.token_ids_buf.write_slice(tokens)?;
         let offsets: Vec<u32> = (0..m)
             .map(|i| u32::try_from(start_pos + i).unwrap_or(0))
@@ -1150,29 +884,22 @@ impl MetalCausalQwen3 {
         let mut batch = self.ctx.begin_batch()?;
 
         // 1. Embedding lookup
-        let emb_pipe = if self.weights.embed_tokens.bits == 4 {
-            self.pipes.embed_q4.as_ref()
-        } else {
-            self.pipes.embed_q8.as_ref()
-        }
-        .ok_or_else(|| MetalError::Pipeline {
-            name: "embed_lookup".to_owned(),
-            reason: "not loaded".to_owned(),
-        })?;
         let emb_p = EmbedParams {
             m: m_u32,
             hidden: h_u32,
             g: self.weights.embed_tokens.group_size,
             vocab_size: vocab_u32,
         };
-        batch.set_pipeline(emb_pipe)?;
-        batch.set_buffer(0, self.token_ids_buf.view())?;
-        batch.set_buffer(1, self.weights.embed_tokens.w_q.view(wa)?)?;
-        batch.set_buffer(2, self.weights.embed_tokens.scales.view(wa)?)?;
-        batch.set_buffer(3, self.weights.embed_tokens.biases.view(wa)?)?;
-        batch.set_buffer(4, views.hidden)?;
-        batch.set_bytes(5, &emb_p)?;
-        batch.dispatch_threads((cfg.hidden_size, m, 1), (64.min(cfg.hidden_size), 1, 1))?;
+        self.ctx.infer_ops().embed_lookup_quant(
+            batch.encoder(),
+            self.token_ids_buf.view().into_tensa(),
+            self.weights.embed_tokens.w_q.view(wa)?.into_tensa(),
+            self.weights.embed_tokens.scales.view(wa)?.into_tensa(),
+            self.weights.embed_tokens.biases.view(wa)?.into_tensa(),
+            views.hidden.into_tensa(),
+            self.weights.embed_tokens.bits,
+            emb_p,
+        )?;
 
         // 2. All causal Transformer layers inside the same single CommandBatch
         for l_idx in 0..self.weights.layers.len() {
@@ -1263,20 +990,21 @@ impl MetalCausalQwen3 {
             .kv_pool
             .as_ref()
             .ok_or_else(|| MetalError::Execution("causal kv pool not initialized".to_owned()))?;
-        let head_dim = cfg.effective_head_dim();
         let lp = CausalLayerParams::new(cfg, m, start_pos, layer.has_qk_norm);
 
         let k_view = kv_pool.slice(l_idx * 2 * self.kv_layer_bytes, self.kv_layer_bytes)?;
         let v_view = kv_pool.slice((l_idx * 2 + 1) * self.kv_layer_bytes, self.kv_layer_bytes)?;
 
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, v.hidden)?;
-        batch.set_buffer(1, layer.input_norm.view(wa)?)?;
-        batch.set_buffer(2, v.normed)?;
-        batch.set_bytes(3, &lp.norm_p)?;
-        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().rms_norm(
+            batch.encoder(),
+            v.hidden.into_tensa(),
+            layer.input_norm.view(wa)?.into_tensa(),
+            v.normed.into_tensa(),
+            lp.norm_p,
+        )?;
 
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.normed,
             wa,
@@ -1286,56 +1014,32 @@ impl MetalCausalQwen3 {
             false,
             false,
         )?;
+        self.encode_causal_qkv_lora(batch, l_idx, m, lp, v)?;
 
-        if let (Some((adapter, scale)), Some(low_buf)) = (&self.lora, v.lora_low) {
-            let ll = &adapter.layers[l_idx];
-            for (pair_opt, col_offset) in [
-                (ll.q, 0),
-                (ll.k, lp.q_dim_u32),
-                (ll.v, lp.q_dim_u32 + lp.kv_dim_u32),
-            ] {
-                if let Some(pair) = pair_opt {
-                    self.pipes.encode_lora_pair(
-                        batch,
-                        v.normed,
-                        &adapter.arena,
-                        pair,
-                        low_buf,
-                        v.qkv,
-                        m,
-                        *scale,
-                        lp.qkv_stride_u32,
-                        col_offset,
-                        1,
-                    )?;
-                }
-            }
-        }
-
-        batch.set_pipeline(&self.pipes.qk_rope_scatter)?;
-        batch.set_buffer(0, v.qkv)?;
-        batch.set_buffer(1, layer.q_norm.view(wa)?)?;
-        batch.set_buffer(2, layer.k_norm.view(wa)?)?;
-        batch.set_buffer(3, self.rope_offsets_buf.view())?;
-        batch.set_buffer(4, self.write_slots_buf.view())?;
-        batch.set_buffer(5, v.q_rot)?;
-        batch.set_buffer(6, k_view)?;
-        batch.set_buffer(7, v_view)?;
-        batch.set_bytes(8, &lp.qk_p)?;
-        batch.dispatch_threadgroups(
-            (cfg.num_attention_heads + cfg.num_key_value_heads, m, 1),
-            (head_dim / 2, 1, 1),
+        self.ctx.infer_ops().qk_norm_rope_scatter_kv(
+            batch.encoder(),
+            v.qkv.into_tensa(),
+            layer.q_norm.view(wa)?.into_tensa(),
+            layer.k_norm.view(wa)?.into_tensa(),
+            self.rope_offsets_buf.view().into_tensa(),
+            self.write_slots_buf.view().into_tensa(),
+            v.q_rot.into_tensa(),
+            k_view.into_tensa(),
+            v_view.into_tensa(),
+            lp.qk_p,
         )?;
 
-        batch.set_pipeline(&self.pipes.causal_gqa_attn)?;
-        batch.set_buffer(0, v.q_rot)?;
-        batch.set_buffer(1, k_view)?;
-        batch.set_buffer(2, v_view)?;
-        batch.set_buffer(3, v.attn)?;
-        batch.set_bytes(4, &lp.attn_p)?;
-        batch.dispatch_threadgroups((cfg.num_attention_heads, m, 1), (128, 1, 1))?;
+        self.ctx.infer_ops().causal_gqa_attn(
+            batch.encoder(),
+            v.q_rot.into_tensa(),
+            k_view.into_tensa(),
+            v_view.into_tensa(),
+            v.attn.into_tensa(),
+            lp.attn_p,
+        )?;
 
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.attn,
             wa,
@@ -1348,7 +1052,8 @@ impl MetalCausalQwen3 {
         if let (Some((adapter, scale)), Some(low_buf)) = (&self.lora, v.lora_low)
             && let Some(pair) = adapter.layers[l_idx].o
         {
-            self.pipes.encode_lora_pair(
+            encode_lora_pair(
+                &self.ctx,
                 batch,
                 v.attn,
                 &adapter.arena,
@@ -1366,6 +1071,42 @@ impl MetalCausalQwen3 {
         self.encode_causal_mlp(batch, l_idx, m, lp.norm_p, v)
     }
 
+    fn encode_causal_qkv_lora(
+        &self,
+        batch: &mut CommandBatch,
+        l_idx: usize,
+        m: usize,
+        lp: CausalLayerParams,
+        v: &CausalScratchViews<'_>,
+    ) -> Result<()> {
+        if let (Some((adapter, scale)), Some(low_buf)) = (&self.lora, v.lora_low) {
+            let ll = &adapter.layers[l_idx];
+            for (pair_opt, col_offset) in [
+                (ll.q, 0),
+                (ll.k, lp.q_dim_u32),
+                (ll.v, lp.q_dim_u32 + lp.kv_dim_u32),
+            ] {
+                if let Some(pair) = pair_opt {
+                    encode_lora_pair(
+                        &self.ctx,
+                        batch,
+                        v.normed,
+                        &adapter.arena,
+                        pair,
+                        low_buf,
+                        v.qkv,
+                        m,
+                        *scale,
+                        lp.qkv_stride_u32,
+                        col_offset,
+                        1,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn encode_causal_mlp(
         &self,
         batch: &mut CommandBatch,
@@ -1379,12 +1120,13 @@ impl MetalCausalQwen3 {
         let wa = &self.weights.weight_arena;
         let h_u32 = u32::try_from(cfg.hidden_size).unwrap_or(2048);
 
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, v.hidden)?;
-        batch.set_buffer(1, layer.post_attn_norm.view(wa)?)?;
-        batch.set_buffer(2, v.normed)?;
-        batch.set_bytes(3, &norm_p)?;
-        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().rms_norm(
+            batch.encoder(),
+            v.hidden.into_tensa(),
+            layer.post_attn_norm.view(wa)?.into_tensa(),
+            v.normed.into_tensa(),
+            norm_p,
+        )?;
 
         let has_gu_lora = self
             .lora
@@ -1397,7 +1139,8 @@ impl MetalCausalQwen3 {
         {
             self.encode_causal_gate_up_unfused(batch, l_idx, m, has_gu_lora, raw_gu, v)?;
         } else {
-            self.pipes.encode_quant_matmul(
+            encode_quant_matmul(
+                &self.ctx,
                 batch,
                 v.normed,
                 wa,
@@ -1409,7 +1152,8 @@ impl MetalCausalQwen3 {
             )?;
         }
 
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.mlp,
             wa,
@@ -1422,7 +1166,8 @@ impl MetalCausalQwen3 {
         if let (Some((adapter, scale)), Some(low_buf)) = (&self.lora, v.lora_low)
             && let Some(pair) = adapter.layers[l_idx].down
         {
-            self.pipes.encode_lora_pair(
+            encode_lora_pair(
+                &self.ctx,
                 batch,
                 v.mlp,
                 &adapter.arena,
@@ -1454,7 +1199,8 @@ impl MetalCausalQwen3 {
         let m_u32 = u32::try_from(m).unwrap_or(1);
         let inter_u32 = u32::try_from(cfg.intermediate_size).unwrap_or(6144);
 
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.normed,
             wa,
@@ -1468,7 +1214,8 @@ impl MetalCausalQwen3 {
             let ll = &adapter.layers[l_idx];
             for (pair_opt, col_offset) in [(ll.gate, 0), (ll.up, 1)] {
                 if let Some(pair) = pair_opt {
-                    self.pipes.encode_lora_pair(
+                    encode_lora_pair(
+                        &self.ctx,
                         batch,
                         v.normed,
                         &adapter.arena,
@@ -1484,26 +1231,16 @@ impl MetalCausalQwen3 {
                 }
             }
         }
-        let swi_pipe =
-            self.pipes
-                .swiglu_interleaved
-                .as_ref()
-                .ok_or_else(|| MetalError::Pipeline {
-                    name: "swiglu_interleaved_f16".to_owned(),
-                    reason: "not loaded".to_owned(),
-                })?;
-        let sp = SwiGluParams {
-            m: m_u32,
-            inter: inter_u32,
-        };
-        batch.set_pipeline(swi_pipe)?;
-        batch.set_buffer(0, raw_gu)?;
-        batch.set_buffer(1, v.mlp)?;
-        batch.set_bytes(2, &sp)?;
-        batch.dispatch_threads(
-            (cfg.intermediate_size, m, 1),
-            (64.min(cfg.intermediate_size), 1, 1),
-        )
+        self.ctx.infer_ops().swiglu_interleaved(
+            batch.encoder(),
+            raw_gu.into_tensa(),
+            v.mlp.into_tensa(),
+            SwiGluParams {
+                m: m_u32,
+                inter: inter_u32,
+            },
+        )?;
+        Ok(())
     }
 
     fn encode_causal_output(
@@ -1538,14 +1275,16 @@ impl MetalCausalQwen3 {
                     d: h_u32,
                     eps: cfg.rms_norm_eps,
                 };
-                batch.set_pipeline(&self.pipes.rms_norm)?;
-                batch.set_buffer(0, last_h)?;
-                batch.set_buffer(1, self.weights.final_norm.view(wa)?)?;
-                batch.set_buffer(2, v.normed)?;
-                batch.set_bytes(3, &last_norm_p)?;
-                batch.dispatch_threadgroups((1, 1, 1), (32, 1, 1))?;
+                self.ctx.infer_ops().rms_norm(
+                    batch.encoder(),
+                    last_h.into_tensa(),
+                    self.weights.final_norm.view(wa)?.into_tensa(),
+                    v.normed.into_tensa(),
+                    last_norm_p,
+                )?;
 
-                self.pipes.encode_quant_matmul(
+                encode_quant_matmul(
+                    &self.ctx,
                     batch,
                     v.normed,
                     wa,
@@ -1562,14 +1301,16 @@ impl MetalCausalQwen3 {
                 else {
                     return Err(MetalError::Execution("argmax scratch missing".to_owned()));
                 };
-                batch.set_pipeline(&self.pipes.rms_norm)?;
-                batch.set_buffer(0, v.hidden)?;
-                batch.set_buffer(1, self.weights.final_norm.view(wa)?)?;
-                batch.set_buffer(2, v.normed)?;
-                batch.set_bytes(3, &norm_p)?;
-                batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+                self.ctx.infer_ops().rms_norm(
+                    batch.encoder(),
+                    v.hidden.into_tensa(),
+                    self.weights.final_norm.view(wa)?.into_tensa(),
+                    v.normed.into_tensa(),
+                    norm_p,
+                )?;
 
-                self.pipes.encode_quant_matmul(
+                encode_quant_matmul(
+                    &self.ctx,
                     batch,
                     v.normed,
                     wa,
@@ -1580,40 +1321,20 @@ impl MetalCausalQwen3 {
                     false,
                 )?;
 
-                let s1 = self
-                    .pipes
-                    .argmax_stage1
-                    .as_ref()
-                    .ok_or_else(|| MetalError::Pipeline {
-                        name: "argmax_f16_stage1".to_owned(),
-                        reason: "not loaded".to_owned(),
-                    })?;
-                let s2 = self
-                    .pipes
-                    .argmax_stage2
-                    .as_ref()
-                    .ok_or_else(|| MetalError::Pipeline {
-                        name: "argmax_f16_stage2".to_owned(),
-                        reason: "not loaded".to_owned(),
-                    })?;
                 let ap = ArgmaxParams {
                     m: m_u32,
                     n: vocab_u32,
                     num_blocks: u32::try_from(ARGMAX_BLOCKS).unwrap_or(256),
                 };
-                batch.set_pipeline(s1)?;
-                batch.set_buffer(0, logits_v)?;
-                batch.set_buffer(1, pvals_v)?;
-                batch.set_buffer(2, pidxs_v)?;
-                batch.set_bytes(3, &ap)?;
-                batch.dispatch_threadgroups((ARGMAX_BLOCKS, m, 1), (256, 1, 1))?;
-
-                batch.set_pipeline(s2)?;
-                batch.set_buffer(0, pvals_v)?;
-                batch.set_buffer(1, pidxs_v)?;
-                batch.set_buffer(2, self.argmax_out_buf.view())?;
-                batch.set_bytes(3, &ap)?;
-                batch.dispatch_threadgroups((1, m, 1), (256, 1, 1))
+                self.ctx.infer_ops().argmax_two_stage(
+                    batch.encoder(),
+                    logits_v.into_tensa(),
+                    pvals_v.into_tensa(),
+                    pidxs_v.into_tensa(),
+                    self.argmax_out_buf.view().into_tensa(),
+                    ap,
+                )?;
+                Ok(())
             }
         }
     }

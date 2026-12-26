@@ -35,6 +35,7 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lsqlite3"
+          - "-lc++"
           - "-lobjc"
           - "-framework"
           - "Metal"
@@ -70,6 +71,7 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lsqlite3"
+          - "-lc++"
       configs:
         Release:
           CODE_SIGN_STYLE: Manual

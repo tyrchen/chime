@@ -17,24 +17,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use half::{bf16, f16};
-use memmap2::Mmap;
-use safetensors::{Dtype, SafeTensors};
+use half::f16;
 use serde::Deserialize;
+use tensa_core::SafetensorsRepo;
 
 use crate::{
-    buffer::{ARENA_ALIGN, BufferView, MetalBuffer, ScratchArena, StorageMode},
-    context::{CommandBatch, ComputePipeline, MetalContext},
+    buffer::{BufferView, MetalBuffer, ScratchArena, StorageMode},
+    context::{CommandBatch, MetalContext},
     error::{MetalError, Result},
     loader::{
-        ArenaBuilder, MetalQwen3Layer, QuantLinear, WeightSpan, plan_f16_norm,
-        plan_interleaved_gate_up, plan_quant_linear,
+        ArenaBuilder, MetalQwen3Layer, QuantLinear, WeightSpan, convert_bytes_to_f16,
+        plan_f16_norm, plan_interleaved_gate_up, plan_quant_linear,
     },
     params::{
-        ArgmaxParams, BiasActParams, CausalAttnParams, ConvReorderParams, DenseGemmParams,
-        EmbedParams, Im2ColParams, LoraDownParams, LoraUpAddParams, NormParams, PosEmbChunkParams,
-        QkRopeParams, QuantParams, SparseBiasEntry, SparseBiasParams, SwiGluParams,
-        WindowedMhaParams,
+        ArgmaxParams, AudioNormParams, BiasActParams, CausalAttnParams, ConvReorderParams,
+        DenseGemmParams, EmbedParams, Im2ColParams, LoraDownParams, LoraUpAddParams, NormParams,
+        PosEmbChunkParams, QkRopeParams, QuantParams, SparseBiasEntry, SparseBiasParams,
+        SwiGluParams, WindowedMhaParams,
     },
 };
 
@@ -212,314 +211,134 @@ impl MetalAsrAudioCache {
     }
 }
 
-#[derive(Debug)]
-struct AsrPipelines {
-    embed_q4: Option<ComputePipeline>,
-    embed_q6: Option<ComputePipeline>,
-    embed_q8: Option<ComputePipeline>,
-    rms_norm: ComputePipeline,
-    layer_norm: ComputePipeline,
-    im2col: ComputePipeline,
-    gemm_f16: ComputePipeline,
-    conv_reorder: ComputePipeline,
-    add_pos_emb: ComputePipeline,
-    add_bias_act: ComputePipeline,
-    windowed_mha: ComputePipeline,
-    qk_rope_scatter: ComputePipeline,
-    causal_gqa_attn: ComputePipeline,
-    copy_f16: ComputePipeline,
-    swiglu_interleaved: ComputePipeline,
-    lora_down: ComputePipeline,
-    lora_up_add: ComputePipeline,
-    apply_sparse_biases: ComputePipeline,
-    argmax_s1: ComputePipeline,
-    argmax_s2: ComputePipeline,
-    argmax_lse_s1: ComputePipeline,
-    argmax_lse_s2: ComputePipeline,
-    qmv: HashMap<u32, ComputePipeline>,
-    qmv_gate_up: HashMap<u32, ComputePipeline>,
-    qmm_fixed: HashMap<(u32, usize), ComputePipeline>,
-    qmm_gate_up: HashMap<(u32, usize), ComputePipeline>,
-    qmm_tiled: HashMap<u32, ComputePipeline>,
+fn validate_asr_quant(q: AsrQuantConfig) -> Result<()> {
+    if !matches!(q.embed_bits, 4 | 6 | 8) {
+        return Err(MetalError::Weights(format!(
+            "unsupported ASR embed_bits={} (expected 4, 6, or 8)",
+            q.embed_bits
+        )));
+    }
+    for bits in [q.audio_bits, q.embed_bits, q.decoder_bits] {
+        if !matches!(bits, 3 | 4 | 6 | 8) {
+            return Err(MetalError::Weights(format!(
+                "unsupported ASR quant bits={bits} (expected 3, 4, 6, or 8)"
+            )));
+        }
+    }
+    Ok(())
 }
 
-impl AsrPipelines {
-    fn load(ctx: &MetalContext, q: AsrQuantConfig) -> Result<Self> {
-        let mut p = Self {
-            embed_q4: None,
-            embed_q6: None,
-            embed_q8: None,
-            rms_norm: ctx.pipeline("rms_norm_f16")?,
-            layer_norm: ctx.pipeline("layer_norm_f16")?,
-            im2col: ctx.pipeline("im2col_3x3_s2_p1_f16")?,
-            gemm_f16: ctx.pipeline("gemm_f16_tiled")?,
-            conv_reorder: ctx.pipeline("conv_reorder_f16")?,
-            add_pos_emb: ctx.pipeline("add_pos_emb_chunks_f16")?,
-            add_bias_act: ctx.pipeline("add_bias_act_f16")?,
-            windowed_mha: ctx.pipeline("windowed_mha_f16")?,
-            qk_rope_scatter: ctx.pipeline("qk_norm_rope_scatter_kv")?,
-            causal_gqa_attn: ctx.pipeline("causal_gqa_attn_f16")?,
-            copy_f16: ctx.pipeline("copy_f16")?,
-            swiglu_interleaved: ctx.pipeline("swiglu_interleaved_f16")?,
-            lora_down: ctx.pipeline("lora_down_f16")?,
-            lora_up_add: ctx.pipeline("lora_up_add_f16")?,
-            apply_sparse_biases: ctx.pipeline("apply_sparse_biases_f16")?,
-            argmax_s1: ctx.pipeline("argmax_f16_stage1")?,
-            argmax_s2: ctx.pipeline("argmax_f16_stage2")?,
-            argmax_lse_s1: ctx.pipeline("argmax_lse_f16_stage1")?,
-            argmax_lse_s2: ctx.pipeline("argmax_lse_f16_stage2")?,
-            qmv: HashMap::new(),
-            qmv_gate_up: HashMap::new(),
-            qmm_fixed: HashMap::new(),
-            qmm_gate_up: HashMap::new(),
-            qmm_tiled: HashMap::new(),
-        };
-        match q.embed_bits {
-            4 => p.embed_q4 = Some(ctx.pipeline("embed_lookup_q4")?),
-            6 => p.embed_q6 = Some(ctx.pipeline("embed_lookup_q6")?),
-            8 => p.embed_q8 = Some(ctx.pipeline("embed_lookup_q8")?),
-            other => {
-                return Err(MetalError::Weights(format!(
-                    "unsupported ASR embed_bits={other} (expected 4, 6, or 8)"
-                )));
-            }
-        }
-        // Pre-compile all active quantization pipelines at load time (zero first-utterance JIT!)
-        for bits in [q.audio_bits, q.embed_bits, q.decoder_bits] {
-            if !matches!(bits, 3 | 4 | 6 | 8) {
-                return Err(MetalError::Weights(format!(
-                    "unsupported ASR quant bits={bits} (expected 3, 4, 6, or 8)"
-                )));
-            }
-            if let std::collections::hash_map::Entry::Vacant(e) = p.qmv.entry(bits) {
-                e.insert(ctx.pipeline(&format!("qmv_affine_{bits}b"))?);
-            }
-            if let std::collections::hash_map::Entry::Vacant(e) = p.qmm_tiled.entry(bits) {
-                e.insert(ctx.pipeline(&format!("qmm_tiled_{bits}b"))?);
-            }
-            if matches!(bits, 3 | 4)
-                && let std::collections::hash_map::Entry::Vacant(e) = p.qmv_gate_up.entry(bits)
-            {
-                e.insert(ctx.pipeline(&format!("qmv_gate_up_swiglu_{bits}b"))?);
-            }
-            for m in 2..=8 {
-                if let std::collections::hash_map::Entry::Vacant(e) = p.qmm_fixed.entry((bits, m)) {
-                    e.insert(ctx.pipeline(&format!("qmm_m{m}_{bits}b"))?);
-                }
-                if matches!(bits, 3 | 4)
-                    && let std::collections::hash_map::Entry::Vacant(e) =
-                        p.qmm_gate_up.entry((bits, m))
-                {
-                    e.insert(ctx.pipeline(&format!("qmm_gate_up_m{m}_{bits}b"))?);
-                }
-            }
-        }
-        Ok(p)
+#[allow(clippy::too_many_arguments)]
+fn encode_quant_matmul(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    x: BufferView<'_>,
+    wa: &MetalBuffer,
+    proj: &QuantLinear,
+    y: BufferView<'_>,
+    m: usize,
+    add_residual: bool,
+    fused_gate_up: bool,
+) -> Result<()> {
+    let qp = QuantParams {
+        m: u32::try_from(m).unwrap_or(1),
+        n: proj.out_dim,
+        k: proj.in_dim,
+        g: proj.group_size,
+        add_residual: u32::from(add_residual),
+    };
+    let ops = ctx.infer_ops();
+    let xv = x.into_tensa();
+    let wq = proj.w_q.view(wa)?.into_tensa();
+    let sc = proj.scales.view(wa)?.into_tensa();
+    let bi = proj.biases.view(wa)?.into_tensa();
+    let yv = y.into_tensa();
+    if fused_gate_up {
+        ops.gate_up_swiglu_affine(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
+    } else if m == 1 {
+        ops.qmv_affine(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
+    } else if m > 8 && proj.in_dim.is_multiple_of(64) {
+        ops.qmm_tiled(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
+    } else {
+        ops.qmm_fixed_m(batch.encoder(), xv, wq, sc, bi, yv, proj.bits, qp)?;
     }
+    Ok(())
+}
 
-    fn embed_pipe(&self, bits: u32) -> Result<&ComputePipeline> {
-        match bits {
-            4 => self.embed_q4.as_ref(),
-            6 => self.embed_q6.as_ref(),
-            8 => self.embed_q8.as_ref(),
-            _ => None,
-        }
-        .ok_or_else(|| MetalError::Pipeline {
-            name: format!("embed_lookup_q{bits}"),
-            reason: "not loaded".to_owned(),
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_quant_matmul(
-        &self,
-        batch: &mut CommandBatch,
-        x: BufferView<'_>,
-        wa: &MetalBuffer,
-        proj: &QuantLinear,
-        y: BufferView<'_>,
-        m: usize,
-        add_residual: bool,
-        fused_gate_up: bool,
-    ) -> Result<()> {
-        let m_u32 = u32::try_from(m).unwrap_or(1);
-        let qp = QuantParams {
-            m: m_u32,
-            n: proj.out_dim,
-            k: proj.in_dim,
-            g: proj.group_size,
-            add_residual: u32::from(add_residual),
-        };
-        let n_usize = proj.out_dim as usize;
-        if m == 1 {
-            let pipe = if fused_gate_up {
-                self.qmv_gate_up.get(&proj.bits)
-            } else {
-                self.qmv.get(&proj.bits)
-            }
-            .ok_or_else(|| MetalError::Pipeline {
-                name: format!("qmv_{}b", proj.bits),
-                reason: "not loaded".to_owned(),
-            })?;
-            let sgs = n_usize.div_ceil(4);
-            batch.set_pipeline(pipe)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, proj.w_q.view(wa)?)?;
-            batch.set_buffer(2, proj.scales.view(wa)?)?;
-            batch.set_buffer(3, proj.biases.view(wa)?)?;
-            batch.set_buffer(4, y)?;
-            batch.set_bytes(5, &qp)?;
-            batch.dispatch_threads((32, sgs, 1), (32, 4.min(sgs.max(1)), 1))?;
-            return Ok(());
-        }
-
-        if !fused_gate_up
-            && m > 8
-            && proj.in_dim.is_multiple_of(64)
-            && let Some(tiled) = self.qmm_tiled.get(&proj.bits)
-        {
-            batch.set_pipeline(tiled)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, proj.w_q.view(wa)?)?;
-            batch.set_buffer(2, proj.scales.view(wa)?)?;
-            batch.set_buffer(3, proj.biases.view(wa)?)?;
-            batch.set_buffer(4, y)?;
-            batch.set_bytes(5, &qp)?;
-            batch.dispatch_threadgroups((n_usize.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))?;
-            return Ok(());
-        }
-
-        let m_tile = m.min(8);
-        let pipe = if fused_gate_up {
-            self.qmm_gate_up.get(&(proj.bits, m_tile))
-        } else {
-            self.qmm_fixed.get(&(proj.bits, m_tile))
-        }
-        .ok_or_else(|| MetalError::Pipeline {
-            name: format!("qmm_m{m_tile}_{}b", proj.bits),
-            reason: "not loaded".to_owned(),
-        })?;
-        let sgs = n_usize.div_ceil(2);
-        let m_tiles = m.div_ceil(m_tile);
-        batch.set_pipeline(pipe)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, proj.w_q.view(wa)?)?;
-        batch.set_buffer(2, proj.scales.view(wa)?)?;
-        batch.set_buffer(3, proj.biases.view(wa)?)?;
-        batch.set_buffer(4, y)?;
-        batch.set_bytes(5, &qp)?;
-        batch.dispatch_threads((32, sgs, m_tiles), (32, 4.min(sgs.max(1)), 1))?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_lora_pair(
-        &self,
-        batch: &mut CommandBatch,
-        x: BufferView<'_>,
-        lora_arena: &MetalBuffer,
-        pair: AsrLoraPair,
-        low_buf: BufferView<'_>,
-        y: BufferView<'_>,
-        m: usize,
-        out_row_stride: u32,
-        col_offset: u32,
-        col_stride: u32,
-    ) -> Result<()> {
-        let m_u32 = u32::try_from(m).unwrap_or(1);
-        let dp = LoraDownParams {
+#[allow(clippy::too_many_arguments)]
+fn encode_lora_pair(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    x: BufferView<'_>,
+    lora_arena: &MetalBuffer,
+    pair: AsrLoraPair,
+    low_buf: BufferView<'_>,
+    y: BufferView<'_>,
+    m: usize,
+    out_row_stride: u32,
+    col_offset: u32,
+    col_stride: u32,
+) -> Result<()> {
+    let m_u32 = u32::try_from(m).unwrap_or(1);
+    let ops = ctx.infer_ops();
+    ops.lora_down(
+        batch.encoder(),
+        x.into_tensa(),
+        pair.a_mat.view(lora_arena)?.into_tensa(),
+        low_buf.into_tensa(),
+        LoraDownParams {
             m: m_u32,
             r: pair.rank,
             k: pair.in_dim,
             scale: pair.scale,
-        };
-        batch.set_pipeline(&self.lora_down)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, pair.a_mat.view(lora_arena)?)?;
-        batch.set_buffer(2, low_buf)?;
-        batch.set_bytes(3, &dp)?;
-        batch.dispatch_threadgroups((pair.rank as usize, m, 1), (32, 1, 1))?;
-
-        let up = LoraUpAddParams {
+        },
+    )?;
+    ops.lora_up_add(
+        batch.encoder(),
+        low_buf.into_tensa(),
+        pair.b_mat.view(lora_arena)?.into_tensa(),
+        y.into_tensa(),
+        LoraUpAddParams {
             m: m_u32,
             n: pair.out_dim,
             r: pair.rank,
             out_row_stride,
             col_offset,
             col_stride,
-        };
-        batch.set_pipeline(&self.lora_up_add)?;
-        batch.set_buffer(0, low_buf)?;
-        batch.set_buffer(1, pair.b_mat.view(lora_arena)?)?;
-        batch.set_buffer(2, y)?;
-        batch.set_bytes(3, &up)?;
-        let n_usize = pair.out_dim as usize;
-        batch.dispatch_threads((n_usize, m, 1), (64.min(n_usize.max(1)), 1, 1))?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_dense_gemm(
-        &self,
-        batch: &mut CommandBatch,
-        x: BufferView<'_>,
-        wa: &MetalBuffer,
-        lin: DenseLinear,
-        y: BufferView<'_>,
-        m: usize,
-        apply_gelu: bool,
-        add_residual: bool,
-    ) -> Result<()> {
-        let gp = DenseGemmParams {
-            m: u32::try_from(m).unwrap_or(1),
-            n: lin.out_dim,
-            k: lin.in_dim,
-            has_bias: 1,
-            apply_gelu: u32::from(apply_gelu),
-            add_residual: u32::from(add_residual),
-        };
-        batch.set_pipeline(&self.gemm_f16)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, lin.weight.view(wa)?)?;
-        batch.set_buffer(2, lin.bias.view(wa)?)?;
-        batch.set_buffer(3, y)?;
-        batch.set_bytes(4, &gp)?;
-        batch.dispatch_threadgroups(
-            ((lin.out_dim as usize).div_ceil(32), m.div_ceil(32), 1),
-            (128, 1, 1),
-        )?;
-        Ok(())
-    }
+        },
+    )?;
+    Ok(())
 }
 
-struct OwnedBytesBuilder {
-    chunks: Vec<(usize, Vec<u8>)>,
-    cursor: usize,
-}
-
-impl OwnedBytesBuilder {
-    const fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-            cursor: 0,
-        }
-    }
-
-    fn push(&mut self, bytes: Vec<u8>) -> WeightSpan {
-        let offset = (self.cursor + (ARENA_ALIGN - 1)) & !(ARENA_ALIGN - 1);
-        let len = bytes.len();
-        self.chunks.push((offset, bytes));
-        self.cursor = offset + len.max(16);
-        WeightSpan { offset, len }
-    }
-
-    fn build(self, ctx: &MetalContext) -> Result<MetalBuffer> {
-        let mut buf = ctx.alloc_buffer(self.cursor.max(16), StorageMode::Shared)?;
-        for (offset, bytes) in self.chunks {
-            buf.write_bytes(offset, &bytes)?;
-        }
-        Ok(buf)
-    }
+#[allow(clippy::too_many_arguments)]
+fn encode_dense_gemm(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    x: BufferView<'_>,
+    wa: &MetalBuffer,
+    lin: DenseLinear,
+    y: BufferView<'_>,
+    m: usize,
+    apply_gelu: bool,
+    add_residual: bool,
+) -> Result<()> {
+    let gp = DenseGemmParams {
+        m: u32::try_from(m).unwrap_or(1),
+        n: lin.out_dim,
+        k: lin.in_dim,
+        has_bias: 1,
+        apply_gelu: u32::from(apply_gelu),
+        add_residual: u32::from(add_residual),
+    };
+    ctx.audio_infer_ops().gemm_tiled(
+        batch.encoder(),
+        x.into_tensa(),
+        lin.weight.view(wa)?.into_tensa(),
+        lin.bias.view(wa)?.into_tensa(),
+        y.into_tensa(),
+        gp,
+    )?;
+    Ok(())
 }
 
 fn parse_lora_key(key: &str) -> Option<(String, bool)> {
@@ -546,47 +365,12 @@ fn parse_lora_key(key: &str) -> Option<(String, bool)> {
     None
 }
 
-fn tensor_f16_bytes(st: &SafeTensors<'_>, name: &str) -> Result<(Vec<usize>, Vec<u8>)> {
-    let view = st
-        .tensor(name)
+fn tensor_f16_bytes(repo: &SafetensorsRepo, name: &str) -> Result<(Vec<usize>, Vec<u8>)> {
+    let (meta, raw) = repo
+        .read_vec(name)
         .map_err(|_| MetalError::Weights(format!("missing tensor `{name}`")))?;
-    let shape = view.shape().to_vec();
-    let data = view.data();
-    let bytes = match view.dtype() {
-        Dtype::F16 => data.to_vec(),
-        Dtype::BF16 => {
-            let mut out = vec![0u8; data.len()];
-            for (dst, &src) in out
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(data.as_chunks::<2>().0)
-            {
-                let v = bf16::from_le_bytes(src).to_f32();
-                *dst = f16::from_f32(v).to_le_bytes();
-            }
-            out
-        }
-        Dtype::F32 => {
-            let mut out = vec![0u8; data.len() / 2];
-            for (dst, &src) in out
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(data.as_chunks::<4>().0)
-            {
-                let v = f32::from_le_bytes(src);
-                *dst = f16::from_f32(v).to_le_bytes();
-            }
-            out
-        }
-        other => {
-            return Err(MetalError::Weights(format!(
-                "LoRA tensor `{name}` unsupported dtype {other:?}"
-            )));
-        }
-    };
-    Ok((shape, bytes))
+    let bytes = convert_bytes_to_f16(name, meta.dtype, &raw)?;
+    Ok((meta.shape.clone(), bytes))
 }
 
 type LoadedAsrLoras = (
@@ -597,7 +381,7 @@ type LoadedAsrLoras = (
 );
 
 struct AsrLoraAccumulator {
-    builder: OwnedBytesBuilder,
+    builder: ArenaBuilder,
     pairs: HashMap<String, Vec<AsrLoraPair>>,
     names: Vec<String>,
     max_rank: usize,
@@ -606,7 +390,7 @@ struct AsrLoraAccumulator {
 impl AsrLoraAccumulator {
     fn new() -> Self {
         Self {
-            builder: OwnedBytesBuilder::new(),
+            builder: ArenaBuilder::new(),
             pairs: HashMap::new(),
             names: Vec::new(),
             max_rank: 0,
@@ -633,21 +417,17 @@ impl AsrLoraAccumulator {
             return Ok(());
         }
 
-        let file = fs::File::open(path)?;
-        // SAFETY: Read-only immutable LoRA `.safetensors` file on local disk.
-        #[allow(unsafe_code)]
-        let mmap = unsafe { Mmap::map(&file)? };
-        let st = SafeTensors::deserialize(&mmap)
+        let repo = SafetensorsRepo::open_file(path)
             .map_err(|e| MetalError::Weights(format!("invalid LoRA {}: {e}", path.display())))?;
 
         let mut pair_keys: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
-        for name in st.names() {
+        for name in repo.tensor_names() {
             if let Some((prefix, is_b)) = parse_lora_key(name) {
                 let entry = pair_keys.entry(prefix).or_insert((None, None));
                 if is_b {
-                    entry.1 = Some((*name).to_owned());
+                    entry.1 = Some(name.to_owned());
                 } else {
-                    entry.0 = Some((*name).to_owned());
+                    entry.0 = Some(name.to_owned());
                 }
             }
         }
@@ -658,8 +438,8 @@ impl AsrLoraAccumulator {
             let Some((Some(ak), Some(bk))) = pair_keys.remove(&prefix) else {
                 continue;
             };
-            let (a_shape, a_bytes) = tensor_f16_bytes(&st, &ak)?;
-            let (b_shape, b_bytes) = tensor_f16_bytes(&st, &bk)?;
+            let (a_shape, a_bytes) = tensor_f16_bytes(&repo, &ak)?;
+            let (b_shape, b_bytes) = tensor_f16_bytes(&repo, &bk)?;
             if a_shape.len() != 2 || b_shape.len() != 2 || a_shape[0] != b_shape[1] {
                 continue;
             }
@@ -674,8 +454,8 @@ impl AsrLoraAccumulator {
                 (Some(alpha), None) => alpha / (r_usize as f32),
                 _ => 1.0,
             });
-            let a_mat = self.builder.push(a_bytes);
-            let b_mat = self.builder.push(b_bytes);
+            let a_mat = self.builder.push_owned_bytes(a_bytes)?;
+            let b_mat = self.builder.push_owned_bytes(b_bytes)?;
             self.pairs.entry(prefix).or_default().push(AsrLoraPair {
                 a_mat,
                 b_mat,
@@ -754,13 +534,13 @@ fn load_asr_loras(
     if acc.names.is_empty() {
         return Ok((None, HashMap::new(), Vec::new(), 0));
     }
-    let arena = acc.builder.build(ctx)?;
+    let (arena, _) = acc.builder.build(ctx, None)?;
     Ok((Some(arena), acc.pairs, acc.names, acc.max_rank))
 }
 
-fn plan_audio_layers<'a>(
-    builder: &mut ArenaBuilder<'a>,
-    st: &'a SafeTensors<'a>,
+fn plan_audio_layers(
+    builder: &mut ArenaBuilder,
+    repo: &SafetensorsRepo,
     cfg: &AsrVoiceConfig,
     lora_map: &mut HashMap<String, Vec<AsrLoraPair>>,
 ) -> Result<Vec<AudioLayerWeights>> {
@@ -768,22 +548,22 @@ fn plan_audio_layers<'a>(
     let mut audio_layers = Vec::with_capacity(cfg.audio.encoder_layers);
     for i in 0..cfg.audio.encoder_layers {
         let p = format!("audio_tower.layers.{i}");
-        let attn_ln_w = plan_f16_norm(builder, st, &format!("{p}.self_attn_layer_norm.weight"))?;
-        let attn_ln_b = plan_f16_norm(builder, st, &format!("{p}.self_attn_layer_norm.bias"))?;
+        let attn_ln_w = plan_f16_norm(builder, repo, &format!("{p}.self_attn_layer_norm.weight"))?;
+        let attn_ln_b = plan_f16_norm(builder, repo, &format!("{p}.self_attn_layer_norm.bias"))?;
         let qp = format!("{p}.self_attn.q_proj");
         let kp = format!("{p}.self_attn.k_proj");
         let vp = format!("{p}.self_attn.v_proj");
         let op = format!("{p}.self_attn.out_proj");
         let qkv_proj = plan_quant_linear(
             builder,
-            st,
+            repo,
             &[qp.clone(), kp.clone(), vp.clone()],
             q.audio_bits,
             q.group_size,
         )?;
         let qkv_bias = plan_concat_f16(
             builder,
-            st,
+            repo,
             &[
                 format!("{qp}.bias"),
                 format!("{kp}.bias"),
@@ -792,30 +572,30 @@ fn plan_audio_layers<'a>(
         )?;
         let out_proj = plan_quant_linear(
             builder,
-            st,
+            repo,
             std::slice::from_ref(&op),
             q.audio_bits,
             q.group_size,
         )?;
-        let out_bias = plan_f16_norm(builder, st, &format!("{op}.bias"))?;
-        let final_ln_w = plan_f16_norm(builder, st, &format!("{p}.final_layer_norm.weight"))?;
-        let final_ln_b = plan_f16_norm(builder, st, &format!("{p}.final_layer_norm.bias"))?;
+        let out_bias = plan_f16_norm(builder, repo, &format!("{op}.bias"))?;
+        let final_ln_w = plan_f16_norm(builder, repo, &format!("{p}.final_layer_norm.weight"))?;
+        let final_ln_b = plan_f16_norm(builder, repo, &format!("{p}.final_layer_norm.bias"))?;
         let fc1 = plan_quant_linear(
             builder,
-            st,
+            repo,
             &[format!("{p}.fc1")],
             q.audio_bits,
             q.group_size,
         )?;
-        let fc1_bias = plan_f16_norm(builder, st, &format!("{p}.fc1.bias"))?;
+        let fc1_bias = plan_f16_norm(builder, repo, &format!("{p}.fc1.bias"))?;
         let fc2 = plan_quant_linear(
             builder,
-            st,
+            repo,
             &[format!("{p}.fc2")],
             q.audio_bits,
             q.group_size,
         )?;
-        let fc2_bias = plan_f16_norm(builder, st, &format!("{p}.fc2.bias"))?;
+        let fc2_bias = plan_f16_norm(builder, repo, &format!("{p}.fc2.bias"))?;
         audio_layers.push(AudioLayerWeights {
             attn_ln_w,
             attn_ln_b,
@@ -838,9 +618,9 @@ fn plan_audio_layers<'a>(
     Ok(audio_layers)
 }
 
-fn plan_decoder_layers<'a>(
-    builder: &mut ArenaBuilder<'a>,
-    st: &'a SafeTensors<'a>,
+fn plan_decoder_layers(
+    builder: &mut ArenaBuilder,
+    repo: &SafetensorsRepo,
     cfg: &AsrVoiceConfig,
     lora_map: &mut HashMap<String, Vec<AsrLoraPair>>,
 ) -> Result<(Vec<MetalQwen3Layer>, Vec<DecoderLoraSlot>)> {
@@ -849,7 +629,7 @@ fn plan_decoder_layers<'a>(
     let mut decoder_loras = Vec::with_capacity(cfg.text.num_hidden_layers);
     for i in 0..cfg.text.num_hidden_layers {
         let p = format!("model.layers.{i}");
-        let input_norm = plan_f16_norm(builder, st, &format!("{p}.input_layernorm.weight"))?;
+        let input_norm = plan_f16_norm(builder, repo, &format!("{p}.input_layernorm.weight"))?;
         let qp = format!("{p}.self_attn.q_proj");
         let kp = format!("{p}.self_attn.k_proj");
         let vp = format!("{p}.self_attn.v_proj");
@@ -859,27 +639,30 @@ fn plan_decoder_layers<'a>(
         let dp = format!("{p}.mlp.down_proj");
         let qkv_proj = plan_quant_linear(
             builder,
-            st,
+            repo,
             &[qp.clone(), kp.clone(), vp.clone()],
             q.decoder_bits,
             q.group_size,
         )?;
-        let q_norm = plan_f16_norm(builder, st, &format!("{p}.self_attn.q_norm.weight"))?;
-        let k_norm = plan_f16_norm(builder, st, &format!("{p}.self_attn.k_norm.weight"))?;
+        let q_norm = plan_f16_norm(builder, repo, &format!("{p}.self_attn.q_norm.weight"))?;
+        let k_norm = plan_f16_norm(builder, repo, &format!("{p}.self_attn.k_norm.weight"))?;
         let o_proj = plan_quant_linear(
             builder,
-            st,
+            repo,
             std::slice::from_ref(&op),
             q.decoder_bits,
             q.group_size,
         )?;
-        let post_attn_norm =
-            plan_f16_norm(builder, st, &format!("{p}.post_attention_layernorm.weight"))?;
+        let post_attn_norm = plan_f16_norm(
+            builder,
+            repo,
+            &format!("{p}.post_attention_layernorm.weight"),
+        )?;
         let gate_up_proj =
-            plan_interleaved_gate_up(builder, st, &gp, &up, q.decoder_bits, q.group_size)?;
+            plan_interleaved_gate_up(builder, repo, &gp, &up, q.decoder_bits, q.group_size)?;
         let down_proj = plan_quant_linear(
             builder,
-            st,
+            repo,
             std::slice::from_ref(&dp),
             q.decoder_bits,
             q.group_size,
@@ -908,24 +691,24 @@ fn plan_decoder_layers<'a>(
     Ok((decoder_layers, decoder_loras))
 }
 
-fn plan_dense_linear<'a>(
-    builder: &mut ArenaBuilder<'a>,
-    st: &'a SafeTensors<'a>,
+fn plan_dense_linear(
+    builder: &mut ArenaBuilder,
+    repo: &SafetensorsRepo,
     prefix: &str,
 ) -> Result<DenseLinear> {
     let w_name = format!("{prefix}.weight");
     let b_name = format!("{prefix}.bias");
-    let w_view = st
-        .tensor(&w_name)
-        .map_err(|_| MetalError::Weights(format!("missing tensor `{w_name}`")))?;
-    let w_shape = w_view.shape();
+    let w_meta = repo
+        .meta(&w_name)
+        .ok_or_else(|| MetalError::Weights(format!("missing tensor `{w_name}`")))?;
+    let w_shape = &w_meta.shape;
     let out_dim = u32::try_from(w_shape[0])
         .map_err(|_| MetalError::Weights(format!("out_dim overflow on `{w_name}`")))?;
     let in_dim_usize: usize = w_shape[1..].iter().product();
     let in_dim = u32::try_from(in_dim_usize)
         .map_err(|_| MetalError::Weights(format!("in_dim overflow on `{w_name}`")))?;
-    let weight = plan_f16_norm(builder, st, &w_name)?;
-    let bias = plan_f16_norm(builder, st, &b_name)?;
+    let weight = plan_f16_norm(builder, repo, &w_name)?;
+    let bias = plan_f16_norm(builder, repo, &b_name)?;
     Ok(DenseLinear {
         weight,
         bias,
@@ -934,25 +717,13 @@ fn plan_dense_linear<'a>(
     })
 }
 
-fn plan_concat_f16<'a>(
-    builder: &mut ArenaBuilder<'a>,
-    st: &'a SafeTensors<'a>,
+fn plan_concat_f16(
+    builder: &mut ArenaBuilder,
+    repo: &SafetensorsRepo,
     names: &[String],
 ) -> Result<WeightSpan> {
-    let mut slices = Vec::with_capacity(names.len());
-    for name in names {
-        let view = st
-            .tensor(name)
-            .map_err(|_| MetalError::Weights(format!("missing tensor `{name}`")))?;
-        if view.dtype() != Dtype::F16 {
-            return Err(MetalError::Weights(format!(
-                "expected F16 bias `{name}`, got {:?}",
-                view.dtype()
-            )));
-        }
-        slices.push(view.data());
-    }
-    Ok(builder.push_slices_borrowed(slices))
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    builder.push_tensors_as_f16(repo, &refs)
 }
 
 /// Computes `AuT` CNN output frame count matching `crates/voice/src/model.rs::feat_out_len`.
@@ -1000,7 +771,6 @@ fn build_sinusoidal_pos_emb_f16(length: usize, channels: usize) -> Vec<f16> {
 #[derive(Debug)]
 pub struct MetalQwen3Asr {
     ctx: MetalContext,
-    pipes: AsrPipelines,
     cfg: AsrVoiceConfig,
     weight_arena: MetalBuffer,
     lora_arena: Option<MetalBuffer>,
@@ -1058,7 +828,7 @@ impl MetalQwen3Asr {
             .map_err(|e| MetalError::Weights(format!("invalid voice_config.json: {e}")))?;
 
         let ctx = MetalContext::new()?;
-        let pipes = AsrPipelines::load(&ctx, cfg.quantization)?;
+        validate_asr_quant(cfg.quantization)?;
 
         let q = cfg.quantization;
         let base_quant_parity = format!(
@@ -1069,44 +839,40 @@ impl MetalQwen3Asr {
             load_asr_loras(&ctx, dir, &base_quant_parity, cfg.text.vocab_size)?;
 
         let st_path = dir.join("model.safetensors");
-        let st_file = fs::File::open(&st_path)?;
-        // SAFETY: Read-only immutable ASR model file on local disk.
-        #[allow(unsafe_code)]
-        let st_mmap = unsafe { Mmap::map(&st_file)? };
-        let st = SafeTensors::deserialize(&st_mmap)
+        let repo = SafetensorsRepo::open_file(&st_path)
             .map_err(|e| MetalError::Weights(format!("invalid {}: {e}", st_path.display())))?;
 
         let mut builder = ArenaBuilder::new();
         let conv = [
-            plan_dense_linear(&mut builder, &st, "audio_tower.conv2d1")?,
-            plan_dense_linear(&mut builder, &st, "audio_tower.conv2d2")?,
-            plan_dense_linear(&mut builder, &st, "audio_tower.conv2d3")?,
+            plan_dense_linear(&mut builder, &repo, "audio_tower.conv2d1")?,
+            plan_dense_linear(&mut builder, &repo, "audio_tower.conv2d2")?,
+            plan_dense_linear(&mut builder, &repo, "audio_tower.conv2d3")?,
         ];
         let conv_out = plan_quant_linear(
             &mut builder,
-            &st,
+            &repo,
             &["audio_tower.conv_out".to_owned()],
             q.audio_bits,
             q.group_size,
         )?;
 
-        let audio_layers = plan_audio_layers(&mut builder, &st, &cfg, &mut lora_map)?;
-        let ln_post_w = plan_f16_norm(&mut builder, &st, "audio_tower.ln_post.weight")?;
-        let ln_post_b = plan_f16_norm(&mut builder, &st, "audio_tower.ln_post.bias")?;
-        let proj1 = plan_dense_linear(&mut builder, &st, "audio_tower.proj1")?;
-        let proj2 = plan_dense_linear(&mut builder, &st, "audio_tower.proj2")?;
+        let audio_layers = plan_audio_layers(&mut builder, &repo, &cfg, &mut lora_map)?;
+        let ln_post_w = plan_f16_norm(&mut builder, &repo, "audio_tower.ln_post.weight")?;
+        let ln_post_b = plan_f16_norm(&mut builder, &repo, "audio_tower.ln_post.bias")?;
+        let proj1 = plan_dense_linear(&mut builder, &repo, "audio_tower.proj1")?;
+        let proj2 = plan_dense_linear(&mut builder, &repo, "audio_tower.proj2")?;
 
         let embed_tokens = plan_quant_linear(
             &mut builder,
-            &st,
+            &repo,
             &["model.embed_tokens".to_owned()],
             q.embed_bits,
             q.group_size,
         )?;
         let (decoder_layers, decoder_loras) =
-            plan_decoder_layers(&mut builder, &st, &cfg, &mut lora_map)?;
-        let final_norm = plan_f16_norm(&mut builder, &st, "model.norm.weight")?;
-        let (weight_arena, _) = builder.build(&ctx)?;
+            plan_decoder_layers(&mut builder, &repo, &cfg, &mut lora_map)?;
+        let final_norm = plan_f16_norm(&mut builder, &repo, "model.norm.weight")?;
+        let (weight_arena, _) = builder.build(&ctx, Some(&repo))?;
 
         let pos_emb_f16 =
             build_sinusoidal_pos_emb_f16(cfg.audio.max_source_positions, cfg.audio.d_model);
@@ -1121,7 +887,6 @@ impl MetalQwen3Asr {
 
         Ok(Self {
             ctx,
-            pipes,
             cfg,
             weight_arena,
             lora_arena,
@@ -1448,7 +1213,6 @@ impl MetalQwen3Asr {
             b,
             dims,
             req.last_valid_t,
-            total_valid,
         )?;
 
         batch.commit_and_wait()?;
@@ -1465,7 +1229,6 @@ impl MetalQwen3Asr {
         b: usize,
         dims: CnnStageDims,
         last_valid_t: usize,
-        total_valid: usize,
     ) -> Result<()> {
         let c_hid = self.cfg.audio.downsample_hidden_size;
         let d_model = self.cfg.audio.d_model;
@@ -1475,13 +1238,15 @@ impl MetalQwen3Asr {
             t: u32::try_from(dims.w3).unwrap_or(13),
             c: u32::try_from(c_hid).unwrap_or(480),
         };
-        batch.set_pipeline(&self.pipes.conv_reorder)?;
-        batch.set_buffer(0, v_c3)?;
-        batch.set_buffer(1, v_reord)?;
-        batch.set_bytes(2, &rp)?;
-        batch.dispatch_threads((c_hid * dims.h3, b * dims.w3, 1), (64, 1, 1))?;
+        self.ctx.audio_infer_ops().conv_reorder(
+            batch.encoder(),
+            v_c3.into_tensa(),
+            v_reord.into_tensa(),
+            rp,
+        )?;
 
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v_reord,
             &self.weight_arena,
@@ -1498,12 +1263,14 @@ impl MetalQwen3Asr {
             d: u32::try_from(d_model).unwrap_or(1024),
             last_valid_t: u32::try_from(last_valid_t).unwrap_or(1),
         };
-        batch.set_pipeline(&self.pipes.add_pos_emb)?;
-        batch.set_buffer(0, v_proj)?;
-        batch.set_buffer(1, self.pos_emb_buf.view())?;
-        batch.set_buffer(2, self.cnn_out_buf.view())?;
-        batch.set_bytes(3, &pep)?;
-        batch.dispatch_threads((d_model, total_valid, 1), (64.min(d_model), 1, 1))
+        self.ctx.audio_infer_ops().add_pos_emb_chunks(
+            batch.encoder(),
+            v_proj.into_tensa(),
+            self.pos_emb_buf.view().into_tensa(),
+            self.cnn_out_buf.view().into_tensa(),
+            pep,
+        )?;
+        Ok(())
     }
 
     fn alloc_cnn_scratch_slots(&mut self, b: usize, d: CnnStageDims) -> Result<CnnScratchSlots> {
@@ -1562,17 +1329,14 @@ impl MetalQwen3Asr {
             w_out: u32::try_from(spec.w_out).unwrap_or(1),
         };
         let rows = spec.b * spec.h_out * spec.w_out;
-        let tg = if spec.c_in == 1 {
-            (9, 8.min(rows), 1)
-        } else {
-            (64, 1, 1)
-        };
-        batch.set_pipeline(&self.pipes.im2col)?;
-        batch.set_buffer(0, input)?;
-        batch.set_buffer(1, col_buf)?;
-        batch.set_bytes(2, &params)?;
-        batch.dispatch_threads((9 * spec.c_in, rows, 1), tg)?;
-        self.pipes.encode_dense_gemm(
+        self.ctx.audio_infer_ops().im2col_3x3_s2_p1(
+            batch.encoder(),
+            input.into_tensa(),
+            col_buf.into_tensa(),
+            params,
+        )?;
+        encode_dense_gemm(
+            &self.ctx,
             batch,
             col_buf,
             &self.weight_arena,
@@ -1639,31 +1403,33 @@ impl MetalQwen3Asr {
         let mut batch = self.ctx.begin_batch()?;
 
         // Copy initial CNN features from shared staging buffer into private `views.h`
-        let copy_pipe = self.ctx.pipeline("copy_f16")?;
         let copy_n = u32::try_from(s * d_model).unwrap_or(1);
-        batch.set_pipeline(&copy_pipe)?;
-        batch.set_buffer(0, self.audio_io_buf.view())?;
-        batch.set_buffer(1, views.h)?;
-        batch.set_bytes(2, &copy_n)?;
-        batch.dispatch_threads((s * d_model, 1, 1), (256.min(s * d_model), 1, 1))?;
+        self.ctx.infer_ops().copy(
+            batch.encoder(),
+            self.audio_io_buf.view().into_tensa(),
+            views.h.into_tensa(),
+            copy_n,
+        )?;
 
         for layer in &self.audio_layers {
-            self.encode_audio_layer(&mut batch, layer, lp, views)?;
+            self.encode_audio_layer(&mut batch, layer, lp, &views)?;
         }
 
         // 6. ln_post -> proj1 (GELU) -> proj2 -> shared `audio_io_buf`
-        batch.set_pipeline(&self.pipes.layer_norm)?;
-        batch.set_buffer(0, views.h)?;
-        batch.set_buffer(1, self.ln_post_w.view(wa)?)?;
-        batch.set_buffer(2, self.ln_post_b.view(wa)?)?;
-        batch.set_buffer(3, views.norm)?;
-        batch.set_bytes(4, &lp.ln_p)?;
-        batch.dispatch_threadgroups((s, 1, 1), (32, 1, 1))?;
-
-        self.pipes.encode_dense_gemm(
-            &mut batch, views.norm, wa, self.proj1, views.p1, s, true, false,
+        self.ctx.audio_infer_ops().layer_norm(
+            batch.encoder(),
+            views.h.into_tensa(),
+            self.ln_post_w.view(wa)?.into_tensa(),
+            self.ln_post_b.view(wa)?.into_tensa(),
+            views.norm.into_tensa(),
+            lp.ln_p,
         )?;
-        self.pipes.encode_dense_gemm(
+
+        encode_dense_gemm(
+            &self.ctx, &mut batch, views.norm, wa, self.proj1, views.p1, s, true, false,
+        )?;
+        encode_dense_gemm(
+            &self.ctx,
             &mut batch,
             views.p1,
             wa,
@@ -1707,22 +1473,25 @@ impl MetalQwen3Asr {
         batch: &mut CommandBatch,
         layer: &AudioLayerWeights,
         lp: AudioLayerParams,
-        v: AudioScratchViews<'_>,
+        v: &AudioScratchViews<'_>,
     ) -> Result<()> {
         let wa = &self.weight_arena;
         let s = lp.s;
+        let audio_ops = self.ctx.audio_infer_ops();
 
         // 1. Pre-attn LayerNorm
-        batch.set_pipeline(&self.pipes.layer_norm)?;
-        batch.set_buffer(0, v.h)?;
-        batch.set_buffer(1, layer.attn_ln_w.view(wa)?)?;
-        batch.set_buffer(2, layer.attn_ln_b.view(wa)?)?;
-        batch.set_buffer(3, v.norm)?;
-        batch.set_bytes(4, &lp.ln_p)?;
-        batch.dispatch_threadgroups((s, 1, 1), (32, 1, 1))?;
+        audio_ops.layer_norm(
+            batch.encoder(),
+            v.h.into_tensa(),
+            layer.attn_ln_w.view(wa)?.into_tensa(),
+            layer.attn_ln_b.view(wa)?.into_tensa(),
+            v.norm.into_tensa(),
+            lp.ln_p,
+        )?;
 
         // 2. Fused QKV + bias + optional Audio LoRA
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.norm,
             wa,
@@ -1732,12 +1501,13 @@ impl MetalQwen3Asr {
             false,
             false,
         )?;
-        batch.set_pipeline(&self.pipes.add_bias_act)?;
-        batch.set_buffer(0, v.qkv)?;
-        batch.set_buffer(1, layer.qkv_bias.view(wa)?)?;
-        batch.set_buffer(2, v.qkv)?;
-        batch.set_bytes(3, &lp.bias_qkv_p)?;
-        batch.dispatch_threads((lp.d_model * 3, s, 1), (64, 1, 1))?;
+        audio_ops.add_bias_act(
+            batch.encoder(),
+            v.qkv.into_tensa(),
+            layer.qkv_bias.view(wa)?.into_tensa(),
+            v.qkv.into_tensa(),
+            lp.bias_qkv_p,
+        )?;
 
         if let (Some(la), Some(low)) = (self.lora_arena.as_ref(), v.lora) {
             for (pairs, col_offset) in [
@@ -1746,7 +1516,8 @@ impl MetalQwen3Asr {
                 (&layer.v_loras, lp.d_u32 * 2),
             ] {
                 for &pair in pairs {
-                    self.pipes.encode_lora_pair(
+                    encode_lora_pair(
+                        &self.ctx,
                         batch,
                         v.norm,
                         la,
@@ -1763,14 +1534,16 @@ impl MetalQwen3Asr {
         }
 
         // 3. Block-diagonal Windowed MHA
-        batch.set_pipeline(&self.pipes.windowed_mha)?;
-        batch.set_buffer(0, v.qkv)?;
-        batch.set_buffer(1, v.attn)?;
-        batch.set_bytes(2, &lp.mha_p)?;
-        batch.dispatch_threadgroups((lp.n_heads, s, 1), (32, 1, 1))?;
+        audio_ops.windowed_mha(
+            batch.encoder(),
+            v.qkv.into_tensa(),
+            v.attn.into_tensa(),
+            lp.mha_p,
+        )?;
 
         // 4. out_proj + optional LoRA + bias + residual
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.attn,
             wa,
@@ -1782,43 +1555,65 @@ impl MetalQwen3Asr {
         )?;
         if let (Some(la), Some(low)) = (self.lora_arena.as_ref(), v.lora) {
             for &pair in &layer.out_loras {
-                self.pipes
-                    .encode_lora_pair(batch, v.attn, la, pair, low, v.tmp, s, lp.d_u32, 0, 1)?;
+                encode_lora_pair(
+                    &self.ctx, batch, v.attn, la, pair, low, v.tmp, s, lp.d_u32, 0, 1,
+                )?;
             }
         }
-        batch.set_pipeline(&self.pipes.add_bias_act)?;
-        batch.set_buffer(0, v.h)?;
-        batch.set_buffer(1, layer.out_bias.view(wa)?)?;
-        batch.set_buffer(2, v.tmp)?;
-        batch.set_bytes(3, &lp.bias_res_p)?;
-        batch.dispatch_threads((lp.d_model, s, 1), (64.min(lp.d_model), 1, 1))?;
+        audio_ops.add_bias_act(
+            batch.encoder(),
+            v.h.into_tensa(),
+            layer.out_bias.view(wa)?.into_tensa(),
+            v.tmp.into_tensa(),
+            lp.bias_res_p,
+        )?;
+
+        self.encode_audio_ffn(batch, layer, lp, v)
+    }
+
+    fn encode_audio_ffn(
+        &self,
+        batch: &mut CommandBatch,
+        layer: &AudioLayerWeights,
+        lp: AudioLayerParams,
+        v: &AudioScratchViews<'_>,
+    ) -> Result<()> {
+        let wa = &self.weight_arena;
+        let s = lp.s;
+        let audio_ops = self.ctx.audio_infer_ops();
 
         // 5. FFN LayerNorm -> fc1 + bias + GELU -> fc2 + bias + residual
-        batch.set_pipeline(&self.pipes.layer_norm)?;
-        batch.set_buffer(0, v.h)?;
-        batch.set_buffer(1, layer.final_ln_w.view(wa)?)?;
-        batch.set_buffer(2, layer.final_ln_b.view(wa)?)?;
-        batch.set_buffer(3, v.norm)?;
-        batch.set_bytes(4, &lp.ln_p)?;
-        batch.dispatch_threadgroups((s, 1, 1), (32, 1, 1))?;
+        audio_ops.layer_norm(
+            batch.encoder(),
+            v.h.into_tensa(),
+            layer.final_ln_w.view(wa)?.into_tensa(),
+            layer.final_ln_b.view(wa)?.into_tensa(),
+            v.norm.into_tensa(),
+            lp.ln_p,
+        )?;
 
-        self.pipes
-            .encode_quant_matmul(batch, v.norm, wa, &layer.fc1, v.ff1, s, false, false)?;
-        batch.set_pipeline(&self.pipes.add_bias_act)?;
-        batch.set_buffer(0, v.ff1)?;
-        batch.set_buffer(1, layer.fc1_bias.view(wa)?)?;
-        batch.set_buffer(2, v.ff1)?;
-        batch.set_bytes(3, &lp.bias_gelu_p)?;
-        batch.dispatch_threads((lp.ffn_dim, s, 1), (64, 1, 1))?;
+        encode_quant_matmul(
+            &self.ctx, batch, v.norm, wa, &layer.fc1, v.ff1, s, false, false,
+        )?;
+        audio_ops.add_bias_act(
+            batch.encoder(),
+            v.ff1.into_tensa(),
+            layer.fc1_bias.view(wa)?.into_tensa(),
+            v.ff1.into_tensa(),
+            lp.bias_gelu_p,
+        )?;
 
-        self.pipes
-            .encode_quant_matmul(batch, v.ff1, wa, &layer.fc2, v.tmp, s, false, false)?;
-        batch.set_pipeline(&self.pipes.add_bias_act)?;
-        batch.set_buffer(0, v.h)?;
-        batch.set_buffer(1, layer.fc2_bias.view(wa)?)?;
-        batch.set_buffer(2, v.tmp)?;
-        batch.set_bytes(3, &lp.bias_res_p)?;
-        batch.dispatch_threads((lp.d_model, s, 1), (64.min(lp.d_model), 1, 1))
+        encode_quant_matmul(
+            &self.ctx, batch, v.ff1, wa, &layer.fc2, v.tmp, s, false, false,
+        )?;
+        audio_ops.add_bias_act(
+            batch.encoder(),
+            v.h.into_tensa(),
+            layer.fc2_bias.view(wa)?.into_tensa(),
+            v.tmp.into_tensa(),
+            lp.bias_res_p,
+        )?;
+        Ok(())
     }
 
     /// Prefills `[prefix_ids, audio_feats, suffix_ids, forced_prefix_ids]` into the 28-layer
@@ -2414,11 +2209,13 @@ impl MetalQwen3Asr {
             DecoderInput::Embeds(_, _) => {
                 let elems = m * tcfg.hidden_size;
                 let count = u32::try_from(elems).unwrap_or(1);
-                batch.set_pipeline(&self.pipes.copy_f16)?;
-                batch.set_buffer(0, self.embed_in_buf.view())?;
-                batch.set_buffer(1, v_hidden)?;
-                batch.set_bytes(2, &count)?;
-                batch.dispatch_threads((elems, 1, 1), (256.min(elems), 1, 1))
+                self.ctx.infer_ops().copy(
+                    batch.encoder(),
+                    self.embed_in_buf.view().into_tensa(),
+                    v_hidden.into_tensa(),
+                    count,
+                )?;
+                Ok(())
             }
             DecoderInput::Mixed {
                 prefix,
@@ -2450,11 +2247,12 @@ impl MetalQwen3Asr {
                         .view_slot((hidden_slot.0 + row_off * row_bytes, audio_len * row_bytes))?;
                     let elems = audio_len * tcfg.hidden_size;
                     let count = u32::try_from(elems).unwrap_or(1);
-                    batch.set_pipeline(&self.pipes.copy_f16)?;
-                    batch.set_buffer(0, self.embed_in_buf.view())?;
-                    batch.set_buffer(1, dst)?;
-                    batch.set_bytes(2, &count)?;
-                    batch.dispatch_threads((elems, 1, 1), (256.min(elems), 1, 1))?;
+                    self.ctx.infer_ops().copy(
+                        batch.encoder(),
+                        self.embed_in_buf.view().into_tensa(),
+                        dst.into_tensa(),
+                        count,
+                    )?;
                     row_off += audio_len;
                 }
                 if !tail.is_empty() {
@@ -2485,7 +2283,6 @@ impl MetalQwen3Asr {
         h_u32: u32,
         vocab_u32: u32,
     ) -> Result<()> {
-        let emb_pipe = self.pipes.embed_pipe(self.embed_tokens.bits)?;
         let wa = &self.weight_arena;
         let emb_p = EmbedParams {
             m: u32::try_from(rows).unwrap_or(1),
@@ -2493,17 +2290,17 @@ impl MetalQwen3Asr {
             g: self.embed_tokens.group_size,
             vocab_size: vocab_u32,
         };
-        batch.set_pipeline(emb_pipe)?;
-        batch.set_buffer(0, tok_view)?;
-        batch.set_buffer(1, self.embed_tokens.w_q.view(wa)?)?;
-        batch.set_buffer(2, self.embed_tokens.scales.view(wa)?)?;
-        batch.set_buffer(3, self.embed_tokens.biases.view(wa)?)?;
-        batch.set_buffer(4, dst)?;
-        batch.set_bytes(5, &emb_p)?;
-        batch.dispatch_threads(
-            (self.cfg.text.hidden_size, rows, 1),
-            (64.min(self.cfg.text.hidden_size), 1, 1),
-        )
+        self.ctx.infer_ops().embed_lookup_quant(
+            batch.encoder(),
+            tok_view.into_tensa(),
+            self.embed_tokens.w_q.view(wa)?.into_tensa(),
+            self.embed_tokens.scales.view(wa)?.into_tensa(),
+            self.embed_tokens.biases.view(wa)?.into_tensa(),
+            dst.into_tensa(),
+            self.embed_tokens.bits,
+            emb_p,
+        )?;
+        Ok(())
     }
 
     fn encode_decoder_layer(
@@ -2514,10 +2311,10 @@ impl MetalQwen3Asr {
         need_gu_raw: bool,
         v: &AsrDecoderScratchViews<'_>,
     ) -> Result<()> {
-        let tcfg = &self.cfg.text;
         let layer = &self.decoder_layers[l_idx];
         let dl = &self.decoder_loras[l_idx];
         let wa = &self.weight_arena;
+        let ops = self.ctx.infer_ops();
         let kv_pool = self
             .kv_pool
             .as_ref()
@@ -2526,14 +2323,16 @@ impl MetalQwen3Asr {
         let v_view = kv_pool.slice((l_idx * 2 + 1) * self.kv_layer_bytes, self.kv_layer_bytes)?;
         let m = lp.m;
 
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, v.hidden)?;
-        batch.set_buffer(1, layer.input_norm.view(wa)?)?;
-        batch.set_buffer(2, v.normed)?;
-        batch.set_bytes(3, &lp.norm_p)?;
-        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+        ops.rms_norm(
+            batch.encoder(),
+            v.hidden.into_tensa(),
+            layer.input_norm.view(wa)?.into_tensa(),
+            v.normed.into_tensa(),
+            lp.norm_p,
+        )?;
 
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.normed,
             wa,
@@ -2550,7 +2349,8 @@ impl MetalQwen3Asr {
                 (&dl.v, lp.q_dim_u32 + lp.kv_dim_u32),
             ] {
                 for &pair in pairs {
-                    self.pipes.encode_lora_pair(
+                    encode_lora_pair(
+                        &self.ctx,
                         batch,
                         v.normed,
                         la,
@@ -2566,30 +2366,30 @@ impl MetalQwen3Asr {
             }
         }
 
-        batch.set_pipeline(&self.pipes.qk_rope_scatter)?;
-        batch.set_buffer(0, v.qkv)?;
-        batch.set_buffer(1, layer.q_norm.view(wa)?)?;
-        batch.set_buffer(2, layer.k_norm.view(wa)?)?;
-        batch.set_buffer(3, self.rope_offsets_buf.view())?;
-        batch.set_buffer(4, self.write_slots_buf.view())?;
-        batch.set_buffer(5, v.q_rot)?;
-        batch.set_buffer(6, k_view)?;
-        batch.set_buffer(7, v_view)?;
-        batch.set_bytes(8, &lp.qk_p)?;
-        batch.dispatch_threadgroups(
-            (tcfg.num_attention_heads + tcfg.num_key_value_heads, m, 1),
-            (tcfg.head_dim / 2, 1, 1),
+        ops.qk_norm_rope_scatter_kv(
+            batch.encoder(),
+            v.qkv.into_tensa(),
+            layer.q_norm.view(wa)?.into_tensa(),
+            layer.k_norm.view(wa)?.into_tensa(),
+            self.rope_offsets_buf.view().into_tensa(),
+            self.write_slots_buf.view().into_tensa(),
+            v.q_rot.into_tensa(),
+            k_view.into_tensa(),
+            v_view.into_tensa(),
+            lp.qk_p,
         )?;
 
-        batch.set_pipeline(&self.pipes.causal_gqa_attn)?;
-        batch.set_buffer(0, v.q_rot)?;
-        batch.set_buffer(1, k_view)?;
-        batch.set_buffer(2, v_view)?;
-        batch.set_buffer(3, v.attn)?;
-        batch.set_bytes(4, &lp.attn_p)?;
-        batch.dispatch_threadgroups((tcfg.num_attention_heads, m, 1), (128, 1, 1))?;
+        ops.causal_gqa_attn(
+            batch.encoder(),
+            v.q_rot.into_tensa(),
+            k_view.into_tensa(),
+            v_view.into_tensa(),
+            v.attn.into_tensa(),
+            lp.attn_p,
+        )?;
 
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.attn,
             wa,
@@ -2601,17 +2401,19 @@ impl MetalQwen3Asr {
         )?;
         if let (Some(la), Some(low)) = (self.lora_arena.as_ref(), v.lora_low) {
             for &pair in &dl.o {
-                self.pipes
-                    .encode_lora_pair(batch, v.attn, la, pair, low, v.hidden, m, lp.h_u32, 0, 1)?;
+                encode_lora_pair(
+                    &self.ctx, batch, v.attn, la, pair, low, v.hidden, m, lp.h_u32, 0, 1,
+                )?;
             }
         }
 
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, v.hidden)?;
-        batch.set_buffer(1, layer.post_attn_norm.view(wa)?)?;
-        batch.set_buffer(2, v.normed)?;
-        batch.set_bytes(3, &lp.norm_p)?;
-        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+        ops.rms_norm(
+            batch.encoder(),
+            v.hidden.into_tensa(),
+            layer.post_attn_norm.view(wa)?.into_tensa(),
+            v.normed.into_tensa(),
+            lp.norm_p,
+        )?;
 
         self.encode_decoder_mlp(batch, l_idx, lp, need_gu_raw, v)
     }
@@ -2624,14 +2426,14 @@ impl MetalQwen3Asr {
         need_gu_raw: bool,
         v: &AsrDecoderScratchViews<'_>,
     ) -> Result<()> {
-        let tcfg = &self.cfg.text;
         let layer = &self.decoder_layers[l_idx];
         let dl = &self.decoder_loras[l_idx];
         let wa = &self.weight_arena;
         let m = lp.m;
 
         if need_gu_raw && let Some(raw_gu) = v.gu_raw {
-            self.pipes.encode_quant_matmul(
+            encode_quant_matmul(
+                &self.ctx,
                 batch,
                 v.normed,
                 wa,
@@ -2644,7 +2446,8 @@ impl MetalQwen3Asr {
             if let (Some(la), Some(low)) = (self.lora_arena.as_ref(), v.lora_low) {
                 for (pairs, col_offset) in [(&dl.gate, 0), (&dl.up, 1)] {
                     for &pair in pairs {
-                        self.pipes.encode_lora_pair(
+                        encode_lora_pair(
+                            &self.ctx,
                             batch,
                             v.normed,
                             la,
@@ -2659,20 +2462,18 @@ impl MetalQwen3Asr {
                     }
                 }
             }
-            let sp = SwiGluParams {
-                m: lp.m_u32,
-                inter: lp.inter_u32,
-            };
-            batch.set_pipeline(&self.pipes.swiglu_interleaved)?;
-            batch.set_buffer(0, raw_gu)?;
-            batch.set_buffer(1, v.mlp)?;
-            batch.set_bytes(2, &sp)?;
-            batch.dispatch_threads(
-                (tcfg.intermediate_size, m, 1),
-                (64.min(tcfg.intermediate_size), 1, 1),
+            self.ctx.infer_ops().swiglu_interleaved(
+                batch.encoder(),
+                raw_gu.into_tensa(),
+                v.mlp.into_tensa(),
+                SwiGluParams {
+                    m: lp.m_u32,
+                    inter: lp.inter_u32,
+                },
             )?;
         } else {
-            self.pipes.encode_quant_matmul(
+            encode_quant_matmul(
+                &self.ctx,
                 batch,
                 v.normed,
                 wa,
@@ -2684,7 +2485,8 @@ impl MetalQwen3Asr {
             )?;
         }
 
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.mlp,
             wa,
@@ -2696,8 +2498,9 @@ impl MetalQwen3Asr {
         )?;
         if let (Some(la), Some(low)) = (self.lora_arena.as_ref(), v.lora_low) {
             for &pair in &dl.down {
-                self.pipes
-                    .encode_lora_pair(batch, v.mlp, la, pair, low, v.hidden, m, lp.h_u32, 0, 1)?;
+                encode_lora_pair(
+                    &self.ctx, batch, v.mlp, la, pair, low, v.hidden, m, lp.h_u32, 0, 1,
+                )?;
             }
         }
         Ok(())
@@ -2711,6 +2514,7 @@ impl MetalQwen3Asr {
     ) -> Result<()> {
         let tcfg = &self.cfg.text;
         let wa = &self.weight_arena;
+        let ops = self.ctx.infer_ops();
         let arena = self
             .decoder_arena
             .as_ref()
@@ -2728,19 +2532,20 @@ impl MetalQwen3Asr {
         } else {
             v.hidden
         };
-        let fn_p = NormParams {
-            m: lr_u32,
-            d: h_u32,
-            eps: tcfg.rms_norm_eps,
-        };
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, norm_in)?;
-        batch.set_buffer(1, self.final_norm.view(wa)?)?;
-        batch.set_buffer(2, v.normed)?;
-        batch.set_bytes(3, &fn_p)?;
-        batch.dispatch_threadgroups((plan.logits_rows, 1, 1), (32, 1, 1))?;
+        ops.rms_norm(
+            batch.encoder(),
+            norm_in.into_tensa(),
+            self.final_norm.view(wa)?.into_tensa(),
+            v.normed.into_tensa(),
+            NormParams {
+                m: lr_u32,
+                d: h_u32,
+                eps: tcfg.rms_norm_eps,
+            },
+        )?;
 
-        self.pipes.encode_quant_matmul(
+        encode_quant_matmul(
+            &self.ctx,
             batch,
             v.normed,
             wa,
@@ -2752,17 +2557,14 @@ impl MetalQwen3Asr {
         )?;
 
         if !plan.bias_entries.is_empty() {
-            let sp = SparseBiasParams {
-                count: u32::try_from(plan.bias_entries.len()).unwrap_or(0),
-                vocab_size: vocab_u32,
-            };
-            batch.set_pipeline(&self.pipes.apply_sparse_biases)?;
-            batch.set_buffer(0, lg_v)?;
-            batch.set_buffer(1, self.sparse_bias_buf.view())?;
-            batch.set_bytes(2, &sp)?;
-            batch.dispatch_threads(
-                (plan.bias_entries.len(), 1, 1),
-                (64.min(plan.bias_entries.len().max(1)), 1, 1),
+            ops.apply_sparse_biases(
+                batch.encoder(),
+                lg_v.into_tensa(),
+                self.sparse_bias_buf.view().into_tensa(),
+                SparseBiasParams {
+                    count: u32::try_from(plan.bias_entries.len()).unwrap_or(0),
+                    vocab_size: vocab_u32,
+                },
             )?;
         }
 
@@ -2777,37 +2579,27 @@ impl MetalQwen3Asr {
                     "argmax_lse partial_sums missing".to_owned(),
                 ));
             };
-            batch.set_pipeline(&self.pipes.argmax_lse_s1)?;
-            batch.set_buffer(0, lg_v)?;
-            batch.set_buffer(1, part_vals)?;
-            batch.set_buffer(2, part_idxs)?;
-            batch.set_buffer(3, part_sums)?;
-            batch.set_bytes(4, &ap)?;
-            batch.dispatch_threadgroups((ARGMAX_BLOCKS, plan.logits_rows, 1), (256, 1, 1))?;
-
-            batch.set_pipeline(&self.pipes.argmax_lse_s2)?;
-            batch.set_buffer(0, part_vals)?;
-            batch.set_buffer(1, part_idxs)?;
-            batch.set_buffer(2, part_sums)?;
-            batch.set_buffer(3, self.argmax_ids_buf.view())?;
-            batch.set_buffer(4, self.argmax_lps_buf.view())?;
-            batch.set_bytes(5, &ap)?;
-            batch.dispatch_threadgroups((1, plan.logits_rows, 1), (256, 1, 1))
+            ops.argmax_lse_two_stage(
+                batch.encoder(),
+                lg_v.into_tensa(),
+                part_vals.into_tensa(),
+                part_idxs.into_tensa(),
+                part_sums.into_tensa(),
+                self.argmax_ids_buf.view().into_tensa(),
+                self.argmax_lps_buf.view().into_tensa(),
+                ap,
+            )?;
         } else {
-            batch.set_pipeline(&self.pipes.argmax_s1)?;
-            batch.set_buffer(0, lg_v)?;
-            batch.set_buffer(1, part_vals)?;
-            batch.set_buffer(2, part_idxs)?;
-            batch.set_bytes(3, &ap)?;
-            batch.dispatch_threadgroups((ARGMAX_BLOCKS, plan.logits_rows, 1), (256, 1, 1))?;
-
-            batch.set_pipeline(&self.pipes.argmax_s2)?;
-            batch.set_buffer(0, part_vals)?;
-            batch.set_buffer(1, part_idxs)?;
-            batch.set_buffer(2, self.argmax_ids_buf.view())?;
-            batch.set_bytes(3, &ap)?;
-            batch.dispatch_threadgroups((1, plan.logits_rows, 1), (256, 1, 1))
+            ops.argmax_two_stage(
+                batch.encoder(),
+                lg_v.into_tensa(),
+                part_vals.into_tensa(),
+                part_idxs.into_tensa(),
+                self.argmax_ids_buf.view().into_tensa(),
+                ap,
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -2990,11 +2782,8 @@ struct AudioScratchViews<'a> {
 #[derive(Clone, Copy)]
 struct AudioLayerParams {
     s: usize,
-    d_model: usize,
-    ffn_dim: usize,
-    n_heads: usize,
     d_u32: u32,
-    ln_p: NormParams,
+    ln_p: AudioNormParams,
     mha_p: WindowedMhaParams,
     bias_qkv_p: BiasActParams,
     bias_res_p: BiasActParams,
@@ -3013,11 +2802,8 @@ impl AudioLayerParams {
         let ffn_u32 = u32::try_from(ffn_dim).unwrap_or(4096);
         Self {
             s,
-            d_model,
-            ffn_dim,
-            n_heads,
             d_u32,
-            ln_p: NormParams {
+            ln_p: AudioNormParams {
                 m: s_u32,
                 d: d_u32,
                 eps: 1e-5,

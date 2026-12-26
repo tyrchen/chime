@@ -9,9 +9,9 @@
 use std::{fs, path::Path};
 
 use half::f16;
-use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 use serde::Deserialize;
+use tensa_core::SafetensorsRepo;
 
 use crate::{
     buffer::{MetalBuffer, StorageMode},
@@ -347,32 +347,28 @@ impl MetalEagleHead {
             .quantization
             .unwrap_or_else(|| base_cfg.effective_quant());
 
-        let file = fs::File::open(&st_path)?;
-        // SAFETY: Read-only immutable EAGLE safetensors bundle on local disk.
-        #[allow(unsafe_code)]
-        let mmap = unsafe { Mmap::map(&file)? };
-        let st = SafeTensors::deserialize(&mmap)
+        let repo = SafetensorsRepo::open_file(&st_path)
             .map_err(|e| MetalError::Weights(format!("invalid EAGLE safetensors: {e}")))?;
 
         let mut builder = ArenaBuilder::new();
         let fc = plan_quant_linear(
             &mut builder,
-            &st,
+            &repo,
             &["eagle.fc".to_owned()],
             qcfg.bits,
             qcfg.group_size,
         )?;
 
         let mut layers = Vec::with_capacity(ecfg.num_layers);
-        layers.push(plan_eagle_layer(&mut builder, &st, "eagle", qcfg)?);
+        layers.push(plan_eagle_layer(&mut builder, &repo, "eagle", qcfg)?);
         for extra_idx in 0..ecfg.num_layers.saturating_sub(1) {
             let prefix = format!("eagle.extra_layers.{extra_idx}");
-            if st.tensor(&format!("{prefix}.input_norm.weight")).is_ok() {
-                layers.push(plan_eagle_layer(&mut builder, &st, &prefix, qcfg)?);
+            if repo.contains(&format!("{prefix}.input_norm.weight")) {
+                layers.push(plan_eagle_layer(&mut builder, &repo, &prefix, qcfg)?);
             }
         }
-        let out_norm = plan_f16_norm(&mut builder, &st, "eagle.out_norm.weight")?;
-        let (weight_arena, _) = builder.build(ctx)?;
+        let out_norm = plan_f16_norm(&mut builder, &repo, "eagle.out_norm.weight")?;
+        let (weight_arena, _) = builder.build(ctx, Some(&repo))?;
 
         let num_attention_heads = ecfg
             .num_attention_heads
@@ -408,16 +404,16 @@ impl MetalEagleHead {
     }
 }
 
-fn plan_eagle_layer<'a>(
-    builder: &mut ArenaBuilder<'a>,
-    st: &'a SafeTensors<'a>,
+fn plan_eagle_layer(
+    builder: &mut ArenaBuilder,
+    repo: &SafetensorsRepo,
     prefix: &str,
     qcfg: MetalQuantConfig,
 ) -> Result<MetalQwen3Layer> {
-    let input_norm = plan_f16_norm(builder, st, &format!("{prefix}.input_norm.weight"))?;
+    let input_norm = plan_f16_norm(builder, repo, &format!("{prefix}.input_norm.weight"))?;
     let qkv_proj = plan_quant_linear(
         builder,
-        st,
+        repo,
         &[
             format!("{prefix}.q_proj"),
             format!("{prefix}.k_proj"),
@@ -426,19 +422,19 @@ fn plan_eagle_layer<'a>(
         qcfg.bits,
         qcfg.group_size,
     )?;
-    let q_norm = plan_f16_norm(builder, st, &format!("{prefix}.q_norm.weight"))?;
-    let k_norm = plan_f16_norm(builder, st, &format!("{prefix}.k_norm.weight"))?;
+    let q_norm = plan_f16_norm(builder, repo, &format!("{prefix}.q_norm.weight"))?;
+    let k_norm = plan_f16_norm(builder, repo, &format!("{prefix}.k_norm.weight"))?;
     let o_proj = plan_quant_linear(
         builder,
-        st,
+        repo,
         &[format!("{prefix}.o_proj")],
         qcfg.bits,
         qcfg.group_size,
     )?;
-    let post_attn_norm = plan_f16_norm(builder, st, &format!("{prefix}.post_norm.weight"))?;
+    let post_attn_norm = plan_f16_norm(builder, repo, &format!("{prefix}.post_norm.weight"))?;
     let gate_up_proj = plan_interleaved_gate_up(
         builder,
-        st,
+        repo,
         &format!("{prefix}.gate_proj"),
         &format!("{prefix}.up_proj"),
         qcfg.bits,
@@ -446,7 +442,7 @@ fn plan_eagle_layer<'a>(
     )?;
     let down_proj = plan_quant_linear(
         builder,
-        st,
+        repo,
         &[format!("{prefix}.down_proj")],
         qcfg.bits,
         qcfg.group_size,

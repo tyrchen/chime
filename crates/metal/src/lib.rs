@@ -1,7 +1,10 @@
-//! Zero-MLX native Apple Metal 3.1 AOT inference runtime for Chime (`clade:RFC-66`).
+//! Zero-MLX native Apple Metal inference runtime for Chime backed by `tensa`
+//! (`clade:RFC-66`, `clade:DES-509`).
 //!
-//! Isolates the minimal `objc2-metal` `unsafe` FFI boundary in one crate so all higher-level
-//! Chime crates remain `#![forbid(unsafe_code)]`.
+//! All `objc2-metal` FFI and generic FP16 quantized / attention / `LoRA` / audio frontend kernels
+//! are delegated to `tensa-core`, `tensa-metal`, and feature-trimmed `tensa-ops` so the entire
+//! `chime-metal` crate enforces `#![forbid(unsafe_code)]`.
+#![forbid(unsafe_code)]
 
 pub mod asr;
 pub mod bpe;

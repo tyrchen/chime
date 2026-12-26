@@ -21,6 +21,7 @@ let package = Package(
             path: "Sources/ChimeIME",
             linkerSettings: [
                 .linkedLibrary("chime_ffi"),
+                .linkedLibrary("c++"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("SwiftUI"),

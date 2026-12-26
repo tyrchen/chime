@@ -24,20 +24,20 @@ panic = "warn"
 anyhow = "1.0"
 cedarwood = "0.6"
 clap = { version = "4.6", features = ["derive"] }
-dispatch2 = "0.3.1"
 encoding_rs = "0.8"
 flume = "0.12"
 half = "2.7.1"
 memmap2 = "0.9"
-objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSError", "NSRange", "NSString", "NSURL"] }
-objc2-metal = "0.3.2"
 pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym", "with_tone_num_end"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 safetensors = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 smallvec = { version = "1.16", features = ["const_generics", "union"] }
+tensa-core = "0.11"
+tensa-metal = "0.11"
+tensa-metal-build = "0.11"
+tensa-ops = { version = "0.11", default-features = false, features = ["infer-f16", "infer-audio"] }
 thiserror = "2.0"
 toml = "1.2"
 
