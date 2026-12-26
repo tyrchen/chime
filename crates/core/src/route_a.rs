@@ -554,62 +554,93 @@ impl ChimeEngine {
         // candidate bar — completions live strictly in `sess.tab_completion` for Tab-only commit!
         let _ = stage1_completions;
         let _ = is_single_syl_ctx;
+        let _ = lead_full_count;
 
         let is_single_syl_input = self.is_single_syllable_query(&lower_raw);
+        let allow_traditional = effective_left
+            .chars()
+            .rev()
+            .take(24)
+            .any(chime_phonetics::is_obvious_traditional_char);
 
-        let keep_full = if middle_partial.is_empty() || is_single_syl_input {
-            merged_full.len()
+        // In Simplified mode, suppress stray Traditional beam variants (`我喜歡`, `中國`) once a
+        // clean Simplified candidate already leads, unless explicitly protected by personal memory.
+        if !is_single_syl_input && !allow_traditional && merged_full.len() > 1 {
+            let lead_is_simplified = !merged_full[0]
+                .text
+                .chars()
+                .any(chime_phonetics::is_obvious_traditional_char);
+            if lead_is_simplified {
+                let first = merged_full.remove(0);
+                merged_full.retain(|c| {
+                    protected_texts.contains(&c.text)
+                        || !c
+                            .text
+                            .chars()
+                            .any(chime_phonetics::is_obvious_traditional_char)
+                });
+                merged_full.insert(0, first);
+            }
+        }
+
+        // Top-5 Quality Law: keep #1 and only genuinely competitive full-span runner-ups on Page 1
+        // (lexically grounded homophones within a calibrated log-likelihood margin, tight neural
+        // runner-ups, or personally protected phrases). Everything else yields Page-1 slots
+        // immediately to prefix words and high-frequency leading single characters, while moderate
+        // alternatives land cleanly on Page 2 ahead of the rare single-character tail and extreme
+        // forced-beam garbage (`中果`, `握喜欢`, `输入发`, `我急拥`) is pruned completely.
+        let (front_full, overflow) = if middle_partial.is_empty() || is_single_syl_input {
+            (merged_full, Vec::new())
         } else {
             let top_full_chars = merged_full.first().map_or(0, |c| c.text.chars().count());
             let top_score = merged_full.first().map_or(0.0_f32, |c| c.score);
-            let protected_lead = merged_full
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| protected_texts.contains(&c.text))
-                .map(|(i, _)| i + 1)
-                .max()
-                .unwrap_or(0)
-                .min(4);
-            // Character-count aware full-span keep budget:
-            // - 2-3 char phrases (`wojiyong -> 我急用`, `zhengque -> 正确`, `mgnq -> 蒙牛`): keep
-            //   up to 4 exact full-span candidates right on Page 1 regardless of byte length.
-            // - 4-char phrases: keep top 2-3 close exact full-span candidates ahead of partials.
-            // - 5+ char sentences: keep #2 when within 3.0 nats of #1 (tight runner-up), else 1
-            //   (while `interleave_partial_and_overflow` still keeps #2..#8 right on Page 2!).
-            let exact_keep = if top_full_chars <= 3 {
-                merged_full
-                    .iter()
-                    .take(4)
-                    .filter(|c| c.kind == MatchKind::Exact)
-                    .count()
-            } else if top_full_chars == 4 {
-                merged_full
-                    .iter()
-                    .take(3)
-                    .enumerate()
-                    .filter(|&(i, c)| {
-                        c.kind == MatchKind::Exact && (i < 2 || top_score - c.score <= 3.5)
-                    })
-                    .count()
-            } else if merged_full.len() >= 2
-                && merged_full[0].kind == MatchKind::Exact
-                && merged_full[1].kind == MatchKind::Exact
-                && (top_score - merged_full[1].score) <= 3.0
-            {
-                2
-            } else {
-                1
+            let max_front = match top_full_chars {
+                0..=2 => 4,
+                3..=4 => 3,
+                _ => 2,
             };
-            let min_keep = exact_keep.max(1).max(protected_lead);
-            lead_full_count.max(min_keep).min(merged_full.len())
+            let mut front: Vec<Candidate> = Vec::with_capacity(max_front);
+            let mut overflow_buf: Vec<Candidate> = Vec::new();
+            let mut iter = merged_full.into_iter();
+            if let Some(first) = iter.next() {
+                front.push(first);
+            }
+            for cand in iter {
+                let delta = top_score - cand.score;
+                let is_protected = protected_texts.contains(&cand.text);
+                let is_pure_cjk = cand
+                    .text
+                    .chars()
+                    .all(|ch| ('\u{4E00}'..='\u{9FA5}').contains(&ch));
+                let is_grounded = !is_pure_cjk
+                    || chime_lexicon::is_lexically_grounded_cjk(&self.lexicon, &cand.text);
+                let qualifies_front = (is_protected && front.len() < 4)
+                    || (front.len() < max_front
+                        && cand.kind == MatchKind::Exact
+                        && if is_grounded {
+                            let max_delta = match top_full_chars {
+                                0..=2 => 3.2,
+                                3 => 2.2,
+                                4 => 2.8,
+                                _ => 2.5,
+                            };
+                            delta <= max_delta
+                        } else if top_full_chars <= 3 {
+                            delta <= 1.5
+                        } else {
+                            delta <= 1.8 && front.len() < 2
+                        });
+                if qualifies_front {
+                    front.push(cand);
+                } else if overflow_buf.len() < 12
+                    && (is_protected || delta <= if is_grounded { 7.5 } else { 5.5 })
+                {
+                    overflow_buf.push(cand);
+                }
+            }
+            (front, overflow_buf)
         };
-        let mut overflow = if merged_full.len() > keep_full {
-            merged_full.split_off(keep_full)
-        } else {
-            Vec::new()
-        };
-        overflow.truncate(24);
-        interleave_partial_and_overflow(merged_full, middle_partial, overflow, raw_fallback)
+        interleave_partial_and_overflow(front_full, middle_partial, overflow, raw_fallback)
     }
 
     #[cfg(feature = "neural-mlx")]

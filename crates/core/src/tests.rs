@@ -2429,12 +2429,11 @@ fn route_a_merge_keeps_short_phrase_top4_and_interleaves_overflow_before_rare_si
         });
     }
     let ncands_short: Vec<NeuralBeamCandidate> = [
-        ("我既用", -15.0),
-        ("我即用", -18.5),
-        ("我急用", -19.0),
-        ("我系用", -19.4),
-        ("我己用", -19.7),
-        ("我机用", -20.2),
+        ("我急用", -15.0),
+        ("我即用", -16.0),
+        ("我既用", -18.5),
+        ("我急拥", -21.5),
+        ("我喜歡", -22.0),
     ]
     .into_iter()
     .map(|(text, score)| NeuralBeamCandidate {
@@ -2455,26 +2454,36 @@ fn route_a_merge_keeps_short_phrase_top4_and_interleaves_overflow_before_rare_si
         &stage1_short,
         ncands_short,
     );
-    let pos_jiyong = merged_short
+    assert_eq!(merged_short[0].text, "我急用");
+    assert_eq!(
+        merged_short[1].text, "我即用",
+        "tight runner-up within 1.5 nats stays on Page 1: {merged_short:?}"
+    );
+    assert_eq!(
+        merged_short[2].text, "我",
+        "once no more plausible full-span words exist, leading single chars fill Page 1 \
+         immediately: {merged_short:?}"
+    );
+    assert!(
+        !merged_short.iter().any(|c| c.text == "我急拥"),
+        "extreme forced-beam garbage (> 5.5 nats ungrounded) must be pruned: {merged_short:?}"
+    );
+    assert!(
+        !merged_short.iter().any(|c| c.text == "我喜歡"),
+        "stray Traditional variant must be filtered in Simplified mode: {merged_short:?}"
+    );
+    let pos_overflow = merged_short
         .iter()
-        .position(|c| c.text == "我急用")
-        .expect("`我急用` must be present");
-    let pos_overflow5 = merged_short
-        .iter()
-        .position(|c| c.text == "我己用")
-        .expect("overflow #5 `我己用` must be present");
+        .position(|c| c.text == "我既用")
+        .expect("moderate runner-up `我既用` must land on Page 2");
     let pos_rare_single = merged_short
         .iter()
         .position(|c| c.text == "龌")
         .expect("rare single char `龌` must stay reachable");
     assert!(
-        pos_jiyong < 4,
-        "3-char exact `我急用` must stay on Page 1 (slot < 4), got {pos_jiyong}: {merged_short:?}"
-    );
-    assert!(
-        pos_overflow5 < pos_rare_single,
-        "full-span overflow (`我己用` at {pos_overflow5}) must appear before rare single tail \
-         (`龌` at {pos_rare_single})"
+        pos_overflow < pos_rare_single && pos_overflow <= 10,
+        "full-span overflow (`我既用` at {pos_overflow}) must appear on Page 2 before rare single \
+         tail (`龌` at {pos_rare_single}): {merged_short:?}"
     );
 
     // 2) 5-char sentence: tight #2 stays on Page 1, and #3/#4 overflow appears immediately after

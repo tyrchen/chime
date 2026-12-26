@@ -597,44 +597,114 @@ impl LatticeDecoder {
         // `all_candidates` into `tab_completion`) so Space / 1..9 only commit what the user typed.
 
         // Cap leading full-span candidates by query length so long sentences never fill the entire
-        // visible 1x5 candidate bar with repetitive 10-character sentences:
-        // - OOV / fragmented queries -> 1 full guess, then prefix words + single chars.
-        // - Long sentences (`>= 5` chars) -> 1 best full sentence (or 2 when a `Tab` Completion is
-        //   promoted to Slot #2), then Slots #2..#5 immediately offer word-by-word prefix
-        //   candidates (`今天下午`, `今天`, `今`...) for effortless step-by-step selection!
-        // - 4-char phrases -> top 2 full phrases, then prefix 2-char words in Slots #3..#5.
-        // - Short 2-3 char words -> up to 6 full homophones.
+        // Top-5 Quality Law: keep #1 and only genuinely plausible full-span runner-ups on Page 1
+        // (lexically grounded homophones within a tight probability margin, or protected custom
+        // phrases), then immediately offer clean multi-char prefix words and high-frequency
+        // leading single characters instead of filling Page 1 with cartesian-product stitches
+        // (`我急拥`, `输入发`, `中果`)!
         let mut overflow_full: Vec<Candidate> = Vec::new();
         let top_full_chars = full_candidates
             .first()
             .map_or(0, |c| c.text.chars().count());
-        if !is_single_syllable_input {
+        let allow_traditional = ctx
+            .left_context
+            .chars()
+            .rev()
+            .take(24)
+            .any(chime_phonetics::is_obvious_traditional_char);
+        if !is_single_syllable_input && !full_candidates.is_empty() {
+            let lead_is_simplified = !full_candidates[0]
+                .text
+                .chars()
+                .any(chime_phonetics::is_obvious_traditional_char);
+            if !allow_traditional && lead_is_simplified && full_candidates.len() > 1 {
+                let first = full_candidates.remove(0);
+                full_candidates.retain(|c| {
+                    c.kind == MatchKind::Completion
+                        || custom_phrases.iter().any(|(s, _)| s == &c.text)
+                        || !c
+                            .text
+                            .chars()
+                            .any(chime_phonetics::is_obvious_traditional_char)
+                });
+                full_candidates.insert(0, first);
+            }
+
             let has_user_coined = !custom_phrases.is_empty();
-            let has_slot2_completion = full_candidates
-                .get(1)
-                .is_some_and(|c| c.kind == MatchKind::Completion);
-            let keep_full = if is_oov_fragmented && !has_user_coined {
+            let top_score = full_candidates[0].score;
+            let max_front = if is_oov_fragmented && !has_user_coined {
                 1
             } else if top_full_chars >= 5 {
-                if has_slot2_completion { 2 } else { 1 }
-            } else if top_full_chars == 4 {
                 2
+            } else if top_full_chars >= 3 {
+                3
             } else {
-                6
+                4
             };
-            if full_candidates.len() > keep_full {
-                overflow_full = full_candidates.split_off(keep_full);
-                // When Stage-2 runs asynchronously in `ChimeEngine` (`!has_final_reranker`),
-                // keep up to 20 overflow full-span candidates so async neural reranking evaluates
-                // the exact same top-22 pool as synchronous `LatticeDecoder` before re-capping.
-                let overflow_cap = if has_final_reranker { 6 } else { 20 };
-                overflow_full.truncate(overflow_cap);
+            let overflow_cap = if has_final_reranker { 6 } else { 16 };
+            let mut front_full: Vec<Candidate> = Vec::with_capacity(max_front);
+            let mut iter = full_candidates.into_iter();
+            if let Some(first) = iter.next() {
+                front_full.push(first);
             }
+            for cand in iter {
+                let delta = top_score - cand.score;
+                let is_custom = custom_phrases.iter().any(|(s, _)| s == &cand.text);
+                let is_pure_cjk = cand
+                    .text
+                    .chars()
+                    .all(|ch| ('\u{4E00}'..='\u{9FA5}').contains(&ch));
+                let is_grounded =
+                    !is_pure_cjk || chime_lexicon::is_lexically_grounded_cjk(lexicon, &cand.text);
+                let qualifies_front = front_full.len() < max_front
+                    && (cand.kind == MatchKind::Completion
+                        || is_custom
+                        || (cand.kind == MatchKind::Exact
+                            && if is_grounded {
+                                let max_delta = match top_full_chars {
+                                    0..=2 => 3.0,
+                                    3 => 2.2,
+                                    4 => 2.5,
+                                    _ => 2.0,
+                                };
+                                delta <= max_delta
+                            } else {
+                                top_full_chars <= 3 && delta <= 1.2 && front_full.len() < 2
+                            }));
+                if qualifies_front {
+                    front_full.push(cand);
+                } else if overflow_full.len() < overflow_cap
+                    && (is_custom
+                        || cand.kind == MatchKind::Completion
+                        || !has_final_reranker
+                        || delta <= if is_grounded { 7.5 } else { 5.5 })
+                {
+                    overflow_full.push(cand);
+                }
+            }
+            full_candidates = front_full;
         }
 
-        // 1) Append multi-character partial prefix word candidates (`consumed_bytes < n`, `chars >=
-        //    2`) for step-by-step phrase composition, requiring a valid Pinyin remainder so
-        //    dead-end splits (`yugu` + `igou`) never appear!
+        // 1) Append clean multi-character partial prefix word candidates (`consumed_bytes < n`,
+        //    `chars >= 2`) for step-by-step phrase composition, aligned on canonical syllable
+        //    boundaries when the input is canonical Pinyin so `zhongguo` never splits mid-syllable
+        //    into `中古` (`zhonggu` + `o`) and `wojiyong`/`shurufa` never inject typo prefixes
+        //    (`莴苣`, `舒服`, `注入`)!
+        let canonical_prefix_ends: SmallVec<[usize; 8]> =
+            if full_is_canonical_pinyin && !lower_all.contains('\'') {
+                let seg = chime_phonetics::format_segmented_preedit(&lower_all, ctx.scheme);
+                let mut ends = SmallVec::new();
+                let mut acc = 0usize;
+                for part in seg.split('\'').filter(|s| !s.is_empty()) {
+                    acc += part.len();
+                    if acc < n {
+                        ends.push(acc);
+                    }
+                }
+                ends
+            } else {
+                SmallVec::new()
+            };
         let mut multi_prefix_edges: Vec<&LatticeEdge> = leading_edges
             .iter()
             .filter(|e| {
@@ -642,14 +712,21 @@ impl LatticeDecoder {
                     && !e.is_english
                     && e.surface.chars().count() >= 2
                     && (!full_is_canonical_pinyin
-                        || chime_phonetics::can_segment_exact(&lower_all[e.end..]))
+                        || matches!(e.kind, MatchKind::Exact | MatchKind::Fuzzy))
+                    && if canonical_prefix_ends.is_empty() {
+                        !full_is_canonical_pinyin
+                            || chime_phonetics::can_segment_exact(&lower_all[e.end..])
+                    } else {
+                        canonical_prefix_ends.contains(&e.end)
+                    }
+                    && (!full_is_canonical_pinyin || e.score >= -4.80)
                     && (!is_oov_fragmented || e.score >= -5.35)
             })
             .collect();
         multi_prefix_edges
             .sort_by(|a, b| b.end.cmp(&a.end).then_with(|| b.score.total_cmp(&a.score)));
 
-        let prefix_cap = if is_oov_fragmented { 3 } else { 8 };
+        let prefix_cap = if top_full_chars <= 3 { 2 } else { 3 };
         for pe in multi_prefix_edges.into_iter().take(prefix_cap) {
             if !full_candidates.iter().any(|c| c.text == pe.surface) {
                 full_candidates.push(Candidate {

@@ -528,6 +528,17 @@ pub fn extract_initial_head(syllable: &str) -> &str {
         .map_or("", |ch| &syllable[..ch.len_utf8()])
 }
 
+/// Returns `true` for high-frequency Traditional-only CJK characters (used both to detect
+/// Traditional left-context intent and to suppress stray Traditional beam leaks in Simplified
+/// mode).
+#[must_use]
+pub fn is_obvious_traditional_char(c: char) -> bool {
+    const TRADITIONAL_CHARS: &str = "這個來時說為會沒過點長經進開關學機體國發動對當還從與樣們\
+        歡樂愛聽覺認識轉換聯繫網頁圖畫氣歲買賣錢銀飛鐵門間離難雲風馬魚鳥龍廣應實業無見現問\
+        題義錯誤計軟寫讀請讓給邊頭裏裡後處條區號總結構級線組選擇錄鍵盤詞庫輸萬億華東車書電";
+    TRADITIONAL_CHARS.contains(c)
+}
+
 /// Formats a raw preedit buffer into human-friendly apostrophe-separated syllables
 /// (`jin'tian'wo'men`).
 #[must_use]
