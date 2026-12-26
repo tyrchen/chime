@@ -408,6 +408,9 @@ pub fn can_segment_exact(input: &str) -> bool {
     if input.is_empty() {
         return true;
     }
+    if !input.is_ascii() {
+        return false;
+    }
     let bytes = input.as_bytes();
     let n = bytes.len();
     let mut reachable = vec![false; n + 1];
@@ -440,6 +443,9 @@ pub fn can_segment_exact(input: &str) -> bool {
 pub fn can_segment_strict_orthography(input: &str) -> bool {
     if input.is_empty() {
         return true;
+    }
+    if !input.is_ascii() {
+        return false;
     }
     let bytes = input.as_bytes();
     let n = bytes.len();
@@ -487,11 +493,10 @@ pub fn extract_initial_head(syllable: &str) -> &str {
             return retro;
         }
     }
-    if syllable.is_empty() {
-        ""
-    } else {
-        &syllable[..1]
-    }
+    syllable
+        .chars()
+        .next()
+        .map_or("", |ch| &syllable[..ch.len_utf8()])
 }
 
 /// Formats a raw preedit buffer into human-friendly apostrophe-separated syllables
