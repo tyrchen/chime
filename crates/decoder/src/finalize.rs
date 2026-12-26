@@ -213,6 +213,16 @@ impl LatticeDecoder {
             if is_single_syllable_input && surf.chars().count() > 1 {
                 continue;
             }
+            // Guard against a single accidental Top-1 commit of a bound/archaic polyphone
+            // stitch (e.g. historical `wojiyong -> 我给用`, `commit_count == 1`) resurfacing from
+            // `user_habits`/`custom_words` and bypassing the lattice bound-polyphone penalty.
+            if has_unlexiconed_bound_polyphone_reading(lexicon, &lower_all, ctx.scheme, surf) {
+                let auth =
+                    user_store.candidate_authority(custom_lookup_key, surf, ctx.now_epoch_secs);
+                if auth.commit_count < 2 && auth.neg_pref_count == 0 && !auth.is_consolidated {
+                    continue;
+                }
+            }
             if !full_candidates.iter().any(|c| c.text == *surf) {
                 let boost = crate::finite_or_zero(user_store.score_boost(
                     custom_lookup_key,
@@ -696,7 +706,20 @@ impl LatticeDecoder {
             );
             for (cand, bonus) in single_char_cands[..top_k].iter_mut().zip(bonuses) {
                 if bonus.is_finite() {
-                    let next_score = cand.score + bonus;
+                    let bound_pen = if cand.consumed_bytes < n
+                        && cand.consumed_bytes <= lower_all.len()
+                        && lower_all.is_char_boundary(cand.consumed_bytes)
+                        && cand.text.chars().next().is_some_and(|ch| {
+                            chime_phonetics::is_bound_archaic_polyphone_reading(
+                                ch,
+                                &lower_all[..cand.consumed_bytes],
+                            )
+                        }) {
+                        -6.5
+                    } else {
+                        0.0
+                    };
+                    let next_score = cand.score + bonus + bound_pen;
                     if next_score.is_finite() {
                         cand.score = next_score;
                     }
@@ -711,8 +734,35 @@ impl LatticeDecoder {
             });
         }
 
+        // On multi-syllable queries, place the top 6 everyday single chars of syllable #1 first,
+        // then interleave `overflow_full` (remaining full-span alternatives #2..#8) BEFORE the
+        // 40-180 rare Unihan single-character tail so desired full-span words always appear on
+        // Page 1-2 instead of Page 8+ while keeping every rare character reachable!
+        let front_single_char_cap: usize = 6;
+        let mut deferred_single_chars: Vec<Candidate> = Vec::new();
+        let mut front_singles_added = 0usize;
         for sc in single_char_cands {
+            if !is_single_syllable_input && front_singles_added >= front_single_char_cap {
+                deferred_single_chars.push(sc);
+                continue;
+            }
             if !is_single_syllable_input && full_candidates.len() >= 180 {
+                break;
+            }
+            if !full_candidates.iter().any(|c| c.text == sc.text) {
+                full_candidates.push(sc);
+                front_singles_added += 1;
+            }
+        }
+
+        for extra in overflow_full {
+            if !full_candidates.iter().any(|c| c.text == extra.text) {
+                full_candidates.push(extra);
+            }
+        }
+
+        for sc in deferred_single_chars {
+            if full_candidates.len() >= 180 {
                 break;
             }
             if !full_candidates.iter().any(|c| c.text == sc.text) {
@@ -816,12 +866,6 @@ impl LatticeDecoder {
             }
         }
 
-        for extra in overflow_full {
-            if !full_candidates.iter().any(|c| c.text == extra.text) {
-                full_candidates.push(extra);
-            }
-        }
-
         // Always keep raw input fallback so user is never trapped.
         if !full_candidates.iter().any(|c| c.text == raw_input) {
             #[allow(clippy::cast_precision_loss)]
@@ -836,4 +880,61 @@ impl LatticeDecoder {
 
         full_candidates
     }
+}
+
+/// Returns `true` when `surface` (multi-char CJK) aligns syllable-for-syllable with `lower_raw`
+/// and contains a bound/archaic single-char polyphone reading (e.g. `wojiyong -> 我给用` where
+/// `给/ji` is not part of a valid static lexicon compound such as `给予`, `供给`, or `自给自足`).
+fn has_unlexiconed_bound_polyphone_reading<L: chime_lexicon::StaticLexiconLookup + ?Sized>(
+    lexicon: &L,
+    lower_raw: &str,
+    scheme: ShuangpinScheme,
+    surface: &str,
+) -> bool {
+    if scheme != ShuangpinScheme::Full {
+        return false;
+    }
+    let chars: Vec<char> = surface.chars().collect();
+    if chars.len() < 2 || !chars.iter().all(|c| ('\u{4E00}'..='\u{9FA5}').contains(c)) {
+        return false;
+    }
+    let seg = chime_phonetics::format_segmented_preedit(lower_raw, scheme);
+    let syls: Vec<&str> = seg.split('\'').filter(|s| !s.is_empty()).collect();
+    if syls.len() != chars.len() {
+        return false;
+    }
+    let Some(syl_ids): Option<Vec<SyllableId>> = syls
+        .iter()
+        .map(|s| chime_phonetics::lookup_syllable(s))
+        .collect()
+    else {
+        return false;
+    };
+    if lexicon
+        .lookup_exact_static_surface_log_prob(&syl_ids, surface)
+        .is_some()
+    {
+        return false;
+    }
+    for (idx, (&ch, &syl)) in chars.iter().zip(syls.iter()).enumerate() {
+        if !chime_phonetics::is_bound_archaic_polyphone_reading(ch, syl) {
+            continue;
+        }
+        let left_compound = idx > 0 && {
+            let pair: String = [chars[idx - 1], ch].into_iter().collect();
+            lexicon
+                .lookup_exact_static_surface_log_prob(&syl_ids[idx - 1..=idx], &pair)
+                .is_some()
+        };
+        let right_compound = idx + 1 < chars.len() && {
+            let pair: String = [ch, chars[idx + 1]].into_iter().collect();
+            lexicon
+                .lookup_exact_static_surface_log_prob(&syl_ids[idx..=idx + 1], &pair)
+                .is_some()
+        };
+        if !left_compound && !right_compound {
+            return true;
+        }
+    }
+    false
 }

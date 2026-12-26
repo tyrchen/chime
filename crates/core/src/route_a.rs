@@ -12,6 +12,39 @@ use chime_phonetics::{ShuangpinScheme, shuangpin::shuangpin_initial_mask};
 
 use crate::{ChimeEngine, RouteADispatch, TimingBudgetConfig, has_incomplete_syllable_tail};
 
+/// Interleaves multi-syllable partial prefix words, the top 6 everyday single chars of syllable #1,
+/// remaining full-span `overflow` alternatives (`#2..#12`), and the rare Unihan single-character
+/// tail (`#7..#180`) so desired full-span words always land on Page 1–2 instead of Page 8+, while
+/// preserving every rare character for paging and 5×5 grid expansion.
+fn interleave_partial_and_overflow(
+    mut lead_full: Vec<Candidate>,
+    middle_partial: Vec<Candidate>,
+    overflow: Vec<Candidate>,
+    raw_fallback: Vec<Candidate>,
+) -> Vec<Candidate> {
+    const FRONT_SINGLE_CHAR_CAP: usize = 6;
+    let mut front_partial: Vec<Candidate> = Vec::with_capacity(middle_partial.len().min(16));
+    let mut rare_single_tail: Vec<Candidate> = Vec::new();
+    let mut single_seen = 0usize;
+    for cand in middle_partial {
+        if cand.text.chars().count() == 1 {
+            if single_seen < FRONT_SINGLE_CHAR_CAP {
+                front_partial.push(cand);
+                single_seen += 1;
+            } else {
+                rare_single_tail.push(cand);
+            }
+        } else {
+            front_partial.push(cand);
+        }
+    }
+    lead_full.extend(front_partial);
+    lead_full.extend(overflow);
+    lead_full.extend(rare_single_tail);
+    lead_full.extend(raw_fallback);
+    lead_full
+}
+
 impl ChimeEngine {
     #[cfg(feature = "neural-mlx")]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -448,7 +481,9 @@ impl ChimeEngine {
                 let floor = best_neural_score + 0.15 + weight_bonus * 0.15;
                 return (Some(floor), 0.0);
             }
-            if (auth.commit_count >= 2 && auth.decayed_weight >= 1.2) || auth.is_custom_phrase {
+            if (auth.commit_count >= 2 && auth.decayed_weight >= 1.2)
+                || (auth.is_custom_phrase && auth.is_consolidated)
+            {
                 let floor = best_neural_score - 0.15 + weight_bonus * 0.10;
                 return (Some(floor), 0.0);
             }
@@ -525,13 +560,8 @@ impl ChimeEngine {
         let keep_full = if middle_partial.is_empty() || is_single_syl_input {
             merged_full.len()
         } else {
-            // Preserve the #2 full-span neural candidate whenever `BI-12L` reports a genuinely
-            // tight exact runner-up (e.g. `我再来写一些字` vs `我再来写一些自`), so users can pick
-            // it directly with `2` instead of committing + backspacing the trailing character.
-            let tight_runner_up = merged_full.len() >= 2
-                && merged_full[0].kind == MatchKind::Exact
-                && merged_full[1].kind == MatchKind::Exact
-                && (merged_full[0].score - merged_full[1].score) <= 2.25;
+            let top_full_chars = merged_full.first().map_or(0, |c| c.text.chars().count());
+            let top_score = merged_full.first().map_or(0.0_f32, |c| c.score);
             let protected_lead = merged_full
                 .iter()
                 .enumerate()
@@ -540,21 +570,37 @@ impl ChimeEngine {
                 .max()
                 .unwrap_or(0)
                 .min(4);
-            // For short 2-3 syllable queries (e.g. Xiaohe `mgnq -> 蒙牛`), keep up to 3 exact
-            // full-span candidates ahead of single-character partials so valid homophones never
-            // vanish off Page 1/Page 2 (GitHub #100 comment).
-            let short_exact_keep = if raw_clone.len() <= 6 {
+            // Character-count aware full-span keep budget:
+            // - 2-3 char phrases (`wojiyong -> 我急用`, `zhengque -> 正确`, `mgnq -> 蒙牛`): keep
+            //   up to 4 exact full-span candidates right on Page 1 regardless of byte length.
+            // - 4-char phrases: keep top 2-3 close exact full-span candidates ahead of partials.
+            // - 5+ char sentences: keep #2 when within 3.0 nats of #1 (tight runner-up), else 1
+            //   (while `interleave_partial_and_overflow` still keeps #2..#8 right on Page 2!).
+            let exact_keep = if top_full_chars <= 3 {
+                merged_full
+                    .iter()
+                    .take(4)
+                    .filter(|c| c.kind == MatchKind::Exact)
+                    .count()
+            } else if top_full_chars == 4 {
                 merged_full
                     .iter()
                     .take(3)
-                    .filter(|c| c.kind == MatchKind::Exact)
+                    .enumerate()
+                    .filter(|&(i, c)| {
+                        c.kind == MatchKind::Exact && (i < 2 || top_score - c.score <= 3.5)
+                    })
                     .count()
+            } else if merged_full.len() >= 2
+                && merged_full[0].kind == MatchKind::Exact
+                && merged_full[1].kind == MatchKind::Exact
+                && (top_score - merged_full[1].score) <= 3.0
+            {
+                2
             } else {
-                0
+                1
             };
-            let min_keep = if tight_runner_up { 2 } else { 1 }
-                .max(protected_lead)
-                .max(short_exact_keep);
+            let min_keep = exact_keep.max(1).max(protected_lead);
             lead_full_count.max(min_keep).min(merged_full.len())
         };
         let mut overflow = if merged_full.len() > keep_full {
@@ -563,10 +609,7 @@ impl ChimeEngine {
             Vec::new()
         };
         overflow.truncate(24);
-        merged_full.extend(middle_partial);
-        merged_full.extend(overflow);
-        merged_full.extend(raw_fallback);
-        merged_full
+        interleave_partial_and_overflow(merged_full, middle_partial, overflow, raw_fallback)
     }
 
     #[cfg(feature = "neural-mlx")]
@@ -622,12 +665,25 @@ impl ChimeEngine {
                 if let Some(bonuses) = worker
                     .submit_with_budget(job, Duration::from_millis(timing.oov_rerank_budget_ms))
                 {
+                    let lower_raw_oov = raw_clone.to_ascii_lowercase();
                     let mut reranked: Vec<Candidate> = sc_indices
                         .iter()
                         .zip(bonuses)
                         .map(|(&idx, bonus)| {
                             let mut c = cands[idx].clone();
-                            c.score += bonus;
+                            let bound_pen = if c.consumed_bytes < lower_raw_oov.len()
+                                && lower_raw_oov.is_char_boundary(c.consumed_bytes)
+                                && c.text.chars().next().is_some_and(|ch| {
+                                    chime_phonetics::is_bound_archaic_polyphone_reading(
+                                        ch,
+                                        &lower_raw_oov[..c.consumed_bytes],
+                                    )
+                                }) {
+                                -6.5
+                            } else {
+                                0.0
+                            };
+                            c.score += bonus + bound_pen;
                             c
                         })
                         .collect();
@@ -686,10 +742,7 @@ impl ChimeEngine {
                 Vec::new()
             };
             overflow.truncate(24);
-            full.extend(middle);
-            full.extend(overflow);
-            full.extend(raw);
-            full
+            interleave_partial_and_overflow(full, middle, overflow, raw)
         };
 
         let best_non_comp = all_full
