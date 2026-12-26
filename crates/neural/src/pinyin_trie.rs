@@ -647,7 +647,7 @@ impl TokenPinyinIndex {
 
         let n = raw_input.len();
         let mut edges_by_start: Vec<Vec<TokenEdge>> = vec![Vec::new(); n];
-        if n == 0 {
+        if n == 0 || !raw_input.is_ascii() {
             return edges_by_start;
         }
         let lower = raw_input.to_ascii_lowercase();

@@ -463,11 +463,45 @@ impl ChimeConfig {
         clean.page_size = clean.page_size.clamp(3, 9);
         clean.candidate_font_size = clean.candidate_font_size.clamp(13, 48);
         clean.network_proxy = clean.network_proxy.trim().to_string();
-        clean.candidate_panel_radius = clean.candidate_panel_radius.clamp(0.0, 24.0);
-        clean.candidate_padding_v = clean.candidate_padding_v.clamp(0.0, 16.0);
-        clean.candidate_padding_h = clean.candidate_padding_h.clamp(0.0, 24.0);
-        clean.tier2_margin_threshold = clean.tier2_margin_threshold.clamp(0.5, 10.0);
-        clean.tier2_alpha = clean.tier2_alpha.clamp(0.0, 1.0);
+        let clamp_f64 = |v: f64, lo: f64, hi: f64, fallback: f64| -> f64 {
+            if v.is_nan() {
+                fallback
+            } else {
+                v.clamp(lo, hi)
+            }
+        };
+        let clamp_f32 = |v: f32, lo: f32, hi: f32, fallback: f32| -> f32 {
+            if v.is_nan() {
+                fallback
+            } else {
+                v.clamp(lo, hi)
+            }
+        };
+        clean.candidate_panel_radius = clamp_f64(
+            clean.candidate_panel_radius,
+            0.0,
+            24.0,
+            default_candidate_panel_radius(),
+        );
+        clean.candidate_padding_v = clamp_f64(
+            clean.candidate_padding_v,
+            0.0,
+            16.0,
+            default_candidate_padding_v(),
+        );
+        clean.candidate_padding_h = clamp_f64(
+            clean.candidate_padding_h,
+            0.0,
+            24.0,
+            default_candidate_padding_h(),
+        );
+        clean.tier2_margin_threshold = clamp_f32(
+            clean.tier2_margin_threshold,
+            0.5,
+            10.0,
+            default_tier2_margin(),
+        );
+        clean.tier2_alpha = clamp_f32(clean.tier2_alpha, 0.0, 1.0, default_tier2_alpha());
         clean.voice.max_record_secs = clean.voice.max_record_secs.clamp(10, 1800);
         clean.voice.idle_unload_minutes = clean.voice.idle_unload_minutes.clamp(1, 1440);
         clean.voice.trigger_mode = normalize_voice_trigger_mode(&clean.voice.trigger_mode);

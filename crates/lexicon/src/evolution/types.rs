@@ -181,26 +181,38 @@ impl PersonalRerankerWeights {
             return 0.0;
         }
         let mut delta = 0.0_f32;
-        for (w, f) in self.feature_weights.iter().zip(features.iter()) {
-            delta += w * f;
+        for (&w, &f) in self.feature_weights.iter().zip(features.iter()) {
+            if w.is_finite() && f.is_finite() {
+                delta += w * f;
+            }
         }
         if !app_bundle_id.is_empty() {
             let app_key = format!("{app_bundle_id}\t{surface}");
-            if let Some(&bias) = self.app_surface_bias.get(&app_key) {
+            if let Some(&bias) = self.app_surface_bias.get(&app_key)
+                && bias.is_finite()
+            {
                 delta += bias;
             }
         }
         let global_key = format!("*\t{surface}");
-        if let Some(&bias) = self.app_surface_bias.get(&global_key) {
+        if let Some(&bias) = self.app_surface_bias.get(&global_key)
+            && bias.is_finite()
+        {
             delta += bias * 0.5;
         }
         if !raw_keys.is_empty() {
             let reading_key = format!("{}\t{surface}", raw_keys.to_ascii_lowercase());
-            if let Some(&bias) = self.reading_surface_bias.get(&reading_key) {
+            if let Some(&bias) = self.reading_surface_bias.get(&reading_key)
+                && bias.is_finite()
+            {
                 delta += bias;
             }
         }
-        delta.clamp(-1.5, 1.5)
+        if delta.is_finite() {
+            delta.clamp(-1.5, 1.5)
+        } else {
+            0.0
+        }
     }
 }
 
