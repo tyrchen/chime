@@ -15,19 +15,25 @@ use crate::phonetic_rag::{
 };
 
 /// Parsed `HostMsg::Init::system_prompt` fields prior to index construction/caching.
-pub(super) struct ParsedPromptPayload {
-    pub(super) pass1_prompt: String,
+#[derive(Debug)]
+pub struct ParsedPromptPayload {
+    /// Prompt lines passed directly to Pass 1 ASR (stripped of control lines).
+    pub pass1_prompt: String,
     unified_terms_key: String,
     unified_terms: Vec<String>,
     debug_dir: Option<PathBuf>,
     pack_dict_paths: Vec<PathBuf>,
     en_dict_path: Option<PathBuf>,
-    pub(super) history_context: Option<String>,
+    /// Optional isolated history context extracted from `history:` control line.
+    pub history_context: Option<String>,
     confusions_key: String,
     personal_confusions: Vec<chime_lexicon::PersonalConfusionEntry>,
 }
 
-pub(super) fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
+/// Parses control lines (`memory:`, `history:`, `pack_dicts:`, `en_dict:`, `confusions:`) out of
+/// `raw_prompt` so Pass 1 ASR never sees raw history text.
+#[must_use]
+pub fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
     let mut pass1_lines = Vec::new();
     let mut screen_terms: Vec<&str> = Vec::new();
     let mut memory_terms: Vec<&str> = Vec::new();

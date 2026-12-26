@@ -25,7 +25,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use self::deliver::finalize_voice_deterministic;
 use self::{
     deliver::{
         DeliveryPipeline, LmRescueChannel, collect_protect_terms, discover_edit_tagger_dir,
@@ -36,14 +35,23 @@ use self::{
         FIRST_PREVIEW_MIN_SAMPLES, IDLE_SILENCE_RING_SAMPLES, MAX_ACTIVE_WINDOW_SAMPLES,
         PAUSE_ROLL_MIN_AUDIO_SAMPLES, PAUSE_ROLL_MIN_CHARS, PAUSE_ROLL_SILENCE_SAMPLES,
         ROLL_MAX_SAMPLES, ROLL_MIN_SAMPLES, effective_min_new_samples, effective_preview_interval,
-        ends_with_terminal_sentence_punct, preview_gpu_cooldown, should_trigger_streaming_preview,
-        trailing_silence_samples_from_tail,
     },
     prompt_cache::WorkerPromptCache,
     telemetry::{
         plan_debug_wav_path, record_pass2_decision, snapshot_pass2_decisions, spawn_save_debug_wav,
     },
     utterance::ActiveUtterance,
+};
+pub use self::{
+    deliver::{
+        dir_supports_unified_polish, finalize_voice_deterministic,
+        repair_doubled_letter_english_typos, split_completed_sentences, stitch_polished_segments,
+    },
+    preview::{
+        ends_with_terminal_sentence_punct, preview_gpu_cooldown, should_trigger_streaming_preview,
+        trailing_silence_samples_from_tail,
+    },
+    prompt_cache::{ParsedPromptPayload, parse_prompt_payload},
 };
 use crate::{
     VoiceError, VoiceOutputStyle,

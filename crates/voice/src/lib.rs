@@ -30,8 +30,8 @@ pub use crate::{
     error::VoiceError,
     hotword_trie::{HotwordBiasTrie, HotwordTrieConfig, HotwordTrieState},
     mel::{
-        HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, WhisperMelExtractor, compute_level,
-        has_speech_energy, normalize_low_gain_speech_pcm,
+        HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, WhisperMelExtractor, compress_long_silences,
+        compute_level, find_low_energy_split, has_speech_energy, normalize_low_gain_speech_pcm,
     },
     model::{
         AudioTowerConfig, Qwen3AsrEngine, StreamCache, TextDecoderConfig, TranscriptConfidence,
@@ -47,10 +47,21 @@ pub use crate::{
     },
     session::{StartSessionRequest, VoiceCoordinator, VoiceLmRescuer, VoiceSnapshot, VoiceState},
     tokenizer::{Qwen3Tokenizer, parse_asr_output},
-    vad::{CausalMelVad, VadFrame, VadStreamState, VadTrimStats, discover_vad_model_path},
+    vad::{
+        CausalMelVad, VadFrame, VadStreamCache, VadStreamState, VadTrimStats,
+        discover_vad_model_path,
+    },
     worker::{
-        DEFAULT_IDLE_EXIT_SECS, deliver_single_utterance, finalize_voice_deterministic,
-        run_stdio_worker,
+        DEFAULT_IDLE_EXIT_SECS, ParsedPromptPayload, deliver_single_utterance,
+        dir_supports_unified_polish, ends_with_terminal_sentence_punct,
+        finalize_voice_deterministic, parse_prompt_payload, preview_gpu_cooldown,
+        repair_doubled_letter_english_typos, run_stdio_worker, should_trigger_streaming_preview,
+        split_completed_sentences, stitch_polished_segments, trailing_silence_samples_from_tail,
+    },
+    worker_guards::{
+        DeliverAction, build_deliver_system_prompt_with_rag, has_appended_prev_leak,
+        is_character_gloss_sentence, is_severe_append_truncation, is_valid_rewrite_action,
+        parse_deliver_output, repair_doubled_char_hallucination, should_allow_noop,
     },
 };
 

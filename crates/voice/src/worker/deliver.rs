@@ -230,7 +230,10 @@ pub(super) fn discover_edit_tagger_dir(model_dir: &Path) -> Option<PathBuf> {
 ///   `bellow`, `follow`, ...).
 /// - Replaces ONLY when removing one duplicate of an adjacent doubled letter yields a UNIQUE
 ///   high-frequency English word (`log_prob >= -9.5`) in `en_dict`.
-pub(super) fn repair_doubled_letter_english_typos(
+///
+/// Repairs accidental doubled-letter English typos using `en_dict` while preserving valid words.
+#[must_use]
+pub fn repair_doubled_letter_english_typos(
     text: &str,
     en_dict: &CompiledDict,
     protected_terms: &[String],
@@ -354,7 +357,9 @@ pub(super) fn discover_rewrite_model_dir() -> Option<PathBuf> {
         .find(|d| d.join("config.json").is_file() && d.join("tokenizer.json").is_file())
 }
 
-pub(super) fn dir_supports_unified_polish(model_dir: &Path) -> bool {
+/// Probes whether `model_dir` carries a unified voice-polish `LoRA` without loading weights.
+#[must_use]
+pub fn dir_supports_unified_polish(model_dir: &Path) -> bool {
     if !model_dir.join("rewrite_lora.safetensors").is_file() {
         return false;
     }
@@ -623,7 +628,10 @@ fn build_semantic_repair_outcome(
 
 /// Splits `text` into `(completed_sentences, trailing_fragment)`, treating `。/？/！/?/!` and
 /// non-decimal `.` as sentence boundaries (preserving closing quotes/brackets with the sentence).
-pub(super) fn split_completed_sentences(text: &str) -> (Vec<String>, String) {
+/// Splits `text` into completed sentences plus any unfinished trailing fragment while protecting
+/// decimals, version strings, URLs, and quoted punctuation.
+#[must_use]
+pub fn split_completed_sentences(text: &str) -> (Vec<String>, String) {
     let mut completed = Vec::new();
     let mut start = 0usize;
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -674,7 +682,9 @@ pub(super) fn split_completed_sentences(text: &str) -> (Vec<String>, String) {
 
 /// Joins two adjacent polished sentences with a single ASCII space only when both boundaries are
 /// ASCII (preserving Chinese zero-space sentence flow).
-pub(super) fn stitch_polished_segments(prefix: &str, tail: &str) -> String {
+/// Stitches an already-polished prefix and a newly polished tail without duplicate seams.
+#[must_use]
+pub fn stitch_polished_segments(prefix: &str, tail: &str) -> String {
     let p = prefix.trim_end();
     let t = tail.trim_start();
     if p.is_empty() {
