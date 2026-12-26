@@ -182,31 +182,31 @@ pub unsafe extern "C" fn chime_engine_key_with_neighbors_json(
     secure_input: bool,
     neighbors_json: *const c_char,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return std::ptr::null_mut();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            let hint = if neighbors_json.is_null() {
+                TouchKeyHint::default()
+            } else {
+                // SAFETY: Caller guarantees valid NUL-terminated UTF-8 C string when non-null.
+                let raw = CStr::from_ptr(neighbors_json).to_string_lossy();
+                parse_touch_neighbors_json(&raw)
+            };
+            let resp = eng.process_key_with_touch_hint(
+                session_id,
+                KeyEvent {
+                    ascii_char,
+                    key_code,
+                    shift,
+                    has_command_or_ctrl,
+                    secure_input,
+                },
+                hint,
+                current_epoch_secs(),
+            );
+            encode_json(&resp)
+        })
     }
-    let hint = if neighbors_json.is_null() {
-        TouchKeyHint::default()
-    } else {
-        // SAFETY: Caller guarantees valid NUL-terminated UTF-8 C string when non-null.
-        let raw = unsafe { CStr::from_ptr(neighbors_json) }.to_string_lossy();
-        parse_touch_neighbors_json(&raw)
-    };
-    // SAFETY: `engine` is valid and non-null.
-    let eng = unsafe { &mut *engine };
-    let resp = eng.inner.process_key_with_touch_hint(
-        session_id,
-        KeyEvent {
-            ascii_char,
-            key_code,
-            shift,
-            has_command_or_ctrl,
-            secure_input,
-        },
-        hint,
-        current_epoch_secs(),
-    );
-    encode_json(&resp)
 }
 
 /// Flushes transient caches and trims `SQLite` page caches on OS memory warnings (iOS Jetsam
@@ -217,10 +217,9 @@ pub unsafe extern "C" fn chime_engine_key_with_neighbors_json(
 /// `engine` must be null or a valid pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_engine_memory_warning(engine: *mut ChimeEngineHandle) {
-    if !engine.is_null() {
-        // SAFETY: `engine` is valid and non-null.
-        let eng = unsafe { &mut *engine };
-        eng.inner.handle_memory_warning();
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), chime_core::ChimeEngine::handle_memory_warning);
     }
 }
 
@@ -532,10 +531,6 @@ pub unsafe extern "C" fn chime_engine_valid_next_pinyin_keys(
     engine: *mut ChimeEngineHandle,
     session_id: u64,
 ) -> u32 {
-    if engine.is_null() {
-        return 0;
-    }
-    // SAFETY: Caller guarantees `engine` is valid when non-null.
-    let eng = unsafe { &*engine };
-    eng.inner.valid_next_pinyin_keys(session_id)
+    // SAFETY: Caller contract.
+    unsafe { with_engine_ref(engine, 0, |eng| eng.valid_next_pinyin_keys(session_id)) }
 }

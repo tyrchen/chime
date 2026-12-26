@@ -112,8 +112,14 @@ pub unsafe extern "C" fn chime_voice_attach_engine(
             #[cfg(feature = "neural-mlx")]
             {
                 // SAFETY: Caller guarantees `engine` is valid while attaching.
-                let eng = &(*engine).inner;
-                let Some(client) = eng.voice_lm_rescue_client() else {
+                let client = {
+                    let eng = (*engine)
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    eng.voice_lm_rescue_client()
+                };
+                let Some(client) = client else {
                     coord.set_lm_rescuer(None);
                     return false;
                 };

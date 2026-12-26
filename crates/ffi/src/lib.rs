@@ -11,6 +11,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
+    sync::{Mutex, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -22,9 +23,12 @@ pub use voice::*;
 pub use voice_evolution::*;
 
 /// Opaque handle owned by Swift's `@MainActor final class ChimeEngineBridge`.
+///
+/// Internally synchronized with a [`Mutex`] so concurrent C-ABI calls (e.g., background
+/// persistence, voice callbacks, or multi-threaded host probes) can never alias `&mut ChimeEngine`.
 #[derive(Debug)]
 pub struct ChimeEngineHandle {
-    inner: ChimeEngine,
+    inner: Mutex<ChimeEngine>,
 }
 
 pub(crate) fn current_epoch_secs() -> u64 {
@@ -69,9 +73,12 @@ pub(crate) unsafe fn with_engine_mut<T>(
         return fallback;
     }
     ffi_guard(fallback, || {
-        // SAFETY: Caller guarantees `engine` is valid and isolated to `@MainActor`.
-        let eng = unsafe { &mut *engine };
-        f(&mut eng.inner)
+        // SAFETY: Caller guarantees `engine` points to a live `ChimeEngineHandle`.
+        // Only a shared reference is formed before locking the internal `Mutex`, preventing
+        // aliasing `&mut` UB under concurrent FFI threads.
+        let eng = unsafe { &*engine };
+        let mut guard = eng.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&mut guard)
     })
 }
 
@@ -84,9 +91,10 @@ pub(crate) unsafe fn with_engine_ref<T>(
         return fallback;
     }
     ffi_guard(fallback, || {
-        // SAFETY: Caller guarantees `engine` is valid and non-null.
+        // SAFETY: Caller guarantees `engine` points to a live `ChimeEngineHandle`.
         let eng = unsafe { &*engine };
-        f(&eng.inner)
+        let guard = eng.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&guard)
     })
 }
 
@@ -108,7 +116,7 @@ pub(crate) unsafe fn opt_cstr_to_path(ptr: *const c_char) -> Option<PathBuf> {
 pub extern "C" fn chime_engine_new() -> *mut ChimeEngineHandle {
     ffi_guard(std::ptr::null_mut(), || {
         Box::into_raw(Box::new(ChimeEngineHandle {
-            inner: ChimeEngine::new(ChimeConfig::default()),
+            inner: Mutex::new(ChimeEngine::new(ChimeConfig::default())),
         }))
     })
 }
@@ -135,7 +143,9 @@ pub unsafe extern "C" fn chime_engine_new_with_dirs(
         } else {
             ChimeEngine::default()
         };
-        Box::into_raw(Box::new(ChimeEngineHandle { inner }))
+        Box::into_raw(Box::new(ChimeEngineHandle {
+            inner: Mutex::new(inner),
+        }))
     })
 }
 

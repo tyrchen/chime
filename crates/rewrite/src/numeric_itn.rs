@@ -1348,6 +1348,10 @@ fn is_multi_zh_fixed_idiom_or_holiday(chars: &[char], start: usize, end: usize) 
         "十全十美",
         "十拿九稳",
         "十二分",
+        "七零八落",
+        "八九不离十",
+        "十有八九",
+        "三六九等",
     ];
     let win_start = start.saturating_sub(3);
     let win_end = (end + 4).min(chars.len());
