@@ -420,17 +420,35 @@ pub fn contains_sensitive_or_noise_pattern(text: &str) -> bool {
     let lower = t.to_ascii_lowercase();
     for prefix in [
         "sk-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "whsec_",
         "ghp_",
         "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
         "github_pat_",
         "akia",
         "aiza",
         "xoxb-",
         "xoxp-",
+        "xoxa-",
+        "xoxr-",
         "bearer ",
         "-----begin ",
         "http://",
         "https://",
+        "postgres://",
+        "postgresql://",
+        "mysql://",
+        "mongodb://",
+        "mongodb+srv://",
+        "redis://",
+        "rediss://",
+        "amqp://",
         "ssh-rsa",
         "ssh-ed25519",
         "/users/",
@@ -438,6 +456,38 @@ pub fn contains_sensitive_or_noise_pattern(text: &str) -> bool {
         "~/",
     ] {
         if lower.contains(prefix) {
+            return true;
+        }
+    }
+    // Reject AWS temporary access key IDs (`ASIA` + 16 uppercase alphanumeric chars) without
+    // false-positiving on the ordinary proper noun `"Asia"`.
+    if let Some(pos) = t.find("ASIA") {
+        let rest = &t[pos + 4..];
+        if rest.len() >= 16
+            && rest
+                .as_bytes()
+                .iter()
+                .take(16)
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    // Reject JWT bearer tokens (`eyJ<hdr>.<payload>.<sig>`).
+    if let Some(pos) = t.find("eyJ") {
+        let tok = t[pos..].split_whitespace().next().unwrap_or("");
+        let mut parts = tok.split('.');
+        if tok.len() >= 24
+            && let (Some(p1), Some(p2), Some(p3), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            && !p1.is_empty()
+            && !p2.is_empty()
+            && !p3.is_empty()
+            && [p1, p2, p3].iter().all(|p| {
+                p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+            })
+        {
             return true;
         }
     }

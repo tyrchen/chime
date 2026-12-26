@@ -274,7 +274,9 @@ impl ChimeEngine {
     /// # Errors
     ///
     /// Returns [`EngineError::Config`] if saving `config.toml` fails.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn update_config(&mut self, config: ChimeConfig) -> Result<(), EngineError> {
+        let config = config.normalized();
         let tier2_changed = self.config.tier2_enabled != config.tier2_enabled
             || self.config.tier2_model_dir != config.tier2_model_dir
             || (self.config.tier2_margin_threshold - config.tier2_margin_threshold).abs() > 1e-4

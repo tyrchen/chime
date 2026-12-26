@@ -91,6 +91,7 @@ pub fn train_personal_reranker(
 
         for pair in pairs {
             if pair.chosen_surface.trim().is_empty()
+                || pair.weight.is_nan()
                 || contains_sensitive_or_noise_pattern(&pair.chosen_surface)
             {
                 continue;

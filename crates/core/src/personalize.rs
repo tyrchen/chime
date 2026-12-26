@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use chime_lexicon::{
@@ -486,8 +487,10 @@ pub fn install_imepack_dir(
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
     {
+        static NEXT_EXTRACT_ID: AtomicU64 = AtomicU64::new(1);
+        let seq = NEXT_EXTRACT_ID.fetch_add(1, Ordering::Relaxed);
         let tmp_extract =
-            std::env::temp_dir().join(format!("chime_pack_extract_{}", std::process::id()));
+            std::env::temp_dir().join(format!("chime_pack_extract_{}_{}", std::process::id(), seq));
         let _ = std::fs::remove_dir_all(&tmp_extract);
         std::fs::create_dir_all(&tmp_extract)?;
         extract_zip_archive(pack_path, &tmp_extract)?;

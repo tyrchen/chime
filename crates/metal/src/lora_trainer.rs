@@ -386,6 +386,39 @@ pub fn train_bi12l_micro_lora_from_hidden(
             reason: "empty samples or zero dimensions".to_owned(),
         });
     }
+    if !cfg.lr.is_finite()
+        || cfg.lr < 0.0
+        || !cfg.weight_decay.is_finite()
+        || cfg.weight_decay < 0.0
+        || !cfg.max_grad_norm.is_finite()
+        || cfg.max_grad_norm <= 0.0
+    {
+        return Err(MetalError::InvalidArgs {
+            kernel: "train_bi12l_micro_lora",
+            reason: "non-finite or invalid trainer hyperparameters".to_owned(),
+        });
+    }
+    for (idx, s) in samples.iter().enumerate() {
+        if s.hidden.len() != hidden_size
+            || s.pos_embed.len() != hidden_size
+            || s.neg_embeds.is_empty()
+            || s.neg_embeds.iter().any(|n| n.len() != hidden_size)
+        {
+            return Err(MetalError::InvalidArgs {
+                kernel: "train_bi12l_micro_lora",
+                reason: format!("sample {idx} has mismatched embedding dimensions or no negatives"),
+            });
+        }
+        let all_finite = s.hidden.iter().all(|v| v.is_finite())
+            && s.pos_embed.iter().all(|v| v.is_finite())
+            && s.neg_embeds.iter().all(|n| n.iter().all(|v| v.is_finite()));
+        if !all_finite {
+            return Err(MetalError::InvalidArgs {
+                kernel: "train_bi12l_micro_lora",
+                reason: format!("sample {idx} contains non-finite NaN/Inf values"),
+            });
+        }
+    }
     let active_layers = cfg.top_layers.clamp(1, num_hidden_layers);
     let start_layer = num_hidden_layers - active_layers;
     let mut layers: Vec<LayerLoraState> = (start_layer..num_hidden_layers)

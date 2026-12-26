@@ -1339,8 +1339,10 @@ impl MetalBi12lModel {
         let inter = self.weights.config.intermediate_size;
         let q_dim = self.weights.config.num_attention_heads * self.weights.config.head_dim;
         let kv_dim = self.weights.config.num_key_value_heads * self.weights.config.head_dim;
+        let need_unfused_gate_up =
+            need_lora || self.weights.layers.iter().any(|l| l.gate_up_proj.bits != 4);
         let arena = self.arena_mut()?;
-        let gate_up_raw = if need_lora {
+        let gate_up_raw = if need_unfused_gate_up {
             Some(arena.alloc_slot(m * inter * 2 * 2)?)
         } else {
             None
@@ -1591,8 +1593,8 @@ impl MetalBi12lModel {
         let layer_has_gate_up_lora = active_loras
             .iter()
             .any(|&(a_idx, _)| self.loras[a_idx].layers[l_idx].has_gate_or_up());
-        if layer_has_gate_up_lora
-            && let (Some(raw_buf), Some(low_buf)) = (v.gate_up_raw, v.lora_low)
+        if (layer_has_gate_up_lora || layer.gate_up_proj.bits != 4)
+            && let Some(raw_buf) = v.gate_up_raw
         {
             self.encode_quant_matmul(
                 batch,
@@ -1604,24 +1606,26 @@ impl MetalBi12lModel {
                 false,
                 false,
             )?;
-            for &(a_idx, scale) in active_loras {
-                let adapter = &self.loras[a_idx];
-                let ll = &adapter.layers[l_idx];
-                for (pair_opt, col_offset) in [(ll.gate, 0), (ll.up, 1)] {
-                    if let Some(pair) = pair_opt {
-                        self.encode_lora_pair(
-                            batch,
-                            v.normed,
-                            &adapter.arena,
-                            pair,
-                            low_buf,
-                            raw_buf,
-                            m,
-                            scale,
-                            p.inter_u32 * 2,
-                            col_offset,
-                            2,
-                        )?;
+            if layer_has_gate_up_lora && let Some(low_buf) = v.lora_low {
+                for &(a_idx, scale) in active_loras {
+                    let adapter = &self.loras[a_idx];
+                    let ll = &adapter.layers[l_idx];
+                    for (pair_opt, col_offset) in [(ll.gate, 0), (ll.up, 1)] {
+                        if let Some(pair) = pair_opt {
+                            self.encode_lora_pair(
+                                batch,
+                                v.normed,
+                                &adapter.arena,
+                                pair,
+                                low_buf,
+                                raw_buf,
+                                m,
+                                scale,
+                                p.inter_u32 * 2,
+                                col_offset,
+                                2,
+                            )?;
+                        }
                     }
                 }
             }
