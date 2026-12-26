@@ -13,8 +13,8 @@ use crate::{
     loader::{LoadedBi12lWeights, MetalModelConfig, QuantLinear, load_bi12l_weights},
     lora::{MetalLoraAdapter, MetalLoraPair, load_lora_adapter},
     params::{
-        ConcatPairParams, EmbedParams, LoraDownParams, LoraUpAddParams, NormParams,
-        PagedAttnParams, QkRopeParams, QuantParams, SnlmGatherParams, SwiGluParams,
+        ConcatPairParams, EmbedParams, NormParams, PagedAttnParams, QkRopeParams, QuantParams,
+        SnlmGatherParams, SwiGluParams,
     },
 };
 
@@ -1368,7 +1368,7 @@ impl MetalBi12lModel {
         &self,
         batch: &mut CommandBatch,
         input: BufferView<'_>,
-        lora_arena: &MetalBuffer,
+        lora_arena: &tensa_metal::MetalBuffer,
         pair: MetalLoraPair,
         lora_low: BufferView<'_>,
         output: BufferView<'_>,
@@ -1378,33 +1378,19 @@ impl MetalBi12lModel {
         col_offset: u32,
         col_stride: u32,
     ) -> Result<()> {
-        let m_u32 = u32::try_from(m).unwrap_or(0);
-        let ops = self.ctx.infer_ops();
-        ops.lora_down(
+        tensa_qwen3::encode_lora_pair(
+            self.ctx.infer_ops(),
             batch.encoder(),
             input.into_tensa(),
-            pair.a_mat.view(lora_arena)?.into_tensa(),
+            lora_arena,
+            pair,
             lora_low.into_tensa(),
-            LoraDownParams {
-                m: m_u32,
-                r: pair.rank,
-                k: pair.in_dim,
-                scale,
-            },
-        )?;
-        ops.lora_up_add(
-            batch.encoder(),
-            lora_low.into_tensa(),
-            pair.b_mat.view(lora_arena)?.into_tensa(),
             output.into_tensa(),
-            LoraUpAddParams {
-                m: m_u32,
-                n: pair.out_dim,
-                r: pair.rank,
-                out_row_stride,
-                col_offset,
-                col_stride,
-            },
+            m,
+            scale,
+            out_row_stride,
+            col_offset,
+            col_stride,
         )?;
         Ok(())
     }

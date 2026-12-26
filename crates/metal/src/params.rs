@@ -7,16 +7,9 @@
 use std::mem::{align_of, size_of};
 
 pub(crate) use tensa_ops::{
-    AudioInferBiasActParams as BiasActParams, AudioInferConvReorderParams as ConvReorderParams,
-    AudioInferGemmParams as DenseGemmParams, AudioInferIm2ColParams as Im2ColParams,
-    AudioInferNormParams as AudioNormParams, AudioInferPosEmbChunkParams as PosEmbChunkParams,
-    AudioInferWindowedMhaParams as WindowedMhaParams, InferArgmaxParams as ArgmaxParams,
-    InferCausalAttnParams as CausalAttnParams, InferEmbedParams as EmbedParams,
-    InferLoraDownParams as LoraDownParams, InferLoraUpAddParams as LoraUpAddParams,
-    InferNormParams as NormParams, InferPagedAttnParams as PagedAttnParams,
-    InferQkRopeParams as QkRopeParams, InferQuantParams as QuantParams,
-    InferSparseBiasEntry as SparseBiasEntry, InferSparseBiasParams as SparseBiasParams,
-    InferSwiGluParams as SwiGluParams,
+    InferEmbedParams as EmbedParams, InferNormParams as NormParams,
+    InferPagedAttnParams as PagedAttnParams, InferQkRopeParams as QkRopeParams,
+    InferQuantParams as QuantParams, InferSwiGluParams as SwiGluParams,
 };
 
 /// Parameters for `concat_pair_f16` (Chime EAGLE draft pair concatenation).

@@ -1,9 +1,11 @@
 //! Zero-MLX native Apple Metal inference runtime for Chime backed by `tensa`
 //! (`clade:RFC-66`, `clade:DES-509`).
 //!
-//! All `objc2-metal` FFI and generic FP16 quantized / attention / `LoRA` / audio frontend kernels
-//! are delegated to `tensa-core`, `tensa-metal`, and feature-trimmed `tensa-ops` so the entire
-//! `chime-metal` crate enforces `#![forbid(unsafe_code)]`.
+//! All `objc2-metal` FFI, generic FP16 quantized/attention/`LoRA`/audio kernels, and standalone
+//! `Qwen3` + `Qwen3-ASR` inference engines are delegated to `tensa-core`, `tensa-metal`,
+//! feature-trimmed `tensa-ops`, `tensa-qwen3`, and `tensa-qwen3-asr`, so `chime-metal` owns only
+//! Chime-specific BI-12L SNLM beam search, lightweight heads, BPE, on-device Micro-LoRA, and
+//! enforces `#![forbid(unsafe_code)]`.
 #![forbid(unsafe_code)]
 
 pub mod asr;

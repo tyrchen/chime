@@ -1,6 +1,6 @@
 //! Apple Metal device, embedded `tensa-ops` + `chime_custom` libraries, pre-compiled
-//! [`SharedInferOps`] / [`SharedAudioInferOps`] dispatchers, and single-encoder [`CommandBatch`]
-//! recorder backed by `tensa-metal` (`clade:RFC-66`, `clade:DES-509`).
+//! [`SharedInferOps`] dispatcher, and single-encoder [`CommandBatch`] recorder backed by
+//! `tensa-metal` (`clade:RFC-66`, `clade:DES-509`).
 
 use std::{
     fmt,
@@ -12,9 +12,7 @@ use tensa_metal::{
     CommandBatch as TensaBatch, ComputePipeline as TensaPipeline, MetalContext as TensaCtx,
     MetalLibrary as TensaLibrary,
 };
-use tensa_ops::{
-    ActivationDType, SharedAudioInferOps, SharedInferOps, SharedOpsLibrary, TENSA_OPS_METALLIB,
-};
+use tensa_ops::{ActivationDType, SharedInferOps, SharedOpsLibrary, TENSA_OPS_METALLIB};
 
 use crate::{
     buffer::{BufferView, MetalBuffer, ScratchArena, StorageMode},
@@ -37,14 +35,13 @@ impl fmt::Debug for ComputePipeline {
 }
 
 /// Top-level native Metal context backed by [`tensa_metal::MetalContext`], owning pre-compiled
-/// FP16 `tensa-ops` inference & audio dispatchers plus Chime's product-specific custom library
+/// FP16 `tensa-ops` inference dispatchers plus Chime's product-specific custom library
 /// (`snlm_gather_q8`, `concat_pair_f16`).
 pub struct MetalContext {
     inner: Arc<TensaCtx>,
     ops_lib: SharedOpsLibrary,
     custom_lib: TensaLibrary,
     infer_ops: SharedInferOps<TensaCtx>,
-    audio_infer_ops: SharedAudioInferOps<TensaCtx>,
 }
 
 impl fmt::Debug for MetalContext {
@@ -66,9 +63,8 @@ impl MetalContext {
         *AVAILABLE.get_or_init(|| TensaCtx::new().is_ok())
     }
 
-    /// Initializes the Apple Silicon GPU device, loads the trimmed `tensa-ops` (`infer-f16`,
-    /// `infer-audio`) library and Chime's custom library, and pre-compiles all FP16 inference and
-    /// audio-frontend compute pipelines.
+    /// Initializes the Apple Silicon GPU device, loads the trimmed `tensa-ops` (`infer-f16`)
+    /// library and Chime's custom library, and pre-compiles all FP16 inference compute pipelines.
     ///
     /// # Errors
     ///
@@ -78,14 +74,11 @@ impl MetalContext {
         let ops_lib = SharedOpsLibrary::load(Arc::clone(&inner))?;
         let custom_lib = inner.load_tiered_library(&CHIME_CUSTOM_METALLIB)?;
         let infer_ops = SharedInferOps::from_library(ops_lib.library(), ActivationDType::F16)?;
-        let audio_infer_ops =
-            SharedAudioInferOps::from_library(ops_lib.library(), ActivationDType::F16)?;
         Ok(Self {
             inner,
             ops_lib,
             custom_lib,
             infer_ops,
-            audio_infer_ops,
         })
     }
 
@@ -99,12 +92,6 @@ impl MetalContext {
     #[must_use]
     pub(crate) const fn infer_ops(&self) -> &SharedInferOps<TensaCtx> {
         &self.infer_ops
-    }
-
-    /// Pre-compiled generic FP16 audio encoder frontend dispatcher (`tensa-ops`).
-    #[must_use]
-    pub(crate) const fn audio_infer_ops(&self) -> &SharedAudioInferOps<TensaCtx> {
-        &self.audio_infer_ops
     }
 
     /// Returns the Apple GPU device name (e.g., `"Apple M5 Pro"`).
