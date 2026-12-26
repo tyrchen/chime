@@ -13,8 +13,8 @@ use crate::{
     loader::{LoadedBi12lWeights, MetalModelConfig, QuantLinear, load_bi12l_weights},
     lora::{MetalLoraAdapter, MetalLoraPair, load_lora_adapter},
     params::{
-        EmbedParams, LoraDownParams, LoraUpAddParams, NormParams, PagedAttnParams, QkRopeParams,
-        QuantParams, SnlmGatherParams, SwiGluParams,
+        ConcatPairParams, EmbedParams, LoraDownParams, LoraUpAddParams, NormParams,
+        PagedAttnParams, QkRopeParams, QuantParams, SnlmGatherParams, SwiGluParams,
     },
 };
 
@@ -30,97 +30,17 @@ const MAX_GATHER_WIDTH: usize = 512;
 const SCRATCH_ARENA_BYTES: usize = 12 * 1024 * 1024;
 
 #[derive(Debug)]
-struct Pipelines {
-    embed_q8: ComputePipeline,
-    rms_norm: ComputePipeline,
-    qmv_4b: ComputePipeline,
-    qmv_narrow_4b: ComputePipeline,
-    qmv_gate_up_swiglu_4b: ComputePipeline,
-    qmv_8b: ComputePipeline,
-    /// Lazy-compiled zero-spill QMM for `M = 2..=8` (`index = M - 2`).
-    qmm_4b: [Option<ComputePipeline>; 7],
-    qmm_gate_up_4b: [Option<ComputePipeline>; 7],
-    qmm_8b: [Option<ComputePipeline>; 7],
-    qk_rope_scatter: ComputePipeline,
-    paged_attn: ComputePipeline,
+struct CustomPipelines {
     snlm_gather_q8: ComputePipeline,
-    /// Lazy-compiled Stage 2 kernels for Multi-LoRA and EAGLE/SmartPunct heads.
-    swiglu_interleaved: Option<ComputePipeline>,
-    lora_down: Option<ComputePipeline>,
-    lora_up_add: Option<ComputePipeline>,
-    copy_f16: Option<ComputePipeline>,
-    concat_pair_f16: Option<ComputePipeline>,
+    concat_pair_f16: ComputePipeline,
 }
 
-impl Pipelines {
+impl CustomPipelines {
     fn load(ctx: &MetalContext) -> Result<Self> {
         Ok(Self {
-            embed_q8: ctx.pipeline("embed_lookup_q8")?,
-            rms_norm: ctx.pipeline("rms_norm_f16")?,
-            qmv_4b: ctx.pipeline("qmv_affine_4b")?,
-            qmv_narrow_4b: ctx.pipeline("qmv_narrow_4b")?,
-            qmv_gate_up_swiglu_4b: ctx.pipeline("qmv_gate_up_swiglu_4b")?,
-            qmv_8b: ctx.pipeline("qmv_affine_8b")?,
-            qmm_4b: std::array::from_fn(|_| None),
-            qmm_gate_up_4b: std::array::from_fn(|_| None),
-            qmm_8b: std::array::from_fn(|_| None),
-            qk_rope_scatter: ctx.pipeline("qk_norm_rope_scatter_kv")?,
-            paged_attn: ctx.pipeline("paged_gqa_attn")?,
             snlm_gather_q8: ctx.pipeline("snlm_gather_q8")?,
-            swiglu_interleaved: None,
-            lora_down: None,
-            lora_up_add: None,
-            copy_f16: None,
-            concat_pair_f16: None,
+            concat_pair_f16: ctx.pipeline("concat_pair_f16")?,
         })
-    }
-
-    fn ensure_lora_pipes(&mut self, ctx: &MetalContext) -> Result<()> {
-        if self.swiglu_interleaved.is_none() {
-            self.swiglu_interleaved = Some(ctx.pipeline("swiglu_interleaved_f16")?);
-        }
-        if self.lora_down.is_none() {
-            self.lora_down = Some(ctx.pipeline("lora_down_f16")?);
-        }
-        if self.lora_up_add.is_none() {
-            self.lora_up_add = Some(ctx.pipeline("lora_up_add_f16")?);
-        }
-        Ok(())
-    }
-
-    fn ensure_aux_pipes(&mut self, ctx: &MetalContext) -> Result<()> {
-        if self.copy_f16.is_none() {
-            self.copy_f16 = Some(ctx.pipeline("copy_f16")?);
-        }
-        if self.concat_pair_f16.is_none() {
-            self.concat_pair_f16 = Some(ctx.pipeline("concat_pair_f16")?);
-        }
-        Ok(())
-    }
-
-    fn ensure_qmm_4b(&mut self, ctx: &MetalContext, rows: usize) -> Result<()> {
-        if rows < 2 {
-            return Ok(());
-        }
-        let (slot, m_val) = if rows <= 8 { (rows - 2, rows) } else { (6, 8) };
-        if self.qmm_4b[slot].is_none() {
-            self.qmm_4b[slot] = Some(ctx.pipeline(&format!("qmm_m{m_val}_4b"))?);
-        }
-        if self.qmm_gate_up_4b[slot].is_none() {
-            self.qmm_gate_up_4b[slot] = Some(ctx.pipeline(&format!("qmm_gate_up_m{m_val}_4b"))?);
-        }
-        Ok(())
-    }
-
-    fn ensure_qmm_8b(&mut self, ctx: &MetalContext, rows: usize) -> Result<()> {
-        if rows < 2 {
-            return Ok(());
-        }
-        let (slot, m_val) = if rows <= 8 { (rows - 2, rows) } else { (6, 8) };
-        if self.qmm_8b[slot].is_none() {
-            self.qmm_8b[slot] = Some(ctx.pipeline(&format!("qmm_m{m_val}_8b"))?);
-        }
-        Ok(())
     }
 }
 
@@ -157,7 +77,7 @@ impl MetalBeamKv {
 #[derive(Debug)]
 pub struct MetalBi12lModel {
     ctx: MetalContext,
-    pipes: Pipelines,
+    pipes: CustomPipelines,
     weights: LoadedBi12lWeights,
     /// On-demand `Private` scratchpad arena (`12 MiB` when active; dropped to `None` on idle
     /// trim).
@@ -200,7 +120,7 @@ impl MetalBi12lModel {
     /// allocation fails.
     pub fn load_dir(model_dir: &Path) -> Result<Self> {
         let ctx = MetalContext::new()?;
-        let pipes = Pipelines::load(&ctx)?;
+        let pipes = CustomPipelines::load(&ctx)?;
         let weights = load_bi12l_weights(&ctx, model_dir)?;
         let cfg = &weights.config;
 
@@ -900,14 +820,16 @@ impl MetalBi12lModel {
             vocab_size: u32::try_from(cfg.vocab_size).unwrap_or(0),
         };
         let mut batch = self.ctx.begin_batch()?;
-        batch.set_pipeline(&self.pipes.embed_q8)?;
-        batch.set_buffer(0, self.token_ids_buf.view())?;
-        batch.set_buffer(1, self.weights.embed_tokens.w_q.view(wa)?)?;
-        batch.set_buffer(2, self.weights.embed_tokens.scales.view(wa)?)?;
-        batch.set_buffer(3, self.weights.embed_tokens.biases.view(wa)?)?;
-        batch.set_buffer(4, self.hidden_io_buf.view())?;
-        batch.set_bytes(5, &emb_p)?;
-        batch.dispatch_threads((cfg.hidden_size, m, 1), (64.min(cfg.hidden_size), 1, 1))?;
+        self.ctx.infer_ops().embed_lookup_quant(
+            batch.encoder(),
+            self.token_ids_buf.view().into_tensa(),
+            self.weights.embed_tokens.w_q.view(wa)?.into_tensa(),
+            self.weights.embed_tokens.scales.view(wa)?.into_tensa(),
+            self.weights.embed_tokens.biases.view(wa)?.into_tensa(),
+            self.hidden_io_buf.view().into_tensa(),
+            self.weights.embed_tokens.bits,
+            emb_p,
+        )?;
         batch.commit_and_wait()?;
         self.hidden_io_buf.read_vec(m * cfg.hidden_size)
     }
@@ -949,25 +871,20 @@ impl MetalBi12lModel {
         self.seq_lens_buf.write_slice(&seq_lens)?;
         self.slot_tables_buf.write_slice(&slot_tables)?;
 
-        self.pipes.ensure_qmm_4b(&self.ctx, m)?;
-        self.pipes.ensure_aux_pipes(&self.ctx)?;
         self.ensure_working_memory()?;
         self.arena_mut()?.reset();
         let slots = self.reserve_scratch_slots(m, false)?;
         let mut batch = self.ctx.begin_batch()?;
         self.encode_backbone(&mut batch, m, m, &slots, &[])?;
 
-        let copy_pipe =
-            self.pipes.copy_f16.as_ref().ok_or_else(|| {
-                MetalError::Execution("copy_f16 pipeline not initialized".to_owned())
-            })?;
         let count = m * self.weights.config.hidden_size;
         let count_u32 = u32::try_from(count).unwrap_or(0);
-        batch.set_pipeline(copy_pipe)?;
-        batch.set_buffer(0, self.arena_ref()?.view_slot(slots.normed)?)?;
-        batch.set_buffer(1, self.hidden_io_buf.view())?;
-        batch.set_bytes(2, &count_u32)?;
-        batch.dispatch_threads((count, 1, 1), (128.min(count), 1, 1))?;
+        self.ctx.infer_ops().copy(
+            batch.encoder(),
+            self.arena_ref()?.view_slot(slots.normed)?.into_tensa(),
+            self.hidden_io_buf.view().into_tensa(),
+            count_u32,
+        )?;
         batch.commit_and_wait()?;
         self.hidden_io_buf.read_vec(count)
     }
@@ -1053,8 +970,6 @@ impl MetalBi12lModel {
         let max_seq_stride = kv_offset + m;
         self.write_eagle_routing(h_step, tok_ids, kv_offset, max_seq_stride)?;
 
-        self.pipes.ensure_qmm_4b(&self.ctx, m)?;
-        self.pipes.ensure_aux_pipes(&self.ctx)?;
         self.ensure_working_memory()?;
         let slots = self.alloc_eagle_scratch_slots(eagle, m)?;
         let arena = self.arena_ref()?;
@@ -1082,24 +997,23 @@ impl MetalBi12lModel {
             g: self.weights.embed_tokens.group_size,
             vocab_size: u32::try_from(self.weights.config.vocab_size).unwrap_or(0),
         };
-        batch.set_pipeline(&self.pipes.embed_q8)?;
-        batch.set_buffer(0, self.token_ids_buf.view())?;
-        batch.set_buffer(1, self.weights.embed_tokens.w_q.view(wa_base)?)?;
-        batch.set_buffer(2, self.weights.embed_tokens.scales.view(wa_base)?)?;
-        batch.set_buffer(3, self.weights.embed_tokens.biases.view(wa_base)?)?;
-        batch.set_buffer(4, views.tok_emb)?;
-        batch.set_bytes(5, &emb_p)?;
-        batch.dispatch_threads((d, m, 1), (64.min(d), 1, 1))?;
+        self.ctx.infer_ops().embed_lookup_quant(
+            batch.encoder(),
+            self.token_ids_buf.view().into_tensa(),
+            self.weights.embed_tokens.w_q.view(wa_base)?.into_tensa(),
+            self.weights.embed_tokens.scales.view(wa_base)?.into_tensa(),
+            self.weights.embed_tokens.biases.view(wa_base)?.into_tensa(),
+            views.tok_emb.into_tensa(),
+            self.weights.embed_tokens.bits,
+            emb_p,
+        )?;
 
         // 2. Concatenate `[h_step, tok_emb]` -> `[m, 2*D]` and project through `eagle.fc`
-        let concat_pipe = self.pipes.concat_pair_f16.as_ref().ok_or_else(|| {
-            MetalError::Execution("concat_pair_f16 pipeline not initialized".to_owned())
-        })?;
-        let concat_p = SwiGluParams {
+        let concat_p = ConcatPairParams {
             m: m_u32,
             inter: d_u32,
         };
-        batch.set_pipeline(concat_pipe)?;
+        batch.set_pipeline(&self.pipes.concat_pair_f16)?;
         batch.set_buffer(0, self.hidden_io_buf.view())?;
         batch.set_buffer(1, views.tok_emb)?;
         batch.set_buffer(2, views.fused)?;
@@ -1119,7 +1033,7 @@ impl MetalBi12lModel {
 
         // 3. EAGLE Qwen3 layers (1L or 2L)
         for l_idx in 0..eagle.layers.len() {
-            self.encode_eagle_layer(&mut batch, eagle, l_idx, m, max_seq_stride, views)?;
+            self.encode_eagle_layer(&mut batch, eagle, l_idx, m, max_seq_stride, &views)?;
         }
 
         // 4. Final `eagle.out_norm` on the last row -> copy to `hidden_io_buf[0..D]`
@@ -1132,12 +1046,13 @@ impl MetalBi12lModel {
             d: d_u32,
             eps: eagle.rms_norm_eps,
         };
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, last_hidden)?;
-        batch.set_buffer(1, eagle.out_norm.view(wa_e)?)?;
-        batch.set_buffer(2, self.hidden_io_buf.view())?;
-        batch.set_bytes(3, &last_norm_p)?;
-        batch.dispatch_threadgroups((1, 1, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().rms_norm(
+            batch.encoder(),
+            last_hidden.into_tensa(),
+            eagle.out_norm.view(wa_e)?.into_tensa(),
+            self.hidden_io_buf.view().into_tensa(),
+            last_norm_p,
+        )?;
 
         batch.commit_and_wait()?;
         self.hidden_io_buf.read_vec(d)
@@ -1203,7 +1118,7 @@ impl MetalBi12lModel {
         l_idx: usize,
         m: usize,
         max_seq_stride: usize,
-        v: EagleScratchViews<'_>,
+        v: &EagleScratchViews<'_>,
     ) -> Result<()> {
         let layer = &eagle.layers[l_idx];
         let wa_e = &eagle.weight_arena;
@@ -1241,12 +1156,13 @@ impl MetalBi12lModel {
             .kv_pool
             .slice((l_idx * 2 + 1) * eagle.kv_layer_bytes, eagle.kv_layer_bytes)?;
 
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, v.hidden)?;
-        batch.set_buffer(1, layer.input_norm.view(wa_e)?)?;
-        batch.set_buffer(2, v.normed)?;
-        batch.set_bytes(3, &norm_p)?;
-        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().rms_norm(
+            batch.encoder(),
+            v.hidden.into_tensa(),
+            layer.input_norm.view(wa_e)?.into_tensa(),
+            v.normed.into_tensa(),
+            norm_p,
+        )?;
 
         self.encode_quant_matmul(
             batch,
@@ -1259,30 +1175,29 @@ impl MetalBi12lModel {
             false,
         )?;
 
-        batch.set_pipeline(&self.pipes.qk_rope_scatter)?;
-        batch.set_buffer(0, v.qkv)?;
-        batch.set_buffer(1, layer.q_norm.view(wa_e)?)?;
-        batch.set_buffer(2, layer.k_norm.view(wa_e)?)?;
-        batch.set_buffer(3, self.rope_offsets_buf.view())?;
-        batch.set_buffer(4, self.write_slots_buf.view())?;
-        batch.set_buffer(5, v.q_rot)?;
-        batch.set_buffer(6, k_view)?;
-        batch.set_buffer(7, v_view)?;
-        batch.set_bytes(8, &qk_p)?;
-        batch.dispatch_threadgroups(
-            (eagle.num_attention_heads + eagle.num_key_value_heads, m, 1),
-            (eagle.head_dim / 2, 1, 1),
+        self.ctx.infer_ops().qk_norm_rope_scatter_kv(
+            batch.encoder(),
+            v.qkv.into_tensa(),
+            layer.q_norm.view(wa_e)?.into_tensa(),
+            layer.k_norm.view(wa_e)?.into_tensa(),
+            self.rope_offsets_buf.view().into_tensa(),
+            self.write_slots_buf.view().into_tensa(),
+            v.q_rot.into_tensa(),
+            k_view.into_tensa(),
+            v_view.into_tensa(),
+            qk_p,
         )?;
 
-        batch.set_pipeline(&self.pipes.paged_attn)?;
-        batch.set_buffer(0, v.q_rot)?;
-        batch.set_buffer(1, k_view)?;
-        batch.set_buffer(2, v_view)?;
-        batch.set_buffer(3, self.slot_tables_buf.view())?;
-        batch.set_buffer(4, self.seq_lens_buf.view())?;
-        batch.set_buffer(5, v.attn)?;
-        batch.set_bytes(6, &attn_p)?;
-        batch.dispatch_threadgroups((eagle.num_attention_heads, m, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().paged_gqa_attn(
+            batch.encoder(),
+            v.q_rot.into_tensa(),
+            k_view.into_tensa(),
+            v_view.into_tensa(),
+            self.slot_tables_buf.view().into_tensa(),
+            self.seq_lens_buf.view().into_tensa(),
+            v.attn.into_tensa(),
+            attn_p,
+        )?;
 
         self.encode_quant_matmul(batch, v.attn, wa_e, &layer.o_proj, v.hidden, m, true, false)?;
 
@@ -1296,15 +1211,16 @@ impl MetalBi12lModel {
         layer: &crate::loader::MetalQwen3Layer,
         m: usize,
         norm_p: NormParams,
-        v: EagleScratchViews<'_>,
+        v: &EagleScratchViews<'_>,
     ) -> Result<()> {
         let wa_e = &eagle.weight_arena;
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, v.hidden)?;
-        batch.set_buffer(1, layer.post_attn_norm.view(wa_e)?)?;
-        batch.set_buffer(2, v.normed)?;
-        batch.set_bytes(3, &norm_p)?;
-        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().rms_norm(
+            batch.encoder(),
+            v.hidden.into_tensa(),
+            layer.post_attn_norm.view(wa_e)?.into_tensa(),
+            v.normed.into_tensa(),
+            norm_p,
+        )?;
 
         self.encode_quant_matmul(
             batch,
@@ -1347,11 +1263,6 @@ impl MetalBi12lModel {
     ) -> Result<()> {
         let cfg = self.weights.config.clone();
         let active_lora = self.has_active_lora(lora_scales);
-        self.pipes.ensure_qmm_4b(&self.ctx, m)?;
-        self.pipes.ensure_qmm_8b(&self.ctx, 1)?;
-        if active_lora {
-            self.pipes.ensure_lora_pipes(&self.ctx)?;
-        }
         self.ensure_working_memory()?;
         self.arena_mut()?.reset();
         let slots = self.reserve_scratch_slots(m, active_lora)?;
@@ -1393,10 +1304,6 @@ impl MetalBi12lModel {
             MetalError::Weights("native Metal POC requires SNLM model with `snlm_log_z`".to_owned())
         })?;
         let active_lora = self.has_active_lora(lora_scales);
-        self.pipes.ensure_qmm_4b(&self.ctx, m)?;
-        if active_lora {
-            self.pipes.ensure_lora_pipes(&self.ctx)?;
-        }
         self.ensure_working_memory()?;
         self.arena_mut()?.reset();
         let slots = self.reserve_scratch_slots(m, active_lora)?;
@@ -1471,41 +1378,35 @@ impl MetalBi12lModel {
         col_offset: u32,
         col_stride: u32,
     ) -> Result<()> {
-        let down_pipe = self.pipes.lora_down.as_ref().ok_or_else(|| {
-            MetalError::Execution("lora_down pipeline not initialized".to_owned())
-        })?;
-        let up_pipe = self.pipes.lora_up_add.as_ref().ok_or_else(|| {
-            MetalError::Execution("lora_up_add pipeline not initialized".to_owned())
-        })?;
         let m_u32 = u32::try_from(m).unwrap_or(0);
-        let down_p = LoraDownParams {
-            m: m_u32,
-            r: pair.rank,
-            k: pair.in_dim,
-            scale,
-        };
-        batch.set_pipeline(down_pipe)?;
-        batch.set_buffer(0, input)?;
-        batch.set_buffer(1, pair.a_mat.view(lora_arena)?)?;
-        batch.set_buffer(2, lora_low)?;
-        batch.set_bytes(3, &down_p)?;
-        batch.dispatch_threadgroups((pair.rank as usize, m, 1), (32, 1, 1))?;
-
-        let up_p = LoraUpAddParams {
-            m: m_u32,
-            n: pair.out_dim,
-            r: pair.rank,
-            out_row_stride,
-            col_offset,
-            col_stride,
-        };
-        batch.set_pipeline(up_pipe)?;
-        batch.set_buffer(0, lora_low)?;
-        batch.set_buffer(1, pair.b_mat.view(lora_arena)?)?;
-        batch.set_buffer(2, output)?;
-        batch.set_bytes(3, &up_p)?;
-        let n_usize = pair.out_dim as usize;
-        batch.dispatch_threads((n_usize, m, 1), (64.min(n_usize), 1, 1))
+        let ops = self.ctx.infer_ops();
+        ops.lora_down(
+            batch.encoder(),
+            input.into_tensa(),
+            pair.a_mat.view(lora_arena)?.into_tensa(),
+            lora_low.into_tensa(),
+            LoraDownParams {
+                m: m_u32,
+                r: pair.rank,
+                k: pair.in_dim,
+                scale,
+            },
+        )?;
+        ops.lora_up_add(
+            batch.encoder(),
+            lora_low.into_tensa(),
+            pair.b_mat.view(lora_arena)?.into_tensa(),
+            output.into_tensa(),
+            LoraUpAddParams {
+                m: m_u32,
+                n: pair.out_dim,
+                r: pair.rank,
+                out_row_stride,
+                col_offset,
+                col_stride,
+            },
+        )?;
+        Ok(())
     }
 
     fn encode_backbone(
@@ -1547,27 +1448,31 @@ impl MetalBi12lModel {
             g: self.weights.embed_tokens.group_size,
             vocab_size: u32::try_from(cfg.vocab_size).unwrap_or(0),
         };
-        batch.set_pipeline(&self.pipes.embed_q8)?;
-        batch.set_buffer(0, self.token_ids_buf.view())?;
-        batch.set_buffer(1, self.weights.embed_tokens.w_q.view(wa)?)?;
-        batch.set_buffer(2, self.weights.embed_tokens.scales.view(wa)?)?;
-        batch.set_buffer(3, self.weights.embed_tokens.biases.view(wa)?)?;
-        batch.set_buffer(4, views.hidden)?;
-        batch.set_bytes(5, &emb_p)?;
-        batch.dispatch_threads((cfg.hidden_size, m, 1), (64.min(cfg.hidden_size), 1, 1))?;
+        self.ctx.infer_ops().embed_lookup_quant(
+            batch.encoder(),
+            self.token_ids_buf.view().into_tensa(),
+            self.weights.embed_tokens.w_q.view(wa)?.into_tensa(),
+            self.weights.embed_tokens.scales.view(wa)?.into_tensa(),
+            self.weights.embed_tokens.biases.view(wa)?.into_tensa(),
+            views.hidden.into_tensa(),
+            self.weights.embed_tokens.bits,
+            emb_p,
+        )?;
 
         // 2. All 12 Transformer layers inside the same single encoder (7 dispatches/layer)!
         for l_idx in 0..self.weights.layers.len() {
-            self.encode_backbone_layer(batch, l_idx, m, params, views, &active_loras)?;
+            self.encode_backbone_layer(batch, l_idx, m, params, &views, &active_loras)?;
         }
 
         // 3. Final RMSNorm -> `normed`
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, views.hidden)?;
-        batch.set_buffer(1, self.weights.final_norm.view(wa)?)?;
-        batch.set_buffer(2, views.normed)?;
-        batch.set_bytes(3, &params.norm_p)?;
-        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))
+        self.ctx.infer_ops().rms_norm(
+            batch.encoder(),
+            views.hidden.into_tensa(),
+            self.weights.final_norm.view(wa)?.into_tensa(),
+            views.normed.into_tensa(),
+            params.norm_p,
+        )?;
+        Ok(())
     }
 
     fn encode_backbone_layer(
@@ -1576,10 +1481,9 @@ impl MetalBi12lModel {
         l_idx: usize,
         m: usize,
         p: BackboneLayerParams,
-        v: BackboneScratchViews<'_>,
+        v: &BackboneScratchViews<'_>,
         active_loras: &[(usize, f32)],
     ) -> Result<()> {
-        let cfg = &self.weights.config;
         let layer = &self.weights.layers[l_idx];
         let wa = &self.weights.weight_arena;
         let kv_pool = self.kv_pool_ref()?;
@@ -1587,12 +1491,13 @@ impl MetalBi12lModel {
         let v_view = kv_pool.slice((l_idx * 2 + 1) * self.kv_layer_bytes, self.kv_layer_bytes)?;
 
         // 2a. Zero-barrier 1-SG Input RMSNorm -> `normed`
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, v.hidden)?;
-        batch.set_buffer(1, layer.input_norm.view(wa)?)?;
-        batch.set_buffer(2, v.normed)?;
-        batch.set_bytes(3, &p.norm_p)?;
-        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().rms_norm(
+            batch.encoder(),
+            v.hidden.into_tensa(),
+            layer.input_norm.view(wa)?.into_tensa(),
+            v.normed.into_tensa(),
+            p.norm_p,
+        )?;
 
         // 2b. Fused QKV projection -> `qkv` (+ optional Multi-LoRA deltas)
         self.encode_quant_matmul(batch, v.normed, wa, &layer.qkv_proj, v.qkv, m, false, false)?;
@@ -1625,31 +1530,30 @@ impl MetalBi12lModel {
         }
 
         // 2c. Fused QK-Norm + Neox RoPE + in-place KV pool scatter
-        batch.set_pipeline(&self.pipes.qk_rope_scatter)?;
-        batch.set_buffer(0, v.qkv)?;
-        batch.set_buffer(1, layer.q_norm.view(wa)?)?;
-        batch.set_buffer(2, layer.k_norm.view(wa)?)?;
-        batch.set_buffer(3, self.rope_offsets_buf.view())?;
-        batch.set_buffer(4, self.write_slots_buf.view())?;
-        batch.set_buffer(5, v.q_rot)?;
-        batch.set_buffer(6, k_view)?;
-        batch.set_buffer(7, v_view)?;
-        batch.set_bytes(8, &p.qk_p)?;
-        batch.dispatch_threadgroups(
-            (cfg.num_attention_heads + cfg.num_key_value_heads, m, 1),
-            (cfg.head_dim / 2, 1, 1),
+        self.ctx.infer_ops().qk_norm_rope_scatter_kv(
+            batch.encoder(),
+            v.qkv.into_tensa(),
+            layer.q_norm.view(wa)?.into_tensa(),
+            layer.k_norm.view(wa)?.into_tensa(),
+            self.rope_offsets_buf.view().into_tensa(),
+            self.write_slots_buf.view().into_tensa(),
+            v.q_rot.into_tensa(),
+            k_view.into_tensa(),
+            v_view.into_tensa(),
+            p.qk_p,
         )?;
 
         // 2d. Zero-copy Tree-Indexed Paged GQA Attention -> `attn_out`
-        batch.set_pipeline(&self.pipes.paged_attn)?;
-        batch.set_buffer(0, v.q_rot)?;
-        batch.set_buffer(1, k_view)?;
-        batch.set_buffer(2, v_view)?;
-        batch.set_buffer(3, self.slot_tables_buf.view())?;
-        batch.set_buffer(4, self.seq_lens_buf.view())?;
-        batch.set_buffer(5, v.attn)?;
-        batch.set_bytes(6, &p.attn_p)?;
-        batch.dispatch_threadgroups((cfg.num_attention_heads, m, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().paged_gqa_attn(
+            batch.encoder(),
+            v.q_rot.into_tensa(),
+            k_view.into_tensa(),
+            v_view.into_tensa(),
+            self.slot_tables_buf.view().into_tensa(),
+            self.seq_lens_buf.view().into_tensa(),
+            v.attn.into_tensa(),
+            p.attn_p,
+        )?;
 
         // 2e. Output projection fused directly with residual add (`hidden += o_proj(attn)`)!
         self.encode_quant_matmul(batch, v.attn, wa, &layer.o_proj, v.hidden, m, true, false)?;
@@ -1675,12 +1579,13 @@ impl MetalBi12lModel {
         }
 
         // 2f. Zero-barrier 1-SG Post-attention RMSNorm -> `normed`
-        batch.set_pipeline(&self.pipes.rms_norm)?;
-        batch.set_buffer(0, v.hidden)?;
-        batch.set_buffer(1, layer.post_attn_norm.view(wa)?)?;
-        batch.set_buffer(2, v.normed)?;
-        batch.set_bytes(3, &p.norm_p)?;
-        batch.dispatch_threadgroups((m, 1, 1), (32, 1, 1))?;
+        self.ctx.infer_ops().rms_norm(
+            batch.encoder(),
+            v.hidden.into_tensa(),
+            layer.post_attn_norm.view(wa)?.into_tensa(),
+            v.normed.into_tensa(),
+            p.norm_p,
+        )?;
 
         self.encode_backbone_mlp(batch, l_idx, m, p, v, active_loras)
     }
@@ -1691,10 +1596,9 @@ impl MetalBi12lModel {
         l_idx: usize,
         m: usize,
         p: BackboneLayerParams,
-        v: BackboneScratchViews<'_>,
+        v: &BackboneScratchViews<'_>,
         active_loras: &[(usize, f32)],
     ) -> Result<()> {
-        let cfg = &self.weights.config;
         let layer = &self.weights.layers[l_idx];
         let wa = &self.weights.weight_arena;
 
@@ -1735,18 +1639,15 @@ impl MetalBi12lModel {
                     }
                 }
             }
-            let swi_pipe = self.pipes.swiglu_interleaved.as_ref().ok_or_else(|| {
-                MetalError::Execution("swiglu_interleaved pipeline not initialized".to_owned())
-            })?;
-            let swi_p = SwiGluParams {
-                m: p.m_u32,
-                inter: p.inter_u32,
-            };
-            batch.set_pipeline(swi_pipe)?;
-            batch.set_buffer(0, raw_buf)?;
-            batch.set_buffer(1, v.gate_up)?;
-            batch.set_bytes(2, &swi_p)?;
-            batch.dispatch_threads((cfg.intermediate_size, m, 1), (64, 1, 1))?;
+            self.ctx.infer_ops().swiglu_interleaved(
+                batch.encoder(),
+                raw_buf.into_tensa(),
+                v.gate_up.into_tensa(),
+                SwiGluParams {
+                    m: p.m_u32,
+                    inter: p.inter_u32,
+                },
+            )?;
         } else {
             self.encode_quant_matmul(
                 batch,
@@ -1812,60 +1713,22 @@ impl MetalBi12lModel {
             g: weight.group_size,
             add_residual: u32::from(add_residual),
         };
-        let wa = weight_arena;
-        let out_n = weight.out_dim as usize;
-        if rows == 1 {
-            let (pipe, nr) = match (weight.bits, fused_swiglu) {
-                (4, true) => (&self.pipes.qmv_gate_up_swiglu_4b, 4usize),
-                (4, false) if out_n <= 1024 => (&self.pipes.qmv_narrow_4b, 2usize),
-                (4, false) => (&self.pipes.qmv_4b, 4usize),
-                (8, false) => (&self.pipes.qmv_8b, 4usize),
-                (other, _) => {
-                    return Err(MetalError::InvalidArgs {
-                        kernel: "encode_quant_matmul",
-                        reason: format!("unsupported bits={other}, fused_swiglu={fused_swiglu}"),
-                    });
-                }
-            };
-            let n_sgs = out_n.div_ceil(nr);
-            batch.set_pipeline(pipe)?;
-            batch.set_buffer(0, input)?;
-            batch.set_buffer(1, weight.w_q.view(wa)?)?;
-            batch.set_buffer(2, weight.scales.view(wa)?)?;
-            batch.set_buffer(3, weight.biases.view(wa)?)?;
-            batch.set_buffer(4, output)?;
-            batch.set_bytes(5, &params)?;
-            batch.dispatch_threads((32, n_sgs, 1), (32, 4.min(n_sgs), 1))?;
-        } else {
-            // Exact compile-time specialized kernel for `rows in 2..=8`; tile in blocks of 8 for
-            // larger `rows > 8` (`M_FIXED = 8`). All QMM kernels use `NR = 2` for full occupancy.
-            let (slot, m_tile_size) = if rows <= 8 { (rows - 2, rows) } else { (6, 8) };
-            let nr = 2usize;
-            let pipe = match (weight.bits, fused_swiglu) {
-                (4, true) => self.pipes.qmm_gate_up_4b[slot].as_ref(),
-                (4, false) => self.pipes.qmm_4b[slot].as_ref(),
-                (8, false) => self.pipes.qmm_8b[slot].as_ref(),
-                (other, _) => {
-                    return Err(MetalError::InvalidArgs {
-                        kernel: "encode_quant_matmul",
-                        reason: format!("unsupported bits={other}, fused_swiglu={fused_swiglu}"),
-                    });
-                }
+        let ops = self.ctx.infer_ops();
+        let x = input.into_tensa();
+        let wq = weight.w_q.view(weight_arena)?.into_tensa();
+        let sc = weight.scales.view(weight_arena)?.into_tensa();
+        let bi = weight.biases.view(weight_arena)?.into_tensa();
+        let y = output.into_tensa();
+        if fused_swiglu {
+            ops.gate_up_swiglu_affine(batch.encoder(), x, wq, sc, bi, y, weight.bits, params)?;
+        } else if rows == 1 {
+            if weight.bits == 4 && weight.out_dim <= 1024 {
+                ops.qmv_narrow_4b(batch.encoder(), x, wq, sc, bi, y, params)?;
+            } else {
+                ops.qmv_affine(batch.encoder(), x, wq, sc, bi, y, weight.bits, params)?;
             }
-            .ok_or_else(|| MetalError::InvalidArgs {
-                kernel: "encode_quant_matmul",
-                reason: format!("QMM pipeline slot={slot} was not prepared"),
-            })?;
-            let n_sgs = out_n.div_ceil(nr);
-            let m_tiles = rows.div_ceil(m_tile_size);
-            batch.set_pipeline(pipe)?;
-            batch.set_buffer(0, input)?;
-            batch.set_buffer(1, weight.w_q.view(wa)?)?;
-            batch.set_buffer(2, weight.scales.view(wa)?)?;
-            batch.set_buffer(3, weight.biases.view(wa)?)?;
-            batch.set_buffer(4, output)?;
-            batch.set_bytes(5, &params)?;
-            batch.dispatch_threads((32, n_sgs, m_tiles), (32, 4.min(n_sgs), 1))?;
+        } else {
+            ops.qmm_fixed_m(batch.encoder(), x, wq, sc, bi, y, weight.bits, params)?;
         }
         Ok(())
     }

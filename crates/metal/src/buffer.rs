@@ -1,15 +1,16 @@
-//! Managed Metal GPU buffers (`StorageModeShared` / `StorageModePrivate`), bounds-checked
-//! [`BufferView`] slices, and static [`ScratchArena`] bump allocator (`clade:RFC-66`).
+//! Managed Metal GPU buffers (`Shared` / `Private`), bounds-checked [`BufferView`] slices, and
+//! static [`ScratchArena`] bump allocator backed by `tensa-metal` (`clade:RFC-66`,
+//! `clade:DES-509`).
 
-use std::{fmt, marker::PhantomData};
+use std::fmt;
 
-use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
+use tensa_core::{Backend, DeviceBuffer, DeviceView, Placement};
+use tensa_metal::{BufferView as TensaView, MetalBuffer as TensaBuffer, MetalContext as TensaCtx};
 
 use crate::error::{MetalError, Result};
 
 /// Hardware alignment for Metal buffer sub-allocations (`256` bytes on Apple Silicon).
-pub const ARENA_ALIGN: usize = 256;
+pub const ARENA_ALIGN: usize = tensa_core::ARENA_ALIGN;
 
 /// Storage placement for a [`MetalBuffer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,59 +22,45 @@ pub enum StorageMode {
 }
 
 impl StorageMode {
-    const fn to_mtl_options(self) -> MTLResourceOptions {
+    const fn to_placement(self) -> Placement {
         match self {
-            Self::Shared => MTLResourceOptions::StorageModeShared,
-            Self::Private => MTLResourceOptions::StorageModePrivate,
+            Self::Shared => Placement::Host,
+            Self::Private => Placement::Device,
         }
     }
 }
 
-/// Owned Metal GPU memory buffer.
+/// Owned Metal GPU memory buffer backed by [`tensa_metal::MetalBuffer`].
 pub struct MetalBuffer {
-    raw: Retained<ProtocolObject<dyn MTLBuffer>>,
-    len_bytes: usize,
+    inner: TensaBuffer,
     mode: StorageMode,
 }
 
 impl fmt::Debug for MetalBuffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalBuffer")
-            .field("len_bytes", &self.len_bytes)
+            .field("len_bytes", &self.inner.len_bytes())
             .field("mode", &self.mode)
             .finish_non_exhaustive()
     }
 }
 
-// SAFETY: `MTLBuffer` on Apple Silicon is thread-safe for GPU reads; mutable host access requires
-// `&mut self` after GPU completion barriers.
-#[allow(unsafe_code)]
-unsafe impl Send for MetalBuffer {}
-#[allow(unsafe_code)]
-unsafe impl Sync for MetalBuffer {}
-
 impl MetalBuffer {
+    /// Wraps an already-allocated [`tensa_metal::MetalBuffer`].
+    #[must_use]
+    pub(crate) const fn from_tensa(inner: TensaBuffer, mode: StorageMode) -> Self {
+        Self { inner, mode }
+    }
+
     /// Allocates a GPU buffer of at least `len_bytes` bytes.
     ///
     /// # Errors
     ///
     /// Returns [`MetalError::Allocation`] if Metal refuses the allocation.
-    pub fn alloc(
-        device: &ProtocolObject<dyn MTLDevice>,
-        len_bytes: usize,
-        mode: StorageMode,
-    ) -> Result<Self> {
+    pub(crate) fn alloc(dev: &TensaCtx, len_bytes: usize, mode: StorageMode) -> Result<Self> {
         let alloc_len = len_bytes.max(16);
-        let raw = device
-            .newBufferWithLength_options(alloc_len, mode.to_mtl_options())
-            .ok_or_else(|| {
-                MetalError::Allocation(format!("failed to allocate {alloc_len} bytes ({mode:?})"))
-            })?;
-        Ok(Self {
-            raw,
-            len_bytes: alloc_len,
-            mode,
-        })
+        let inner = dev.alloc_buffer(alloc_len, mode.to_placement())?;
+        Ok(Self { inner, mode })
     }
 
     /// Allocates a [`StorageMode::Shared`] buffer initialized from `bytes`.
@@ -81,8 +68,8 @@ impl MetalBuffer {
     /// # Errors
     ///
     /// Returns [`MetalError::Allocation`] if Metal refuses the allocation.
-    pub fn from_bytes(device: &ProtocolObject<dyn MTLDevice>, bytes: &[u8]) -> Result<Self> {
-        let mut buf = Self::alloc(device, bytes.len(), StorageMode::Shared)?;
+    pub(crate) fn from_bytes(dev: &TensaCtx, bytes: &[u8]) -> Result<Self> {
+        let mut buf = Self::alloc(dev, bytes.len(), StorageMode::Shared)?;
         if !bytes.is_empty() {
             buf.write_bytes(0, bytes)?;
         }
@@ -101,28 +88,25 @@ impl MetalBuffer {
                 reason: "cannot write host bytes to StorageModePrivate buffer".to_owned(),
             });
         }
-        if offset
-            .checked_add(bytes.len())
-            .is_none_or(|end| end > self.len_bytes)
-        {
+        let cap = self.inner.len_bytes();
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            return Err(MetalError::InvalidArgs {
+                kernel: "MetalBuffer::write_bytes",
+                reason: format!("write offset {offset} + {} overflows", bytes.len()),
+            });
+        };
+        if end > cap {
             return Err(MetalError::InvalidArgs {
                 kernel: "MetalBuffer::write_bytes",
                 reason: format!(
-                    "write [{offset}..+{len}] exceeds buffer size {}",
-                    self.len_bytes,
+                    "write [{offset}..+{len}] exceeds buffer size {cap}",
                     len = bytes.len()
                 ),
             });
         }
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let ptr = self.raw.contents().as_ptr().cast::<u8>();
-        // SAFETY: `self.mode == Shared`, `offset + bytes.len() <= self.len_bytes`, and `&mut self`
-        // guarantees exclusive host access.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(offset), bytes.len());
+        if !bytes.is_empty() {
+            let dst = self.inner.as_mut_bytes()?;
+            dst[offset..end].copy_from_slice(bytes);
         }
         Ok(())
     }
@@ -133,25 +117,13 @@ impl MetalBuffer {
     ///
     /// Returns [`MetalError::InvalidArgs`] if the buffer is private or too small.
     pub fn write_slice<T: Copy>(&mut self, data: &[T]) -> Result<()> {
-        let nbytes = std::mem::size_of_val(data);
-        if self.mode != StorageMode::Shared || nbytes > self.len_bytes {
+        if self.mode != StorageMode::Shared {
             return Err(MetalError::InvalidArgs {
                 kernel: "MetalBuffer::write_slice",
-                reason: format!(
-                    "write_slice {}B failed (mode={:?}, cap={})",
-                    nbytes, self.mode, self.len_bytes
-                ),
+                reason: "cannot write host slice to StorageModePrivate buffer".to_owned(),
             });
         }
-        if nbytes == 0 {
-            return Ok(());
-        }
-        let ptr = self.raw.contents().as_ptr().cast::<u8>();
-        // SAFETY: `T: Copy`, `nbytes <= self.len_bytes`, exclusive `&mut self`.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), ptr, nbytes);
-        }
+        self.inner.write_slice(data)?;
         Ok(())
     }
 
@@ -168,41 +140,34 @@ impl MetalBuffer {
                     kernel: "MetalBuffer::read_vec",
                     reason: "byte length overflow".to_owned(),
                 })?;
-        if self.mode != StorageMode::Shared || nbytes > self.len_bytes {
+        if self.mode != StorageMode::Shared || nbytes > self.inner.len_bytes() {
             return Err(MetalError::InvalidArgs {
                 kernel: "MetalBuffer::read_vec",
                 reason: format!(
                     "read_vec {}B failed (mode={:?}, cap={})",
-                    nbytes, self.mode, self.len_bytes
+                    nbytes,
+                    self.mode,
+                    self.inner.len_bytes()
                 ),
             });
         }
-        let mut out = vec![T::default(); count];
-        if nbytes > 0 {
-            let src = self.raw.contents().as_ptr().cast::<u8>();
-            // SAFETY: Caller invokes after GPU completion barrier; `nbytes <= self.len_bytes`.
-            #[allow(unsafe_code)]
-            unsafe {
-                std::ptr::copy_nonoverlapping(src, out.as_mut_ptr().cast::<u8>(), nbytes);
-            }
+        if count == 0 {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        Ok(self.inner.slice_owned(0, nbytes)?.to_vec::<T>()?)
     }
 
     /// Total allocated bytes.
     #[must_use]
-    pub const fn len_bytes(&self) -> usize {
-        self.len_bytes
+    pub fn len_bytes(&self) -> usize {
+        self.inner.len_bytes()
     }
 
     /// Borrows the full buffer as a [`BufferView`].
     #[must_use]
     pub fn view(&self) -> BufferView<'_> {
         BufferView {
-            raw: &self.raw,
-            offset: 0,
-            len_bytes: self.len_bytes,
-            _marker: PhantomData,
+            inner: self.inner.view(),
         }
     }
 
@@ -212,62 +177,45 @@ impl MetalBuffer {
     ///
     /// Returns [`MetalError::InvalidArgs`] if out of bounds.
     pub fn slice(&self, offset: usize, len_bytes: usize) -> Result<BufferView<'_>> {
-        if offset
-            .checked_add(len_bytes)
-            .is_none_or(|end| end > self.len_bytes)
-        {
-            return Err(MetalError::InvalidArgs {
-                kernel: "MetalBuffer::slice",
-                reason: format!(
-                    "slice [{offset}..+{len_bytes}] exceeds capacity {}",
-                    self.len_bytes
-                ),
-            });
-        }
         Ok(BufferView {
-            raw: &self.raw,
-            offset,
-            len_bytes,
-            _marker: PhantomData,
+            inner: self.inner.slice(offset, len_bytes)?,
         })
     }
 }
 
-/// Zero-allocation borrowed slice into an `MTLBuffer`.
+/// Zero-allocation borrowed slice into a [`MetalBuffer`].
 #[derive(Clone, Copy)]
 pub struct BufferView<'a> {
-    raw: &'a ProtocolObject<dyn MTLBuffer>,
-    offset: usize,
-    len_bytes: usize,
-    _marker: PhantomData<&'a ()>,
+    inner: TensaView<'a>,
 }
 
 impl fmt::Debug for BufferView<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BufferView")
-            .field("offset", &self.offset)
-            .field("len_bytes", &self.len_bytes)
+            .field("offset", &self.offset())
+            .field("len_bytes", &self.len_bytes())
             .finish_non_exhaustive()
     }
 }
 
 impl<'a> BufferView<'a> {
-    /// Raw Objective-C `MTLBuffer` reference.
+    /// Converts this view into its underlying [`tensa_metal::BufferView`].
     #[must_use]
-    pub const fn raw(&self) -> &'a ProtocolObject<dyn MTLBuffer> {
-        self.raw
+    #[inline]
+    pub(crate) const fn into_tensa(self) -> TensaView<'a> {
+        self.inner
     }
 
-    /// Byte offset inside `raw`.
+    /// Byte offset inside the underlying Metal buffer.
     #[must_use]
     pub const fn offset(&self) -> usize {
-        self.offset
+        self.inner.offset()
     }
 
     /// View byte length.
     #[must_use]
-    pub const fn len_bytes(&self) -> usize {
-        self.len_bytes
+    pub fn len_bytes(&self) -> usize {
+        self.inner.len_bytes()
     }
 }
 
@@ -284,9 +232,9 @@ impl ScratchArena {
     /// # Errors
     ///
     /// Returns [`MetalError::Allocation`] if Metal fails to allocate the backing buffer.
-    pub fn new(device: &ProtocolObject<dyn MTLDevice>, capacity_bytes: usize) -> Result<Self> {
+    pub(crate) fn new(dev: &TensaCtx, capacity_bytes: usize) -> Result<Self> {
         Ok(Self {
-            buf: MetalBuffer::alloc(device, capacity_bytes, StorageMode::Private)?,
+            buf: MetalBuffer::alloc(dev, capacity_bytes, StorageMode::Private)?,
             cursor: 0,
         })
     }
@@ -334,7 +282,7 @@ impl ScratchArena {
 
     /// Total capacity in bytes.
     #[must_use]
-    pub const fn capacity_bytes(&self) -> usize {
+    pub fn capacity_bytes(&self) -> usize {
         self.buf.len_bytes()
     }
 }
@@ -360,7 +308,6 @@ mod tests {
         buf.write_slice(&ints).expect("write_slice");
         assert_eq!(buf.read_vec::<u32>(4).expect("read_vec u32"), ints);
 
-        // Bounds and checked_add overflow rejection
         assert!(buf.write_bytes(buf.len_bytes(), &[1]).is_err());
         assert!(buf.write_bytes(usize::MAX, &[1]).is_err());
         assert!(buf.slice(buf.len_bytes() - 4, 8).is_err());
@@ -412,11 +359,9 @@ mod tests {
         assert_eq!(v1.offset(), ARENA_ALIGN);
         assert_eq!(v1.len_bytes(), 17);
 
-        // Next aligned offset is 768; requesting 300 bytes exceeds 1024 capacity.
         assert!(arena.alloc_slot(300).is_err());
         assert!(arena.alloc_slot(usize::MAX).is_err());
 
-        // Reset reclaims the entire arena in O(1).
         arena.reset();
         let s_after = arena.alloc_slot(1024).expect("full capacity after reset");
         assert_eq!(s_after, (0, 1024));

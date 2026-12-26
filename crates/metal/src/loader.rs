@@ -1,26 +1,20 @@
-//! Zero-MLX single-buffer safetensors loader for Chime Qwen3 models (`clade:RFC-66`,
-//! `clade:RFC-67`).
+//! Zero-MLX single-buffer safetensors loader for Chime Qwen3 models backed by
+//! [`tensa_core::SafetensorsRepo`] and [`tensa_core::UnifiedArenaBuilder`] (`clade:RFC-66`,
+//! `clade:RFC-67`, `clade:DES-509`).
 //!
 //! Packs ALL model tensors (including row-fused `qkv_proj` and interleaved `gate_up_proj`) into
-//! ONE single 256-byte-aligned `MetalBuffer` (`weight_arena`), eliminating per-command-buffer
-//! `IOAccelerator` wire/unwire churn while remaining 100% Apple Silicon M1–M5 / macOS 14.0+
-//! compatible.
-//!
-//! Supports both single-file (`model.safetensors` / explicit filename) and sharded
-//! (`model.safetensors.index.json`) bundles, 4-bit / 8-bit group quantization, tied or untied
-//! `lm_head`, and lossless load-time `BF16 -> FP16` conversion (audited at 0 overflows / 0
-//! underflows across all Chime Qwen3 bundles) so M1–M5 execute identical FP16 Metal 3.1 kernels
-//! with 0% runtime overhead.
+//! ONE single 256-byte-aligned `MetalBuffer` (`weight_arena`) via direct `pread` with zero
+//! `memmap2` virtual memory bloat and zero `unsafe` code.
 
 use std::{collections::HashMap, fs, path::Path};
 
 use half::{bf16, f16};
-use memmap2::Mmap;
-use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+use safetensors::{Dtype, SafeTensors};
 use serde::Deserialize;
+use tensa_core::{ArenaWeightSpan, SafetensorsRepo, UnifiedArenaBuilder};
 
 use crate::{
-    buffer::{ARENA_ALIGN, BufferView, MetalBuffer, StorageMode},
+    buffer::{BufferView, MetalBuffer, StorageMode},
     context::MetalContext,
     error::{MetalError, Result},
 };
@@ -142,6 +136,15 @@ pub struct WeightSpan {
     pub len: usize,
 }
 
+impl From<ArenaWeightSpan> for WeightSpan {
+    fn from(span: ArenaWeightSpan) -> Self {
+        Self {
+            offset: span.offset,
+            len: span.len_bytes,
+        }
+    }
+}
+
 impl WeightSpan {
     /// Borrows this span from `arena` as a [`BufferView`].
     ///
@@ -167,9 +170,9 @@ pub struct QuantLinear {
     pub out_dim: u32,
     /// Input dimension `K`.
     pub in_dim: u32,
-    /// Quantization bits (`4` or `8`).
+    /// Quantization bits (`3`, `4`, `6`, or `8`).
     pub bits: u32,
-    /// Quantization group size (`64` or `128`).
+    /// Quantization group size (`32`, `64`, or `128`).
     pub group_size: u32,
 }
 
@@ -230,101 +233,88 @@ impl LoadedBi12lWeights {
 /// Alias emphasizing reuse across BI-12L, `BidirEditTagger`, `Qwen3-1.7B/4B` rewrite, and Tier-2.
 pub type LoadedQwen3Weights = LoadedBi12lWeights;
 
-enum ArenaChunk<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
+/// Thin facade over [`tensa_core::UnifiedArenaBuilder`] returning Chime [`WeightSpan`]s and
+/// [`MetalBuffer`]s.
+pub(crate) struct ArenaBuilder {
+    inner: UnifiedArenaBuilder,
 }
 
-impl ArenaChunk<'_> {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(s) => s,
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-pub(crate) struct ArenaBuilder<'a> {
-    chunks: Vec<(usize, Vec<ArenaChunk<'a>>)>,
-    cursor: usize,
-}
-
-impl<'a> ArenaBuilder<'a> {
+impl ArenaBuilder {
     pub(crate) const fn new() -> Self {
         Self {
-            chunks: Vec::new(),
-            cursor: 0,
+            inner: UnifiedArenaBuilder::new(),
         }
     }
 
-    fn push_chunks(&mut self, chunks: Vec<ArenaChunk<'a>>) -> WeightSpan {
-        let offset = (self.cursor + (ARENA_ALIGN - 1)) & !(ARENA_ALIGN - 1);
-        let len: usize = chunks.iter().map(|c| c.as_slice().len()).sum();
-        self.chunks.push((offset, chunks));
-        self.cursor = offset + len.max(16);
-        WeightSpan { offset, len }
+    pub(crate) fn push_owned_bytes(&mut self, bytes: Vec<u8>) -> Result<WeightSpan> {
+        Ok(self.inner.push_owned_bytes(bytes)?.into())
     }
 
-    pub(crate) fn push_slices_borrowed(&mut self, slices: Vec<&'a [u8]>) -> WeightSpan {
-        let chunks = slices.into_iter().map(ArenaChunk::Borrowed).collect();
-        self.push_chunks(chunks)
+    pub(crate) fn push_raw_tensors(
+        &mut self,
+        repo: &SafetensorsRepo,
+        names: &[&str],
+    ) -> Result<WeightSpan> {
+        Ok(self.inner.push_raw_tensors(repo, names)?.into())
     }
 
-    pub(crate) fn build(self, ctx: &MetalContext) -> Result<(MetalBuffer, usize)> {
-        let mut buf = ctx.alloc_buffer(self.cursor.max(16), StorageMode::Shared)?;
-        for (offset, chunks) in self.chunks {
-            let mut pos = offset;
-            for c in chunks {
-                let s = c.as_slice();
-                buf.write_bytes(pos, s)?;
-                pos += s.len();
-            }
-        }
-        Ok((buf, self.cursor))
+    pub(crate) fn push_tensors_as_f16(
+        &mut self,
+        repo: &SafetensorsRepo,
+        names: &[&str],
+    ) -> Result<WeightSpan> {
+        Ok(self.inner.push_tensors_as_f16(repo, names)?.into())
     }
-}
 
-/// Abstraction over a single `.safetensors` file or a sharded `model.safetensors.index.json` set.
-pub(crate) trait TensorSource {
-    fn tensor_view(&self, name: &str) -> Option<TensorView<'_>>;
-}
-
-impl TensorSource for SafeTensors<'_> {
-    fn tensor_view(&self, name: &str) -> Option<TensorView<'_>> {
-        self.tensor(name).ok()
+    pub(crate) fn build(
+        self,
+        ctx: &MetalContext,
+        repo: Option<&SafetensorsRepo>,
+    ) -> Result<(MetalBuffer, usize)> {
+        let (buf, total) = self.inner.build(ctx.tensa_device(), repo)?;
+        Ok((MetalBuffer::from_tensa(buf, StorageMode::Shared), total))
     }
 }
 
-struct ShardedSafetensors<'a> {
-    shards: Vec<SafeTensors<'a>>,
-    index: HashMap<String, usize>,
-}
-
-impl TensorSource for ShardedSafetensors<'_> {
-    fn tensor_view(&self, name: &str) -> Option<TensorView<'_>> {
-        let &shard_idx = self.index.get(name)?;
-        self.shards.get(shard_idx)?.tensor(name).ok()
+/// Decodes raw bytes of an `F32`, `F16`, or `BF16` tensor into `Vec<f32>`.
+fn decode_float_bytes_f32(name: &str, dtype: Dtype, data: &[u8]) -> Result<Vec<f32>> {
+    match dtype {
+        Dtype::F32 => Ok(data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect()),
+        Dtype::F16 => Ok(data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f16::from_le_bytes(b).to_f32())
+            .collect()),
+        Dtype::BF16 => Ok(data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16::from_le_bytes(b).to_f32())
+            .collect()),
+        other => Err(MetalError::Weights(format!(
+            "tensor `{name}` expected float dtype, got {other:?}"
+        ))),
     }
 }
 
-/// Converts a `F16`, `BF16`, or `F32` tensor into an FP16 [`ArenaChunk`] (zero-copy for native
-/// `F16`, lossless validated conversion for `BF16` / `F32`).
-fn view_to_f16_chunk<'a>(
-    name: &str,
-    view: &TensorView<'a>,
-) -> Result<(Vec<usize>, ArenaChunk<'a>)> {
-    let shape = view.shape().to_vec();
-    let chunk = match view.dtype() {
-        Dtype::F16 => ArenaChunk::Borrowed(view.data()),
+/// Converts raw bytes of an `F16`, `BF16`, or `F32` tensor into validated FP16 bytes.
+pub(crate) fn convert_bytes_to_f16(name: &str, dtype: Dtype, data: &[u8]) -> Result<Vec<u8>> {
+    match dtype {
+        Dtype::F16 => Ok(data.to_vec()),
         Dtype::BF16 => {
-            let src = view.data();
-            let mut out = vec![0u8; src.len()];
+            let mut out = vec![0u8; data.len()];
             let mut has_non_finite = false;
             for (dst_pair, &src_pair) in out
                 .as_chunks_mut::<2>()
                 .0
                 .iter_mut()
-                .zip(src.as_chunks::<2>().0)
+                .zip(data.as_chunks::<2>().0)
             {
                 let v = f32::from_bits(u32::from(u16::from_le_bytes(src_pair)) << 16);
                 let h_bits = f16::from_f32(v).to_bits();
@@ -336,12 +326,11 @@ fn view_to_f16_chunk<'a>(
                     "BF16->FP16 overflow/NaN on tensor `{name}`"
                 )));
             }
-            ArenaChunk::Owned(out)
+            Ok(out)
         }
         Dtype::F32 => {
-            let src = view.data();
-            let mut out = Vec::with_capacity(src.len() / 2);
-            for &quad in src.as_chunks::<4>().0 {
+            let mut out = Vec::with_capacity(data.len() / 2);
+            for &quad in data.as_chunks::<4>().0 {
                 let v = f32::from_le_bytes(quad);
                 let h = f16::from_f32(v);
                 if !h.is_finite() {
@@ -351,15 +340,12 @@ fn view_to_f16_chunk<'a>(
                 }
                 out.extend_from_slice(&h.to_le_bytes());
             }
-            ArenaChunk::Owned(out)
+            Ok(out)
         }
-        other => {
-            return Err(MetalError::Weights(format!(
-                "tensor `{name}` expected float dtype (F16/BF16/F32), got {other:?}"
-            )));
-        }
-    };
-    Ok((shape, chunk))
+        other => Err(MetalError::Weights(format!(
+            "tensor `{name}` expected float dtype (F16/BF16/F32), got {other:?}"
+        ))),
+    }
 }
 
 /// Decodes a `F32`, `F16`, or `BF16` tensor from `st` into a host `Vec<f32>` along with its shape.
@@ -372,78 +358,56 @@ pub fn load_tensor_f32(st: &SafeTensors<'_>, name: &str) -> Result<(Vec<usize>, 
         .tensor(name)
         .map_err(|_| MetalError::Weights(format!("missing tensor `{name}`")))?;
     let shape = view.shape().to_vec();
-    let data = view.data();
-    let values = match view.dtype() {
-        Dtype::F32 => data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| f32::from_le_bytes(b))
-            .collect(),
-        Dtype::F16 => data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| f16::from_le_bytes(b).to_f32())
-            .collect(),
-        Dtype::BF16 => data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_le_bytes(b).to_f32())
-            .collect(),
-        other => {
-            return Err(MetalError::Weights(format!(
-                "tensor `{name}` expected float dtype, got {other:?}"
-            )));
-        }
-    };
+    let values = decode_float_bytes_f32(name, view.dtype(), view.data())?;
     Ok((shape, values))
 }
 
-fn require_u32_tensor<'a, S: TensorSource>(
-    src: &'a S,
-    name: &str,
-) -> Result<(Vec<usize>, &'a [u8])> {
-    let view = src
-        .tensor_view(name)
+fn require_u32_meta<'a>(repo: &'a SafetensorsRepo, name: &str) -> Result<&'a [usize]> {
+    let meta = repo
+        .meta(name)
         .ok_or_else(|| MetalError::Weights(format!("missing tensor `{name}`")))?;
-    if view.dtype() != Dtype::U32 {
+    if meta.dtype != Dtype::U32 {
         return Err(MetalError::Weights(format!(
             "tensor `{name}` expected dtype U32, got {:?}",
-            view.dtype()
+            meta.dtype
         )));
     }
-    Ok((view.shape().to_vec(), view.data()))
+    Ok(&meta.shape)
 }
 
-fn require_float_as_f16<'a, S: TensorSource>(
-    src: &'a S,
-    name: &str,
-) -> Result<(Vec<usize>, ArenaChunk<'a>)> {
-    let view = src
-        .tensor_view(name)
+fn require_float_meta<'a>(repo: &'a SafetensorsRepo, name: &str) -> Result<&'a [usize]> {
+    let meta = repo
+        .meta(name)
         .ok_or_else(|| MetalError::Weights(format!("missing tensor `{name}`")))?;
-    view_to_f16_chunk(name, &view)
+    if !matches!(meta.dtype, Dtype::F16 | Dtype::BF16 | Dtype::F32) {
+        return Err(MetalError::Weights(format!(
+            "tensor `{name}` expected float dtype (F16/BF16/F32), got {:?}",
+            meta.dtype
+        )));
+    }
+    Ok(&meta.shape)
 }
 
-pub(crate) fn plan_quant_linear<'a, S: TensorSource>(
-    builder: &mut ArenaBuilder<'a>,
-    src: &'a S,
+pub(crate) fn plan_quant_linear(
+    builder: &mut ArenaBuilder,
+    repo: &SafetensorsRepo,
     prefixes: &[String],
     bits: u32,
     group_size: u32,
 ) -> Result<QuantLinear> {
-    let mut w_chunks = Vec::with_capacity(prefixes.len());
-    let mut s_chunks = Vec::with_capacity(prefixes.len());
-    let mut b_chunks = Vec::with_capacity(prefixes.len());
+    let mut w_names = Vec::with_capacity(prefixes.len());
+    let mut s_names = Vec::with_capacity(prefixes.len());
+    let mut b_names = Vec::with_capacity(prefixes.len());
     let mut total_out = 0usize;
     let mut common_in_groups: Option<usize> = None;
 
     for prefix in prefixes {
-        let (w_shape, w_bytes) = require_u32_tensor(src, &format!("{prefix}.weight"))?;
-        let (s_shape, s_chunk) = require_float_as_f16(src, &format!("{prefix}.scales"))?;
-        let (_b_shape, b_chunk) = require_float_as_f16(src, &format!("{prefix}.biases"))?;
+        let wn = format!("{prefix}.weight");
+        let sn = format!("{prefix}.scales");
+        let bn = format!("{prefix}.biases");
+        let w_shape = require_u32_meta(repo, &wn)?;
+        let s_shape = require_float_meta(repo, &sn)?;
+        let _ = require_float_meta(repo, &bn)?;
         if w_shape.len() != 2 || s_shape.len() != 2 {
             return Err(MetalError::Weights(format!(
                 "expected 2D quantized tensors for `{prefix}`"
@@ -459,9 +423,9 @@ pub(crate) fn plan_quant_linear<'a, S: TensorSource>(
             common_in_groups = Some(s_shape[1]);
         }
         total_out += w_shape[0];
-        w_chunks.push(ArenaChunk::Borrowed(w_bytes));
-        s_chunks.push(s_chunk);
-        b_chunks.push(b_chunk);
+        w_names.push(wn);
+        s_names.push(sn);
+        b_names.push(bn);
     }
 
     let out_dim =
@@ -471,9 +435,13 @@ pub(crate) fn plan_quant_linear<'a, S: TensorSource>(
         .and_then(|g| g.checked_mul(group_size))
         .ok_or_else(|| MetalError::Weights("in_dim overflow".to_owned()))?;
 
-    let w_q = builder.push_chunks(w_chunks);
-    let scales = builder.push_chunks(s_chunks);
-    let biases = builder.push_chunks(b_chunks);
+    let w_refs: Vec<&str> = w_names.iter().map(String::as_str).collect();
+    let s_refs: Vec<&str> = s_names.iter().map(String::as_str).collect();
+    let b_refs: Vec<&str> = b_names.iter().map(String::as_str).collect();
+
+    let w_q = builder.push_raw_tensors(repo, &w_refs)?;
+    let scales = builder.push_tensors_as_f16(repo, &s_refs)?;
+    let biases = builder.push_tensors_as_f16(repo, &b_refs)?;
     Ok(QuantLinear {
         w_q,
         scales,
@@ -485,51 +453,53 @@ pub(crate) fn plan_quant_linear<'a, S: TensorSource>(
     })
 }
 
-fn interleave_chunks<'a>(a: ArenaChunk<'a>, b: ArenaChunk<'a>, rows: usize) -> Vec<ArenaChunk<'a>> {
-    match (a, b) {
-        (ArenaChunk::Borrowed(as_), ArenaChunk::Borrowed(bs_)) => {
-            let row_bytes = as_.len() / rows;
-            let mut out = Vec::with_capacity(rows * 2);
-            for r in 0..rows {
-                out.push(ArenaChunk::Borrowed(
-                    &as_[r * row_bytes..(r + 1) * row_bytes],
-                ));
-                out.push(ArenaChunk::Borrowed(
-                    &bs_[r * row_bytes..(r + 1) * row_bytes],
-                ));
-            }
-            out
-        }
-        (a_c, b_c) => {
-            let as_ = a_c.as_slice();
-            let bs_ = b_c.as_slice();
-            let row_bytes = as_.len() / rows;
-            let mut merged = Vec::with_capacity(as_.len() + bs_.len());
-            for r in 0..rows {
-                merged.extend_from_slice(&as_[r * row_bytes..(r + 1) * row_bytes]);
-                merged.extend_from_slice(&bs_[r * row_bytes..(r + 1) * row_bytes]);
-            }
-            vec![ArenaChunk::Owned(merged)]
-        }
+fn interleave_rows(a: &[u8], b: &[u8], rows: usize) -> Vec<u8> {
+    let row_bytes = a.len() / rows;
+    let mut merged = Vec::with_capacity(a.len() + b.len());
+    for r in 0..rows {
+        merged.extend_from_slice(&a[r * row_bytes..(r + 1) * row_bytes]);
+        merged.extend_from_slice(&b[r * row_bytes..(r + 1) * row_bytes]);
     }
+    merged
 }
 
-pub(crate) fn plan_interleaved_gate_up<'a, S: TensorSource>(
-    builder: &mut ArenaBuilder<'a>,
-    src: &'a S,
+fn read_u32_vec(repo: &SafetensorsRepo, name: &str) -> Result<(Vec<usize>, Vec<u8>)> {
+    let (meta, bytes) = repo
+        .read_vec(name)
+        .map_err(|_| MetalError::Weights(format!("missing tensor `{name}`")))?;
+    if meta.dtype != Dtype::U32 {
+        return Err(MetalError::Weights(format!(
+            "tensor `{name}` expected dtype U32, got {:?}",
+            meta.dtype
+        )));
+    }
+    Ok((meta.shape.clone(), bytes))
+}
+
+fn read_f16_vec(repo: &SafetensorsRepo, name: &str) -> Result<(Vec<usize>, Vec<u8>)> {
+    let (meta, raw) = repo
+        .read_vec(name)
+        .map_err(|_| MetalError::Weights(format!("missing tensor `{name}`")))?;
+    let shape = meta.shape.clone();
+    let bytes = convert_bytes_to_f16(name, meta.dtype, &raw)?;
+    Ok((shape, bytes))
+}
+
+pub(crate) fn plan_interleaved_gate_up(
+    builder: &mut ArenaBuilder,
+    repo: &SafetensorsRepo,
     gate_prefix: &str,
     up_prefix: &str,
     bits: u32,
     group_size: u32,
 ) -> Result<QuantLinear> {
-    let (gate_w_shape, gate_w_bytes) = require_u32_tensor(src, &format!("{gate_prefix}.weight"))?;
-    let (gate_scale_shape, gate_scale_chunk) =
-        require_float_as_f16(src, &format!("{gate_prefix}.scales"))?;
-    let (_, gate_bias_chunk) = require_float_as_f16(src, &format!("{gate_prefix}.biases"))?;
-    let (up_w_shape, up_w_bytes) = require_u32_tensor(src, &format!("{up_prefix}.weight"))?;
-    let (up_scale_shape, up_scale_chunk) =
-        require_float_as_f16(src, &format!("{up_prefix}.scales"))?;
-    let (_, up_bias_chunk) = require_float_as_f16(src, &format!("{up_prefix}.biases"))?;
+    let (gate_w_shape, gate_w_bytes) = read_u32_vec(repo, &format!("{gate_prefix}.weight"))?;
+    let (gate_scale_shape, gate_scale_bytes) =
+        read_f16_vec(repo, &format!("{gate_prefix}.scales"))?;
+    let (_, gate_bias_bytes) = read_f16_vec(repo, &format!("{gate_prefix}.biases"))?;
+    let (up_w_shape, up_w_bytes) = read_u32_vec(repo, &format!("{up_prefix}.weight"))?;
+    let (up_scale_shape, up_scale_bytes) = read_f16_vec(repo, &format!("{up_prefix}.scales"))?;
+    let (_, up_bias_bytes) = read_f16_vec(repo, &format!("{up_prefix}.biases"))?;
 
     if gate_w_shape != up_w_shape
         || gate_scale_shape != up_scale_shape
@@ -541,13 +511,11 @@ pub(crate) fn plan_interleaved_gate_up<'a, S: TensorSource>(
         )));
     }
     let inter = gate_w_shape[0];
-    let w_chunks = interleave_chunks(
-        ArenaChunk::Borrowed(gate_w_bytes),
-        ArenaChunk::Borrowed(up_w_bytes),
-        inter,
-    );
-    let s_chunks = interleave_chunks(gate_scale_chunk, up_scale_chunk, inter);
-    let b_chunks = interleave_chunks(gate_bias_chunk, up_bias_chunk, inter);
+    let w_q = builder.push_owned_bytes(interleave_rows(&gate_w_bytes, &up_w_bytes, inter))?;
+    let scales =
+        builder.push_owned_bytes(interleave_rows(&gate_scale_bytes, &up_scale_bytes, inter))?;
+    let biases =
+        builder.push_owned_bytes(interleave_rows(&gate_bias_bytes, &up_bias_bytes, inter))?;
 
     let out_dim = u32::try_from(inter * 2)
         .map_err(|_| MetalError::Weights("gate_up out_dim overflow".to_owned()))?;
@@ -556,9 +524,6 @@ pub(crate) fn plan_interleaved_gate_up<'a, S: TensorSource>(
         .and_then(|g| g.checked_mul(group_size))
         .ok_or_else(|| MetalError::Weights("gate_up in_dim overflow".to_owned()))?;
 
-    let w_q = builder.push_chunks(w_chunks);
-    let scales = builder.push_chunks(s_chunks);
-    let biases = builder.push_chunks(b_chunks);
     Ok(QuantLinear {
         w_q,
         scales,
@@ -570,41 +535,35 @@ pub(crate) fn plan_interleaved_gate_up<'a, S: TensorSource>(
     })
 }
 
-pub(crate) fn plan_f16_norm<'a, S: TensorSource>(
-    builder: &mut ArenaBuilder<'a>,
-    src: &'a S,
+pub(crate) fn plan_f16_norm(
+    builder: &mut ArenaBuilder,
+    repo: &SafetensorsRepo,
     name: &str,
 ) -> Result<WeightSpan> {
-    let (_shape, chunk) = require_float_as_f16(src, name)?;
-    Ok(builder.push_chunks(vec![chunk]))
+    let _ = require_float_meta(repo, name)?;
+    builder.push_tensors_as_f16(repo, &[name])
 }
 
-fn plan_qwen3_layer<'a, S: TensorSource>(
-    builder: &mut ArenaBuilder<'a>,
-    src: &'a S,
+fn plan_qwen3_layer(
+    builder: &mut ArenaBuilder,
+    repo: &SafetensorsRepo,
     idx: usize,
     linear_bits: u32,
     group_size: u32,
 ) -> Result<MetalQwen3Layer> {
     let p = format!("model.layers.{idx}");
-    if src
-        .tensor_view(&format!("{p}.self_attn.q_proj.bias"))
-        .is_some()
-        || src
-            .tensor_view(&format!("{p}.self_attn.k_proj.bias"))
-            .is_some()
-        || src
-            .tensor_view(&format!("{p}.self_attn.v_proj.bias"))
-            .is_some()
+    if repo.contains(&format!("{p}.self_attn.q_proj.bias"))
+        || repo.contains(&format!("{p}.self_attn.k_proj.bias"))
+        || repo.contains(&format!("{p}.self_attn.v_proj.bias"))
     {
         return Err(MetalError::Weights(format!(
             "layer {idx} has attention biases (unsupported by Qwen3 native Metal 3.1 path)"
         )));
     }
-    let input_norm = plan_f16_norm(builder, src, &format!("{p}.input_layernorm.weight"))?;
+    let input_norm = plan_f16_norm(builder, repo, &format!("{p}.input_layernorm.weight"))?;
     let qkv_proj = plan_quant_linear(
         builder,
-        src,
+        repo,
         &[
             format!("{p}.self_attn.q_proj"),
             format!("{p}.self_attn.k_proj"),
@@ -615,31 +574,30 @@ fn plan_qwen3_layer<'a, S: TensorSource>(
     )?;
     let qn_name = format!("{p}.self_attn.q_norm.weight");
     let kn_name = format!("{p}.self_attn.k_norm.weight");
-    let (q_norm, k_norm, has_qk_norm) =
-        if src.tensor_view(&qn_name).is_some() && src.tensor_view(&kn_name).is_some() {
-            (
-                plan_f16_norm(builder, src, &qn_name)?,
-                plan_f16_norm(builder, src, &kn_name)?,
-                true,
-            )
-        } else {
-            (input_norm, input_norm, false)
-        };
+    let (q_norm, k_norm, has_qk_norm) = if repo.contains(&qn_name) && repo.contains(&kn_name) {
+        (
+            plan_f16_norm(builder, repo, &qn_name)?,
+            plan_f16_norm(builder, repo, &kn_name)?,
+            true,
+        )
+    } else {
+        (input_norm, input_norm, false)
+    };
     let o_proj = plan_quant_linear(
         builder,
-        src,
+        repo,
         &[format!("{p}.self_attn.o_proj")],
         linear_bits,
         group_size,
     )?;
     let post_attn_norm = plan_f16_norm(
         builder,
-        src,
+        repo,
         &format!("{p}.post_attention_layernorm.weight"),
     )?;
     let gate_up_proj = plan_interleaved_gate_up(
         builder,
-        src,
+        repo,
         &format!("{p}.mlp.gate_proj"),
         &format!("{p}.mlp.up_proj"),
         linear_bits,
@@ -647,7 +605,7 @@ fn plan_qwen3_layer<'a, S: TensorSource>(
     )?;
     let down_proj = plan_quant_linear(
         builder,
-        src,
+        repo,
         &[format!("{p}.mlp.down_proj")],
         linear_bits,
         group_size,
@@ -665,10 +623,10 @@ fn plan_qwen3_layer<'a, S: TensorSource>(
     })
 }
 
-fn load_qwen3_from_source<S: TensorSource>(
+fn load_qwen3_from_repo(
     ctx: &MetalContext,
     config: MetalModelConfig,
-    src: &S,
+    repo: &SafetensorsRepo,
 ) -> Result<LoadedQwen3Weights> {
     let quant = config.effective_quant();
     let g = quant.group_size;
@@ -686,16 +644,16 @@ fn load_qwen3_from_source<S: TensorSource>(
     let mut builder = ArenaBuilder::new();
     let embed_tokens = plan_quant_linear(
         &mut builder,
-        src,
+        repo,
         &["model.embed_tokens".to_owned()],
         embed_bits,
         embed_group,
     )?;
 
-    let lm_head = if src.tensor_view("lm_head.weight").is_some() {
+    let lm_head = if repo.contains("lm_head.weight") {
         Some(plan_quant_linear(
             &mut builder,
-            src,
+            repo,
             &["lm_head".to_owned()],
             embed_bits,
             embed_group,
@@ -706,11 +664,11 @@ fn load_qwen3_from_source<S: TensorSource>(
 
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
     for idx in 0..config.num_hidden_layers {
-        layers.push(plan_qwen3_layer(&mut builder, src, idx, linear_bits, g)?);
+        layers.push(plan_qwen3_layer(&mut builder, repo, idx, linear_bits, g)?);
     }
 
-    let final_norm = plan_f16_norm(&mut builder, src, "model.norm.weight")?;
-    let (weight_arena, weight_bytes) = builder.build(ctx)?;
+    let final_norm = plan_f16_norm(&mut builder, repo, "model.norm.weight")?;
+    let (weight_arena, weight_bytes) = builder.build(ctx, Some(repo))?;
 
     Ok(LoadedQwen3Weights {
         config,
@@ -724,7 +682,8 @@ fn load_qwen3_from_source<S: TensorSource>(
 }
 
 /// Loads any quantized Qwen3 model directory (`config.json` + single `model.safetensors` /
-/// explicit filename or sharded `model.safetensors.index.json`) into ONE unified Metal GPU buffer.
+/// explicit filename or sharded `model.safetensors.index.json`) into ONE unified Metal GPU buffer
+/// via zero-`unsafe` direct `pread`.
 ///
 /// # Errors
 ///
@@ -738,97 +697,50 @@ pub fn load_qwen3_weights(
     let config: MetalModelConfig = serde_json::from_slice(&cfg_bytes)
         .map_err(|e| MetalError::Weights(format!("invalid config.json: {e}")))?;
 
-    let single_path = explicit_st_file.map_or_else(
-        || model_dir.join("model.safetensors"),
-        std::path::Path::to_path_buf,
-    );
-    if single_path.is_file() {
-        let st_file = fs::File::open(&single_path)?;
-        // SAFETY: Read-only immutable model bundle file on local disk.
-        #[allow(unsafe_code)]
-        let st_bytes = unsafe { Mmap::map(&st_file)? };
-        let st = SafeTensors::deserialize(&st_bytes)
-            .map_err(|e| MetalError::Weights(format!("invalid {}: {e}", single_path.display())))?;
-        return load_qwen3_from_source(ctx, config, &st);
-    }
-
-    let idx_path = model_dir.join("model.safetensors.index.json");
-    if !idx_path.is_file() {
-        return Err(MetalError::Weights(format!(
-            "missing model.safetensors or model.safetensors.index.json in {}",
-            model_dir.display()
-        )));
-    }
-    let idx_bytes = fs::read(&idx_path)?;
-    let idx_val: serde_json::Value = serde_json::from_slice(&idx_bytes)
-        .map_err(|e| MetalError::Weights(format!("invalid safetensors index: {e}")))?;
-    let wmap = idx_val
-        .get("weight_map")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| {
-            MetalError::Weights("model.safetensors.index.json missing weight_map".to_owned())
-        })?;
-
-    let mut file_to_idx: HashMap<String, usize> = HashMap::new();
-    let mut shard_mmaps: Vec<Mmap> = Vec::new();
-    let mut tensor_index: HashMap<String, usize> = HashMap::with_capacity(wmap.len());
-
-    for (tensor_name, file_val) in wmap {
-        let Some(filename) = file_val.as_str() else {
-            continue;
-        };
-        let shard_idx = if let Some(&i) = file_to_idx.get(filename) {
-            i
+    let repo = if let Some(explicit) = explicit_st_file {
+        if explicit.is_file() {
+            SafetensorsRepo::open_file(explicit)
+                .map_err(|e| MetalError::Weights(format!("invalid {}: {e}", explicit.display())))?
         } else {
-            let shard_path = model_dir.join(filename);
-            let f = fs::File::open(&shard_path)?;
-            // SAFETY: Read-only immutable sharded model file on local disk.
-            #[allow(unsafe_code)]
-            let mmap = unsafe { Mmap::map(&f)? };
-            let i = shard_mmaps.len();
-            shard_mmaps.push(mmap);
-            file_to_idx.insert(filename.to_owned(), i);
-            i
-        };
-        tensor_index.insert(tensor_name.clone(), shard_idx);
-    }
-
-    let mut shards = Vec::with_capacity(shard_mmaps.len());
-    for mmap in &shard_mmaps {
-        let st = SafeTensors::deserialize(mmap)
-            .map_err(|e| MetalError::Weights(format!("invalid shard safetensors: {e}")))?;
-        shards.push(st);
-    }
-    let sharded = ShardedSafetensors {
-        shards,
-        index: tensor_index,
+            SafetensorsRepo::open(model_dir).map_err(|e| {
+                MetalError::Weights(format!(
+                    "missing model.safetensors or model.safetensors.index.json in {}: {e}",
+                    model_dir.display()
+                ))
+            })?
+        }
+    } else {
+        SafetensorsRepo::open(model_dir).map_err(|e| {
+            MetalError::Weights(format!(
+                "missing model.safetensors or model.safetensors.index.json in {}: {e}",
+                model_dir.display()
+            ))
+        })?
     };
-    load_qwen3_from_source(ctx, config, &sharded)
+
+    load_qwen3_from_repo(ctx, config, &repo)
 }
 
 /// Map from tensor name to `(shape, decoded_f32_values)`.
 pub type F32TensorMap = HashMap<String, (Vec<usize>, Vec<f32>)>;
 
 /// Loads a requested subset of float tensors (`F32`/`F16`/`BF16`) from a single `.safetensors`
-/// file via read-only mmap and decodes each present tensor to `Vec<f32>`. Missing tensors are
-/// silently omitted so callers can probe optional heads (e.g. `null_ent_key`, `repair_router.*`)
-/// without violating `#![forbid(unsafe_code)]` in higher-level crates.
+/// file via direct `pread` and decodes each present tensor to `Vec<f32>`. Missing tensors are
+/// silently omitted.
 ///
 /// # Errors
 ///
-/// Returns [`MetalError`] if the file cannot be opened/mapped/parsed or a requested tensor has a
+/// Returns [`MetalError`] if the file cannot be opened/parsed or a requested tensor has a
 /// non-float dtype.
 pub fn load_optional_tensors_f32(path: &Path, names: &[&str]) -> Result<F32TensorMap> {
-    let file = fs::File::open(path)?;
-    // SAFETY: Read-only immutable `.safetensors` file on local disk.
-    #[allow(unsafe_code)]
-    let mmap = unsafe { Mmap::map(&file)? };
-    let st = SafeTensors::deserialize(&mmap)
+    let repo = SafetensorsRepo::open_file(path)
         .map_err(|e| MetalError::Weights(format!("invalid {}: {e}", path.display())))?;
     let mut out = HashMap::with_capacity(names.len());
     for &name in names {
-        if st.tensor(name).is_ok() {
-            out.insert(name.to_owned(), load_tensor_f32(&st, name)?);
+        if repo.contains(name) {
+            let (meta, raw) = repo.read_vec(name)?;
+            let values = decode_float_bytes_f32(name, meta.dtype, &raw)?;
+            out.insert(name.to_owned(), (meta.shape.clone(), values));
         }
     }
     Ok(out)
@@ -846,6 +758,7 @@ pub fn load_bi12l_weights(ctx: &MetalContext, model_dir: &Path) -> Result<Loaded
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::ARENA_ALIGN;
 
     #[test]
     fn arena_builder_aligns_spans_and_reads_back_exact_bytes() {
@@ -853,19 +766,19 @@ mod tests {
             return;
         }
         let ctx = MetalContext::new().expect("MetalContext::new");
-        let a = [0x11u8; 7];
-        let b1 = [0x22u8; 10];
-        let b2 = [0x33u8; 20];
+        let a = vec![0x11u8; 7];
+        let mut b = vec![0x22u8; 10];
+        b.extend_from_slice(&[0x33u8; 20]);
         let mut builder = ArenaBuilder::new();
-        let span_a = builder.push_slices_borrowed(vec![&a]);
-        let span_b = builder.push_slices_borrowed(vec![&b1, &b2]);
+        let span_a = builder.push_owned_bytes(a.clone()).expect("push a");
+        let span_b = builder.push_owned_bytes(b.clone()).expect("push b");
 
         assert_eq!(span_a.offset, 0);
         assert_eq!(span_a.len, 7);
         assert_eq!(span_b.offset, ARENA_ALIGN);
         assert_eq!(span_b.len, 30);
 
-        let (buf, total_bytes) = builder.build(&ctx).expect("ArenaBuilder::build");
+        let (buf, total_bytes) = builder.build(&ctx, None).expect("ArenaBuilder::build");
         assert_eq!(total_bytes, ARENA_ALIGN + 30);
 
         let v_b = span_b.view(&buf).expect("span_b view");
@@ -873,9 +786,8 @@ mod tests {
         assert_eq!(v_b.len_bytes(), 30);
 
         let raw = buf.read_vec::<u8>(total_bytes).expect("read_vec");
-        assert_eq!(&raw[0..7], &a);
-        assert_eq!(&raw[ARENA_ALIGN..ARENA_ALIGN + 10], &b1);
-        assert_eq!(&raw[ARENA_ALIGN + 10..ARENA_ALIGN + 30], &b2);
+        assert_eq!(&raw[0..7], &a[..]);
+        assert_eq!(&raw[ARENA_ALIGN..ARENA_ALIGN + 30], &b[..]);
 
         let oob = WeightSpan {
             offset: total_bytes,

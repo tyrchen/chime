@@ -1,17 +1,16 @@
 //! Multi-LoRA sidecar loader packing all per-layer low-rank `(lora_A, lora_B)` FP16 matrices into
-//! one `MetalBuffer` per mounted adapter (`clade:RFC-66` Stage 2).
+//! one `MetalBuffer` per mounted adapter via [`tensa_core::SafetensorsRepo`] and
+//! [`tensa_core::UnifiedArenaBuilder`] (`clade:RFC-66` Stage 2, `clade:DES-509`).
 
-use std::{fs, path::Path};
+use std::path::Path;
 
-use half::{bf16, f16};
-use memmap2::Mmap;
-use safetensors::{Dtype, SafeTensors};
+use tensa_core::SafetensorsRepo;
 
 use crate::{
-    buffer::{ARENA_ALIGN, MetalBuffer, StorageMode},
+    buffer::MetalBuffer,
     context::MetalContext,
     error::{MetalError, Result},
-    loader::WeightSpan,
+    loader::{ArenaBuilder, WeightSpan},
 };
 
 /// One low-rank `(A [rank, in_dim], B [out_dim, rank])` FP16 projection inside an adapter arena.
@@ -67,84 +66,45 @@ pub struct MetalLoraAdapter {
     pub layers: Vec<MetalLoraLayer>,
 }
 
-struct OwnedArenaBuilder {
-    chunks: Vec<(usize, Vec<u8>)>,
-    cursor: usize,
-}
-
-impl OwnedArenaBuilder {
-    const fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-            cursor: 0,
-        }
+fn find_tensor_name(repo: &SafetensorsRepo, a: String, b: String) -> Option<String> {
+    if repo.contains(&a) {
+        Some(a)
+    } else if repo.contains(&b) {
+        Some(b)
+    } else {
+        None
     }
-
-    fn push_bytes(&mut self, bytes: Vec<u8>) -> WeightSpan {
-        let offset = (self.cursor + (ARENA_ALIGN - 1)) & !(ARENA_ALIGN - 1);
-        let len = bytes.len();
-        self.chunks.push((offset, bytes));
-        self.cursor = offset + len.max(16);
-        WeightSpan { offset, len }
-    }
-
-    fn build(self, ctx: &MetalContext) -> Result<MetalBuffer> {
-        let mut buf = ctx.alloc_buffer(self.cursor.max(16), StorageMode::Shared)?;
-        for (offset, bytes) in self.chunks {
-            buf.write_bytes(offset, &bytes)?;
-        }
-        Ok(buf)
-    }
-}
-
-fn tensor_to_f16_bytes(st: &SafeTensors<'_>, name: &str) -> Result<Option<(Vec<usize>, Vec<u8>)>> {
-    let Ok(view) = st.tensor(name) else {
-        return Ok(None);
-    };
-    let shape = view.shape().to_vec();
-    let bytes = match view.dtype() {
-        Dtype::F16 => view.data().to_vec(),
-        Dtype::BF16 => {
-            let mut out = Vec::with_capacity(view.data().len());
-            for &chunk in view.data().as_chunks::<2>().0 {
-                let v = bf16::from_le_bytes(chunk).to_f32();
-                out.extend_from_slice(&f16::from_f32(v).to_le_bytes());
-            }
-            out
-        }
-        Dtype::F32 => {
-            let mut out = Vec::with_capacity(view.data().len() / 2);
-            for &chunk in view.data().as_chunks::<4>().0 {
-                let v = f32::from_le_bytes(chunk);
-                out.extend_from_slice(&f16::from_f32(v).to_le_bytes());
-            }
-            out
-        }
-        other => {
-            return Err(MetalError::Weights(format!(
-                "LoRA tensor `{name}` has unsupported dtype {other:?}"
-            )));
-        }
-    };
-    Ok(Some((shape, bytes)))
 }
 
 fn take_lora_pair(
-    builder: &mut OwnedArenaBuilder,
-    st: &SafeTensors<'_>,
+    builder: &mut ArenaBuilder,
+    repo: &SafetensorsRepo,
     layer_prefix: &str,
     proj: &str,
 ) -> Result<Option<MetalLoraPair>> {
-    let a_opt = tensor_to_f16_bytes(st, &format!("{layer_prefix}.{proj}.lora_A"))?.or(
-        tensor_to_f16_bytes(st, &format!("{layer_prefix}.{proj}.lora_A.weight"))?,
+    let a_name = find_tensor_name(
+        repo,
+        format!("{layer_prefix}.{proj}.lora_A"),
+        format!("{layer_prefix}.{proj}.lora_A.weight"),
     );
-    let b_opt = tensor_to_f16_bytes(st, &format!("{layer_prefix}.{proj}.lora_B"))?.or(
-        tensor_to_f16_bytes(st, &format!("{layer_prefix}.{proj}.lora_B.weight"))?,
+    let b_name = find_tensor_name(
+        repo,
+        format!("{layer_prefix}.{proj}.lora_B"),
+        format!("{layer_prefix}.{proj}.lora_B.weight"),
     );
 
-    let (Some((a_shape, a_bytes)), Some((b_shape, b_bytes))) = (a_opt, b_opt) else {
+    let (Some(a_name), Some(b_name)) = (a_name, b_name) else {
         return Ok(None);
     };
+    let a_shape = repo
+        .meta(&a_name)
+        .map(|m| m.shape.clone())
+        .ok_or_else(|| MetalError::Weights(format!("missing tensor `{a_name}`")))?;
+    let b_shape = repo
+        .meta(&b_name)
+        .map(|m| m.shape.clone())
+        .ok_or_else(|| MetalError::Weights(format!("missing tensor `{b_name}`")))?;
+
     if a_shape.len() != 2 || b_shape.len() != 2 || a_shape[0] != b_shape[1] {
         return Err(MetalError::Weights(format!(
             "invalid LoRA shapes for `{layer_prefix}.{proj}`: A={a_shape:?}, B={b_shape:?}"
@@ -160,8 +120,8 @@ fn take_lora_pair(
         return Ok(None);
     }
 
-    let a_mat = builder.push_bytes(a_bytes);
-    let b_mat = builder.push_bytes(b_bytes);
+    let a_mat = builder.push_tensors_as_f16(repo, &[a_name.as_str()])?;
+    let b_mat = builder.push_tensors_as_f16(repo, &[b_name.as_str()])?;
     Ok(Some(MetalLoraPair {
         a_mat,
         b_mat,
@@ -171,39 +131,36 @@ fn take_lora_pair(
     }))
 }
 
-/// Loads a `.safetensors` Multi-LoRA adapter into one contiguous FP16 `MetalBuffer`.
+/// Loads a `.safetensors` Multi-LoRA adapter into one contiguous FP16 `MetalBuffer` via direct
+/// `pread`.
 ///
 /// # Errors
 ///
-/// Returns [`MetalError`] if the file cannot be mapped/parsed, shapes mismatch, or layer depth
-/// does not match `num_hidden_layers`.
+/// Returns [`MetalError`] if the file cannot be read/parsed, shapes mismatch, or layer depth does
+/// not match `num_hidden_layers`.
 pub fn load_lora_adapter(
     ctx: &MetalContext,
     id: &str,
     path: &Path,
     num_hidden_layers: usize,
 ) -> Result<MetalLoraAdapter> {
-    let file = fs::File::open(path)?;
-    // SAFETY: Read-only immutable LoRA `.safetensors` file on local disk.
-    #[allow(unsafe_code)]
-    let mmap = unsafe { Mmap::map(&file)? };
-    let st = SafeTensors::deserialize(&mmap)
+    let repo = SafetensorsRepo::open_file(path)
         .map_err(|e| MetalError::Weights(format!("invalid LoRA {}: {e}", path.display())))?;
 
-    let mut builder = OwnedArenaBuilder::new();
+    let mut builder = ArenaBuilder::new();
     let mut layers = Vec::with_capacity(num_hidden_layers);
     let mut matched_layers = 0usize;
     let mut loaded_any = false;
 
     for idx in 0..num_hidden_layers {
         let prefix = format!("model.layers.{idx}");
-        let q = take_lora_pair(&mut builder, &st, &prefix, "self_attn.q_proj")?;
-        let k = take_lora_pair(&mut builder, &st, &prefix, "self_attn.k_proj")?;
-        let v = take_lora_pair(&mut builder, &st, &prefix, "self_attn.v_proj")?;
-        let o = take_lora_pair(&mut builder, &st, &prefix, "self_attn.o_proj")?;
-        let gate = take_lora_pair(&mut builder, &st, &prefix, "mlp.gate_proj")?;
-        let up = take_lora_pair(&mut builder, &st, &prefix, "mlp.up_proj")?;
-        let down = take_lora_pair(&mut builder, &st, &prefix, "mlp.down_proj")?;
+        let q = take_lora_pair(&mut builder, &repo, &prefix, "self_attn.q_proj")?;
+        let k = take_lora_pair(&mut builder, &repo, &prefix, "self_attn.k_proj")?;
+        let v = take_lora_pair(&mut builder, &repo, &prefix, "self_attn.v_proj")?;
+        let o = take_lora_pair(&mut builder, &repo, &prefix, "self_attn.o_proj")?;
+        let gate = take_lora_pair(&mut builder, &repo, &prefix, "mlp.gate_proj")?;
+        let up = take_lora_pair(&mut builder, &repo, &prefix, "mlp.up_proj")?;
+        let down = take_lora_pair(&mut builder, &repo, &prefix, "mlp.down_proj")?;
 
         let has_any = q.is_some()
             || k.is_some()
@@ -229,28 +186,12 @@ pub fn load_lora_adapter(
 
     if !loaded_any {
         return Err(MetalError::Weights(format!(
-            "no valid model.layers.* lora_A/lora_B tensors found in {}",
+            "LoRA adapter `{id}` at {} matched 0 layers (expected 0..{num_hidden_layers})",
             path.display()
         )));
     }
-
-    let has_extra_layers = st.names().iter().any(|name| {
-        name.strip_prefix("model.layers.")
-            .and_then(|rest| rest.split('.').next())
-            .and_then(|n| n.parse::<usize>().ok())
-            .is_some_and(|idx| idx >= num_hidden_layers)
-    });
-    // Allow both full-depth adapters and sparse top-layer adapters (e.g. `RFC-121` top-4-layer
-    // `BI-12L` personal Micro-LoRA), while strictly rejecting out-of-range layer indices.
-    if matched_layers == 0 || has_extra_layers {
-        return Err(MetalError::Weights(format!(
-            "incompatible LoRA layer depth in {} (matched {matched_layers}/{num_hidden_layers}, \
-             extra_layers={has_extra_layers})",
-            path.display()
-        )));
-    }
-
-    let arena = builder.build(ctx)?;
+    let _ = matched_layers;
+    let (arena, _) = builder.build(ctx, Some(&repo))?;
     Ok(MetalLoraAdapter {
         id: id.to_owned(),
         arena,
