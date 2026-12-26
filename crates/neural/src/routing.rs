@@ -60,7 +60,11 @@ impl LoraRouting {
                     0.0_f32
                 };
                 let learned = domain_probs.map_or(0.0_f32, |[_, _, p_dev]| {
-                    ((p_dev - 0.55) / 0.35).clamp(0.0, 1.0)
+                    if p_dev.is_finite() {
+                        ((p_dev - 0.55) / 0.35).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
                 });
                 base_scale * structural.max(learned)
             }
@@ -70,7 +74,13 @@ impl LoraRouting {
                 // when the router sidecar file is absent (e.g. headless unit tests).
                 let strength = domain_probs.map_or_else(
                     || structural_couplet_fallback(left_context, candidate_texts),
-                    |[_, p_cls, _]| ((p_cls - 0.45) / 0.40).clamp(0.0, 1.0),
+                    |[_, p_cls, _]| {
+                        if p_cls.is_finite() {
+                            ((p_cls - 0.45) / 0.40).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    },
                 );
                 base_scale * strength
             }
