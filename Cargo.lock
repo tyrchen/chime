@@ -154,6 +154,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -190,6 +191,7 @@ dependencies = [
  "chime-voice",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -275,7 +277,9 @@ dependencies = [
  "chime-phonetics",
  "chime-rewrite",
  "flume",
+ "half",
  "pinyin",
+ "safetensors",
  "serde",
  "serde_json",
  "tempfile",

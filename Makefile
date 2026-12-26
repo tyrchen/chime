@@ -94,6 +94,26 @@ swift-test:
 	@MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p chime-ffi
 	@cd macos && MACOSX_DEPLOYMENT_TARGET=14.0 swift test -Xlinker -L$(CARGO_TARGET_DIR)/release -Xlinker -w
 
+.PHONY: e2e
+e2e:
+	@cargo test \
+		--test phonetics_e2e \
+		--test decoder_e2e \
+		--test session_lifecycle_e2e \
+		--test route_a_context_e2e \
+		--test lexicon_io_e2e \
+		--test user_store_evolution_e2e \
+		--test sync_config_e2e \
+		--test metal_bi12l_e2e \
+		--test neural_pipeline_e2e \
+		--test audio_vad_e2e \
+		--test voice_rag_protocol_e2e \
+		--test voice_session_e2e \
+		--test rewrite_itn_guards_e2e \
+		--test ffi_abi_e2e \
+		--test cli_e2e
+	@$(MAKE) swift-test
+
 build-models:
 	@if [ ! -f "$(BASE_NEURAL_DIR)/model.safetensors" ] || [ ! -f "$(NGRAMS_TSV)" ] || [ ! -f "$(MULTI_LEX_TSV)" ]; then \
 		uv run --python 3.12 --no-project --with torch --with transformers --with huggingface_hub --with safetensors --with wordfreq --with pypinyin --with mlx \

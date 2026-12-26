@@ -1,0 +1,165 @@
+# Chime macOS / Cross-Layer Regression Matrix (`clade:VP-52`, `UMEM-01MA7VK4XNZJZ9AP5DZ6GJHEAV`)
+# Maps REG-001..REG-032 1:1 to Swift XCTest E2E and regression tests verified by `make swift-test` / `make e2e`.
+version: 1
+suite: ChimeIMETests
+entries:
+  - id: REG-001
+    e2e_id: E2E-241
+    test: EndToEndLifecycleTests/testMultiClientSlotStoreSwitchComposeCommitE2E
+    area: lifecycle-slot-store
+    summary: Multi-client ControllerSlotStore switch, compose, commit, and deactivation isolation
+  - id: REG-002
+    e2e_id: E2E-242
+    test: EndToEndLifecycleTests/testBridgeFullKeystrokeAsyncRefreshAndCommitE2E
+    area: ffi-bridge
+    summary: Real CChimeFFI bridge keystroke, async poll, and candidate commit roundtrip
+  - id: REG-003
+    e2e_id: E2E-243
+    issue: "#118"
+    test: EndToEndLifecycleTests/testCapsLockSingleTapCooldownAndShiftRealCapsE2E
+    area: modifier-caps-lock
+    summary: Caps Lock single-tap instant toggle, timestamp dedup, and Shift+Caps real CapsLock
+  - id: REG-004
+    e2e_id: E2E-244
+    issue: "#118"
+    test: EndToEndLifecycleTests/testMenuBarCustomBadgeStylesAndSanitizationE2E
+    area: menu-bar-badge
+    summary: Custom English menu bar glyph sanitization (BiDi/control strip) and 16x16 template rendering
+  - id: REG-005
+    e2e_id: E2E-245
+    test: EndToEndLifecycleTests/testSaveAsChordNeverFlipsEnglishAndPanelZOrderE2E
+    area: modifier-chords
+    summary: Cmd+Shift+S chord tail release never flips inline English mode and recovers on next clean tap
+  - id: REG-006
+    e2e_id: E2E-246
+    issue: "#117"
+    test: EndToEndLifecycleTests/testInputSourceSwitchBackChineseAutoResetE2E
+    area: input-source-policy
+    summary: TIS switch back from ABC resets to Chinese while in-Chime window switching keeps inline English
+  - id: REG-007
+    e2e_id: E2E-247
+    issue: "#105"
+    test: EndToEndLifecycleTests/testHostileNotesAndDoitImkClampingAndSafeFallbackE2E
+    area: imk-safety
+    summary: Strict document-length clamping against out-of-bounds IMK ranges in Notes/DOIT
+  - id: REG-008
+    e2e_id: E2E-248
+    issue: "#124"
+    test: EndToEndLifecycleTests/testStubClientRollingContextPreservedAcrossSyncE2E
+    area: surrounding-context
+    summary: Stub client empty surrounding reads preserve rolling context while real clients sync normally
+  - id: REG-009
+    e2e_id: E2E-249
+    issue: "#87"
+    test: EndToEndLifecycleTests/testVoiceTriggerHoldHybridToggleAndInstantStopE2E
+    area: voice-trigger
+    summary: Hold, hybrid (<0.32s hands-free lock + instant second-tap stop), toggle, and chord guards
+  - id: REG-010
+    e2e_id: E2E-250
+    test: EndToEndLifecycleTests/testVoiceResamplerBluetoothHfpAndDeviceRecoveryE2E
+    area: voice-audio
+    summary: 8/16/44.1/48 kHz resampling and Bluetooth HFP / degenerate rate recovery
+  - id: REG-011
+    e2e_id: E2E-251
+    issue: "#111"
+    test: EndToEndLifecycleTests/testMacOS15UpgradeStagingDedupAndActiveSourceRestoreE2E
+    area: macos15-registration
+    summary: macOS 15 HIToolbox ledger deduplication and healthy-boot registration skip
+  - id: REG-012
+    e2e_id: E2E-252
+    issue: "#61"
+    test: EndToEndLifecycleTests/testLiquidGlassAndVibrancyConcentricGeometryE2E
+    area: appearance-geometry
+    summary: Concentric corner geometry clamping across Vibrancy and Liquid Glass materials
+  - id: REG-013
+    e2e_id: E2E-253
+    issue: "#71"
+    test: EndToEndLifecycleTests/testBridgeCloudSyncAndDictImportErrorFeedbackE2E
+    area: sync-and-import
+    summary: C-ABI .chimesync roundtrip and clean error codes for malformed sync/dict imports
+  - id: REG-014
+    e2e_id: E2E-254
+    issue: "#105"
+    test: EndToEndLifecycleTests/testDiagnosticsExportZeroUserTextAndFeedbackUrlE2E
+    area: diagnostics-privacy
+    summary: Diagnostic summary bundle metadata and GitHub feedback URL encoding contract
+  - id: REG-015
+    e2e_id: E2E-255
+    test: EndToEndLifecycleTests/testVoiceModelPackInstallSwitchAndFullCleanupE2E
+    area: voice-pack-storage
+    summary: Voice model pack validation, install, version tagging, and zero-residue removal
+  - id: REG-016
+    e2e_id: E2E-256
+    test: EndToEndLifecycleTests/testReleaseManifestCaskInfoPlistAndIosLockstepE2E
+    area: release-lockstep
+    summary: Cargo.toml, Info.plist, releases-manifest.json, and Homebrew Cask version lockstep
+  - id: REG-017
+    test: InputControllerTests/testShiftFlagsChangedDoesNotReadCharacters
+    area: imk-objc-safety
+    summary: Shift flagsChanged never calls NSEvent.characters under IMK
+  - id: REG-018
+    test: InputMethodRegistrationTests/testAdvertisedEndpointUsesRegisteredBundleIdentifier
+    area: imk-registration
+    summary: Mach service endpoint matches registered bundle identifier
+  - id: REG-019
+    test: ReleaseContractTests/testCAbiConfigStatusKeystrokeAndSyncRoundTrip
+    area: ffi-contract
+    summary: Full Rust <-> Swift DTO config/status/keystroke C-ABI roundtrip
+  - id: REG-020
+    test: ReleaseContractTests/testNetworkProxyParsingSupportsHttpSocksAndRejectsInvalid
+    area: network-proxy
+    summary: HTTP/HTTPS/SOCKS5 proxy parsing and invalid URL rejection
+  - id: REG-021
+    test: ClientInputTests/testShiftedBracketsPreserveActualASCIIForCornerQuotes
+    area: keyboard-punctuation
+    summary: Shifted bracket keys preserve actual ASCII for corner quotes
+  - id: REG-022
+    test: ClientInputTests/testCommandShortcutsBypassSurroundingContextAndMarkAsCommand
+    area: keyboard-shortcuts
+    summary: Command shortcuts bypass surrounding context reads and mark command flag
+  - id: REG-023
+    test: ClientInputTests/testEditableVoiceTargetPolicyBlocksNonEditableAndAllowsInputsTerminalsAndOverlays
+    area: voice-target-policy
+    summary: Editable voice target policy allows inputs/terminals/overlays and blocks non-editable chrome
+  - id: REG-024
+    test: ClientInputTests/testMinimalSuffixEditPreservesSharedPrefixAndHandlesDelete
+    area: voice-commit-diff
+    summary: Minimal suffix edit preserves shared prefix during voice rewrite commits
+  - id: REG-025
+    test: ClientInputTests/testSurroundingRangeClampsStrictDocumentBoundsNeverProbesPastEOF
+    issue: "#105"
+    test_suite: ClientInputTests
+    area: imk-safety
+    summary: Surrounding range clamping never probes past document EOF
+  - id: REG-026
+    test: ClientInputTests/testSurroundingSyncStatePreservesRollingContextForStubClientsAndClearsForRealClients
+    issue: "#124"
+    area: surrounding-context
+    summary: Surrounding sync state distinguishes stub clients from real clients
+  - id: REG-027
+    test: ClientInputTests/testKeyInputAsciiFallbackHandlesEmptyOrNonAsciiCharactersFromSandboxedClients
+    area: keyboard-sandbox
+    summary: Hardware keyCode ASCII fallback handles sandboxed clients with empty characters
+  - id: REG-028
+    test: ClientInputTests/testMarkedTextPayloadBuildsAttributedStringForPreeditAndEmptyStringForClear
+    area: imk-marked-text
+    summary: TSM marked text uses NSAttributedString for preedit and empty string for clear
+  - id: REG-029
+    test: ClientInputTests/testCapsLockSingleTapCooldownTimestampDedupAndShiftRealCapsLock
+    issue: "#118"
+    area: modifier-caps-lock
+    summary: Detailed Caps Lock cooldown, timestamp dedup, and Shift+CapsLock matrix
+  - id: REG-030
+    test: ClientInputTests/testVoiceTriggerPolicySupportsHoldHybridAndToggleModesWithChordGuards
+    issue: "#87"
+    area: voice-trigger
+    summary: Exhaustive VoiceTriggerPolicy hold/hybrid/toggle and chord guard transitions
+  - id: REG-031
+    test: ClientInputTests/testIssue111RegistrationDeduplicationStagingAndActiveSourceRestore
+    issue: "#111"
+    area: macos15-registration
+    summary: macOS 15 upgrade staging, duplicate ledger stripping, and active source restore
+  - id: REG-032
+    test: ClientInputTests/testControllerSlotStoreFullLifecycleClosure
+    area: lifecycle-slot-store
+    summary: ControllerSlotStore 8-dimension Full Lifecycle Closure invariants
