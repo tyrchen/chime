@@ -155,7 +155,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.44.0 · 全栈零 MLX 原生 Metal 3.1 + 无冲突 Caps Lock + 双拼模糊音 + 统一中文数字 ITN + Liquid Glass）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.45.0 · Tensa 0.12 零 unsafe 原生 Metal 3.1 + 强类型全生命周期闭环 + 无冲突 Caps Lock + 双拼模糊音 + 统一中文数字 ITN）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -247,7 +247,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.36.0–v0.44.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 双拼模糊音/日期防闪烁 + 无冲突 Caps Lock + 异形词规范 + 全拼单字母简拼 + 端侧夜间自进化 <code>BI-12L</code> Micro-LoRA + 三阶段正交语音管线 + 统一数字 ITN 引擎 + <code>Rewrite-LoRA v16</code> + Tier-2 · 0 C++ 依赖）</strong></td>
+                <td><code>v0.36.0–v0.45.0</code> · <strong>Tensa 0.12 全栈零 MLX / 零 <code>unsafe</code> 原生 Metal 3.1（键盘 + <code>tensa-qwen3</code>/<code>tensa-qwen3-asr</code> + OOV 人名原生记忆 + 强类型生命周期闭环 + 双拼模糊音/日期防闪烁 + 无冲突 Caps Lock + 端侧夜间自进化 <code>BI-12L</code> Micro-LoRA + 三阶段正交语音管线 + 统一数字 ITN 引擎 + <code>Rewrite-LoRA v16</code> · 0 C++ 依赖）</strong></td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
                 <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
@@ -262,9 +262,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.44.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
+                <th>v0.45.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.44.0 全栈零 MLX Metal 3.1</th>
+                <th class="num">v0.45.0 全栈零 MLX Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -429,7 +429,7 @@
                 <td class="num"><strong>短句 35 ms 极速 · 长句 &lt;=50% 占空比</strong></td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.43.0–v0.44.0</code> · <strong>Typeless 混合双模免提语音 + 异形词规范化 + 第一性原理统一中文数字 ITN 与数字守恒校验</strong></td>
+                <td><code>v0.43.0–v0.45.0</code> · <strong>Tensa 0.12 <code>tensa-qwen3-asr</code> 零 <code>unsafe</code> 底座 + Typeless 混合双模免提语音 + 异形词规范化 + 第一性原理统一中文数字 ITN 与数字守恒校验</strong></td>
                 <td class="num"><strong>0 额外权重</strong></td>
                 <td class="num"><strong>100 条门禁 100/100</strong></td>
                 <td class="num"><strong>反误伤 0.00% (0/27)</strong></td>
@@ -625,8 +625,24 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.44.0</span>
+                <span class="release-tag">v0.45.0</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-26</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.45.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>Tensa 0.12 零 unsafe 统一 Metal 3.1 底座（净删 7,491 行）、强类型全生命周期闭环架构重塑与 OOV 个人人名原生记忆</h3>
+            <ul class="release-list">
+              <li><strong>全面接入 <code>tensa 0.12.1</code> 统一推理底座（<code>PR #140</code> / <code>#141</code>）</strong>：将通用 Metal 运行时、FP16 量化/注意力/音频前端算子及独立 <code>Qwen3</code> / <code>Qwen3-ASR</code> / Multi-LoRA 引擎沉淀并复用 <code>tensa-core</code>、<code>tensa-metal</code>、<code>tensa-ops</code>（<code>infer-f16,metal3-only</code> 单 <code>519 KB</code> `.metallib`）、<code>tensa-qwen3</code> 与 <code>tensa-qwen3-asr</code>，累计净删 <strong>7,491 行</strong>重复推理与着色器代码，<code>chime-metal</code> 全面启用 <code>#![forbid(unsafe_code)]</code> 且保持零 CPU / 零 <code>libc++</code> 依赖与 15 条黄金语音 0 差异。</li>
+              <li><strong>全栈强类型状态机与模块边界拆分（<code>PR #133</code>–<code>#139</code>）</strong>：系统拆分 <code>core</code>、<code>lexicon</code>、<code>decoder</code>、<code>voice</code>、<code>ffi</code>、<code>metal</code> 与 Swift <code>SettingsWindow</code> / 桥接层，引入 <code>EntityScope</code>、<code>KeyStrokeBuffer</code>、<code>RollingContext</code>、<code>ComposingState</code> 与 8 维「全量生命周期闭环」测试覆盖，消除跨层状态漂移。</li>
+              <li><strong>OOV 个人人名原生记忆与守护（<code>PR #132</code>）</strong>：原生整合 OOV 个人专名捕获、路由保护、合并归档与演化闭环，避免新输入人名被误判丢失；同步修复部分 IMK 桩宿主下的滚动上文保持问题（<code>PR #124</code>）。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.44.0</span>
                 <span class="release-date">2026-12-23</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.44.0" target="_blank" rel="noopener">GitHub ↗</a>

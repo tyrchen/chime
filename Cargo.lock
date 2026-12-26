@@ -140,7 +140,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chime-cli"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "anyhow",
  "chime-core",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "chime-core"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "chime-decoder",
  "chime-lexicon",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "chime-decoder"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "chime-lexicon",
  "chime-phonetics",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "chime-ffi"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "chime-core",
  "chime-rewrite",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "chime-lexicon"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "cedarwood",
  "chime-phonetics",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "chime-metal"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "half",
  "safetensors",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "chime-neural"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "chime-metal",
  "chime-phonetics",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "chime-phonetics"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "pinyin",
  "rstest",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "chime-rewrite"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "chime-metal",
  "safetensors",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "chime-voice"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "chime-lexicon",
  "chime-metal",
@@ -1022,9 +1022,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-core"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49af1844979a34aaa89f515919415e1098413bf792301ce37cdec430363e697b"
+checksum = "0847820119b9cc23beabf95fb3875f3e8c1d8782a37bc9b65ef19028b71fe970"
 dependencies = [
  "half",
  "safetensors",
@@ -1036,9 +1036,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b0238c09acfd7d36ac649867c02a4ed603035ee36e5b56b9eb1ba6376683cf7"
+checksum = "91e25acbbf783ac38a202d2eb2c1129715f624d1553dddb2f95069bda42f046f"
 dependencies = [
  "blake3",
  "dispatch2",
@@ -1051,15 +1051,15 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal-build"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a25bce4b85e745cecaecdbf9b23f405b028aa63b8076661498faead9541eed52"
+checksum = "2986e61bb022fe4a7e4fc3a50d5ddc47876bcea3efcbd32c9551bfd8a491b3fd"
 
 [[package]]
 name = "tensa-ops"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc94ed8eb50dac06c53291cd794236a91d9f82570d172d6603a30ca39f7d7329"
+checksum = "1ed2978905fe89a40e763f1aad2fd5759e42eee76a95a9145c00c896e8ec9753"
 dependencies = [
  "half",
  "serde",
@@ -1071,9 +1071,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen3"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b2ec8c324232f7a4cb434023e182f4cdd923412ebd4a580fc85d4c0bd932d69"
+checksum = "66ee57fc749866fad98a90ec25a219408aad563cd95bdab991687ae467f073b0"
 dependencies = [
  "half",
  "safetensors",
@@ -1087,9 +1087,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen3-asr"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1072800c768e98e76257068cd148bdaf7062ccc7e37256353aea3424a8c9fb54"
+checksum = "5e9d86f7adc4ef66ae380cfc37097a69dc964467497952af15ee95f287d8bfcc"
 dependencies = [
  "half",
  "serde",
