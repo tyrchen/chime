@@ -1192,3 +1192,45 @@ fn finalize_interleaves_full_span_overflow_before_rare_single_char_tail() {
          char tail (`剂` at {rare_single_pos}): {out:?}"
     );
 }
+
+#[test]
+fn single_accidental_bound_polyphone_habit_does_not_resurface() {
+    let mut lex = Lexicon::new();
+    lex.insert_pinyin_word("我", "wo", -1.5, false);
+    lex.insert_pinyin_word("给", "ji", -4.0, false);
+    lex.insert_pinyin_word("给", "gei", -2.0, false);
+    lex.insert_pinyin_word("急", "ji", -3.8, false);
+    lex.insert_pinyin_word("用", "yong", -2.2, false);
+    lex.insert_pinyin_word("急用", "ji yong", -4.5, false);
+    lex.insert_pinyin_word("即用", "ji yong", -5.2, false);
+    lex.insert_pinyin_word("既用", "ji yong", -5.5, false);
+    lex.insert_pinyin_word("机用", "ji yong", -5.8, false);
+    lex.insert_pinyin_word("计用", "ji yong", -6.0, false);
+    lex.insert_pinyin_word("集用", "ji yong", -6.1, false);
+    lex.insert_pinyin_word("我给", "wo gei", -3.0, false);
+    lex.insert_pinyin_word("给予", "ji yu", -4.0, false);
+
+    let mut store = UserStore::new();
+    // Simulate a single historical accidental Top-1 commit of `wojiyong -> 我给用`.
+    store.record_commit("wojiyong", "我给用", "com.mitchellh.ghostty", 1_798_314_857);
+    let decoder = LatticeDecoder::new();
+    let ctx = DecodeContext {
+        now_epoch_secs: 1_798_315_000,
+        ..DecodeContext::default()
+    };
+    let out = decoder.decode("wojiyong", &lex, &store, &ctx);
+    assert_eq!(out[0].text, "我急用");
+    assert!(
+        !out.iter().take(5).any(|c| c.text == "我给用"),
+        "single accidental commit of unlexiconed bound polyphone stitch must not resurface into \
+         top 5: {out:?}"
+    );
+
+    // Counter-example: genuine static compound `给予` (`wojiyu -> 我给予`) is preserved.
+    store.record_commit("wojiyu", "我给予", "com.mitchellh.ghostty", 1_798_314_857);
+    let out_compound = decoder.decode("wojiyu", &lex, &store, &ctx);
+    assert!(
+        out_compound.iter().take(3).any(|c| c.text == "我给予"),
+        "valid compound `我给予` must remain eligible: {out_compound:?}"
+    );
+}

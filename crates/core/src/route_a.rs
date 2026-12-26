@@ -481,7 +481,9 @@ impl ChimeEngine {
                 let floor = best_neural_score + 0.15 + weight_bonus * 0.15;
                 return (Some(floor), 0.0);
             }
-            if (auth.commit_count >= 2 && auth.decayed_weight >= 1.2) || auth.is_custom_phrase {
+            if (auth.commit_count >= 2 && auth.decayed_weight >= 1.2)
+                || (auth.is_custom_phrase && auth.is_consolidated)
+            {
                 let floor = best_neural_score - 0.15 + weight_bonus * 0.10;
                 return (Some(floor), 0.0);
             }
