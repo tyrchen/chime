@@ -453,29 +453,38 @@ impl LatticeDecoder {
                 } else {
                     reranker.score_batch(ctx.left_context, ctx.app_bundle_id, &batch)
                 };
-                let min_bonus = bonuses.iter().copied().fold(0.0_f32, f32::min);
-                let mut scored_mask = vec![false; full_candidates.len()];
-                let mut env_after = f32::NEG_INFINITY;
-                for (&idx, &bonus) in scored_indices.iter().zip(bonuses.iter()) {
-                    full_candidates[idx].score += bonus;
-                    env_after = env_after.max(full_candidates[idx].score);
-                    scored_mask[idx] = true;
-                }
-                let unscored_shift = (min_bonus - 0.40).min(-0.40);
-                for (idx, cand) in full_candidates.iter_mut().enumerate() {
-                    if !scored_mask[idx]
-                        && (contextual_single_syl || cand.kind != MatchKind::Completion)
-                    {
-                        cand.score += unscored_shift;
+                let has_any_finite = bonuses.iter().any(|b| b.is_finite());
+                if has_any_finite {
+                    let min_bonus = bonuses
+                        .iter()
+                        .copied()
+                        .filter(|b| b.is_finite())
+                        .fold(0.0_f32, f32::min);
+                    let mut scored_mask = vec![false; full_candidates.len()];
+                    let mut env_after = f32::NEG_INFINITY;
+                    for (&idx, &bonus) in scored_indices.iter().zip(bonuses.iter()) {
+                        if bonus.is_finite() {
+                            full_candidates[idx].score += bonus;
+                            env_after = env_after.max(full_candidates[idx].score);
+                            scored_mask[idx] = true;
+                        }
                     }
-                }
-                // Envelope-preserving calibration: keep exact pairwise differences among all
-                // scored candidates while anchoring their maximum score to `env_before`.
-                let drift = env_after - env_before;
-                if drift.is_finite() {
-                    for cand in &mut full_candidates {
-                        if contextual_single_syl || cand.kind != MatchKind::Completion {
-                            cand.score -= drift;
+                    let unscored_shift = (min_bonus - 0.40).min(-0.40);
+                    for (idx, cand) in full_candidates.iter_mut().enumerate() {
+                        if !scored_mask[idx]
+                            && (contextual_single_syl || cand.kind != MatchKind::Completion)
+                        {
+                            cand.score += unscored_shift;
+                        }
+                    }
+                    // Envelope-preserving calibration: keep exact pairwise differences among all
+                    // scored candidates while anchoring their maximum score to `env_before`.
+                    let drift = env_after - env_before;
+                    if env_after.is_finite() && env_before.is_finite() && drift.is_finite() {
+                        for cand in &mut full_candidates {
+                            if contextual_single_syl || cand.kind != MatchKind::Completion {
+                                cand.score -= drift;
+                            }
                         }
                     }
                 }
