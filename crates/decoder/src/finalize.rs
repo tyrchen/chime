@@ -696,7 +696,20 @@ impl LatticeDecoder {
             );
             for (cand, bonus) in single_char_cands[..top_k].iter_mut().zip(bonuses) {
                 if bonus.is_finite() {
-                    let next_score = cand.score + bonus;
+                    let bound_pen = if cand.consumed_bytes < n
+                        && cand.consumed_bytes <= lower_all.len()
+                        && lower_all.is_char_boundary(cand.consumed_bytes)
+                        && cand.text.chars().next().is_some_and(|ch| {
+                            chime_phonetics::is_bound_archaic_polyphone_reading(
+                                ch,
+                                &lower_all[..cand.consumed_bytes],
+                            )
+                        }) {
+                        -6.5
+                    } else {
+                        0.0
+                    };
+                    let next_score = cand.score + bonus + bound_pen;
                     if next_score.is_finite() {
                         cand.score = next_score;
                     }
@@ -711,8 +724,35 @@ impl LatticeDecoder {
             });
         }
 
+        // On multi-syllable queries, place the top 6 everyday single chars of syllable #1 first,
+        // then interleave `overflow_full` (remaining full-span alternatives #2..#8) BEFORE the
+        // 40-180 rare Unihan single-character tail so desired full-span words always appear on
+        // Page 1-2 instead of Page 8+ while keeping every rare character reachable!
+        let front_single_char_cap: usize = 6;
+        let mut deferred_single_chars: Vec<Candidate> = Vec::new();
+        let mut front_singles_added = 0usize;
         for sc in single_char_cands {
+            if !is_single_syllable_input && front_singles_added >= front_single_char_cap {
+                deferred_single_chars.push(sc);
+                continue;
+            }
             if !is_single_syllable_input && full_candidates.len() >= 180 {
+                break;
+            }
+            if !full_candidates.iter().any(|c| c.text == sc.text) {
+                full_candidates.push(sc);
+                front_singles_added += 1;
+            }
+        }
+
+        for extra in overflow_full {
+            if !full_candidates.iter().any(|c| c.text == extra.text) {
+                full_candidates.push(extra);
+            }
+        }
+
+        for sc in deferred_single_chars {
+            if full_candidates.len() >= 180 {
                 break;
             }
             if !full_candidates.iter().any(|c| c.text == sc.text) {
@@ -813,12 +853,6 @@ impl LatticeDecoder {
                         }
                     }
                 }
-            }
-        }
-
-        for extra in overflow_full {
-            if !full_candidates.iter().any(|c| c.text == extra.text) {
-                full_candidates.push(extra);
             }
         }
 
