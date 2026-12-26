@@ -58,10 +58,8 @@ pub(super) const STREAM_SPEECH_WAKE_SAMPLES: usize = (SAMPLE_RATE * 4) / 100;
 ///   `StreamCache` stays warm for `fn_up` even when another GPU workload is running concurrently.
 /// - Long utterances (`>= 8 s`) enforce a `<= 50%` GPU duty-cycle breather (`60..=480 ms`) so
 ///   160-token KV prefills never pin Metal continuously (GitHub #101).
-pub(super) fn preview_gpu_cooldown(
-    active_pcm_samples: usize,
-    preview_elapsed: Duration,
-) -> Duration {
+#[must_use]
+pub fn preview_gpu_cooldown(active_pcm_samples: usize, preview_elapsed: Duration) -> Duration {
     if active_pcm_samples < SAMPLE_RATE * 8 {
         Duration::from_millis(35)
     } else {
@@ -78,7 +76,8 @@ pub(super) fn preview_gpu_cooldown(
 /// - Once speech stops (`trailing_silence >= 0.25 s`), allows at most ONE final settling preview so
 ///   the trailing syllable and punctuation stabilize, then parks previews at 0% GPU until new
 ///   speech resumes.
-pub(super) fn should_trigger_streaming_preview(
+#[must_use]
+pub fn should_trigger_streaming_preview(
     active_pcm_len: usize,
     trailing_silence_samples: usize,
     last_preview_samples: usize,
@@ -140,7 +139,8 @@ pub(super) const IDLE_SILENCE_RING_SAMPLES: usize = (SAMPLE_RATE * 40) / 100;
 
 /// Returns `true` when `text` ends cleanly on terminal sentence punctuation (`。/？/！/.?!`),
 /// excluding decimal numbers (`0.32`).
-pub(super) fn ends_with_terminal_sentence_punct(text: &str) -> bool {
+#[must_use]
+pub fn ends_with_terminal_sentence_punct(text: &str) -> bool {
     let trimmed = text.trim_end_matches(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | '”' | '’' | '）' | ')' | '」' | '』')
     });
@@ -160,7 +160,8 @@ pub(super) fn ends_with_terminal_sentence_punct(text: &str) -> bool {
 /// Scanning `active_pcm` directly from the tail is completely invariant to `CoreAudio` callback
 /// chunk size (`20 ms`, `32 ms`, `100 ms`), so continuous speech NEVER gets misclassified as
 /// silence even when `CoreAudio` delivers sub-60 ms callbacks or attenuated audio.
-pub(super) fn trailing_silence_samples_from_tail(pcm: &[f32]) -> usize {
+#[must_use]
+pub fn trailing_silence_samples_from_tail(pcm: &[f32]) -> usize {
     const FRAME_SAMPLES: usize = SAMPLE_RATE / 50; // 20 ms (320 samples)
     const MAX_SILENCE_RMS_THRESHOLD: f32 = 0.0025;
     let full_frames = pcm.len() / FRAME_SAMPLES;

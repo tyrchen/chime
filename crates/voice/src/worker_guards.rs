@@ -11,10 +11,14 @@ pub(crate) const APPEND_PREFIX: &str = "[APPEND]";
 pub(crate) const REWRITE_PREFIX: &str = "[REWRITE]";
 pub(crate) const NOOP_PREFIX: &str = "[NOOP]";
 
+/// Parsed MECE 3-action instruction emitted by Chime Deliver Protocol v1.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DeliverAction<'a> {
+pub enum DeliverAction<'a> {
+    /// Append new transcript text to the document.
     Append(&'a str),
+    /// Rewrite the previous utterance in-place.
     Rewrite(&'a str),
+    /// Emit nothing (silence/echo/filler-only).
     Noop,
 }
 
@@ -22,7 +26,8 @@ pub(crate) enum DeliverAction<'a> {
 ///
 /// Safety invariant: when `allow_rewrite` is `false` (no `prev:` utterance was provided to the
 /// model), `[REWRITE]` is downgraded to `Append` so the host can never delete unrelated text.
-pub(crate) fn parse_deliver_output(raw: &str, allow_rewrite: bool) -> DeliverAction<'_> {
+#[must_use]
+pub fn parse_deliver_output(raw: &str, allow_rewrite: bool) -> DeliverAction<'_> {
     let trimmed = raw.trim();
     if trimmed == NOOP_PREFIX || trimmed.starts_with(NOOP_PREFIX) {
         return DeliverAction::Noop;
@@ -73,10 +78,9 @@ pub(crate) fn parse_deliver_output(raw: &str, allow_rewrite: bool) -> DeliverAct
 /// Builds the Pass 2 `mode: deliver` system prompt strictly from unified phonetic RAG hits
 /// (covering CJK, ASCII/alphanumeric, `.imepack` dictionaries, and active-screen entities through
 /// one single `PhoneticMemoryIndex` retrieval path — never injecting unfiltered global terms).
-pub(crate) fn build_deliver_system_prompt_with_rag(
-    rag_terms: &[String],
-    prev_commit: &str,
-) -> String {
+/// Builds the Pass 2 `mode: deliver` system prompt strictly from unified phonetic RAG hits.
+#[must_use]
+pub fn build_deliver_system_prompt_with_rag(rag_terms: &[String], prev_commit: &str) -> String {
     let mut lines = Vec::with_capacity(3);
     lines.push("mode: deliver".to_string());
 
@@ -185,7 +189,9 @@ pub(crate) fn count_substantive_chars(text: &str) -> usize {
 /// Therefore semantic `[NOOP]`/`CANCEL` is abolished: empty discard is ONLY permitted when `draft`
 /// contains **0** substantive characters (empty, pure punctuation, or pure hesitation fillers
 /// `呃`/`嗯`/`啊`/`哦`/`额`/`um`/`uh`/`hmm`).
-pub(crate) fn should_allow_noop(draft: &str) -> bool {
+/// Returns `true` when `draft` contains no substantive speech and `[NOOP]` is permitted.
+#[must_use]
+pub fn should_allow_noop(draft: &str) -> bool {
     const EN_FILLERS: &[&str] = &["um", "uh", "hmm", "hm", "er", "ah", "eh", "mm"];
     let trimmed = draft.trim();
     if trimmed.is_empty() {
@@ -380,7 +386,9 @@ pub(crate) fn dropped_trailing_clause(draft: &str, body: &str) -> bool {
 /// (e.g. flight-recorder #73: `"骨架的，呃，那两个字是骨头的骨和架构的架。"` or
 /// `"骨头的骨，架子的架。"`) that Pass 2 is SUPPOSED to elide cleanly after disambiguating the
 /// target word in the preceding sentence.
-pub(crate) fn is_character_gloss_sentence(seg: &str) -> bool {
+/// Returns `true` when `seg` is a Mode-K Chinese character-gloss definition (e.g. `口天吴`).
+#[must_use]
+pub fn is_character_gloss_sentence(seg: &str) -> bool {
     const EXPLICIT_GLOSS_MARKERS: &[&str] = &[
         "那两个字是",
         "这两个字是",
@@ -427,7 +435,9 @@ pub(crate) fn is_character_gloss_sentence(seg: &str) -> bool {
 /// (`>= 6` substantive chars ending in `？`/`！`/`。`, e.g. live flight-recorder #15:
 /// `"你觉得这个方向如何？呃，好好点评一下……"` -> `"好好点评一下……"`) without any explicit
 /// contradiction/restart cue.
-pub(crate) fn is_severe_append_truncation(draft: &str, body: &str) -> bool {
+/// Returns `true` when Pass 2 `[APPEND]` output severely truncates or swallows `draft`.
+#[must_use]
+pub fn is_severe_append_truncation(draft: &str, body: &str) -> bool {
     const FULL_RESTART_CUES: &[&str] = &[
         "重新说，",
         "重说一遍，",
@@ -545,7 +555,9 @@ pub(crate) fn is_severe_append_truncation(draft: &str, body: &str) -> bool {
 /// Validates whether a Pass 2 `[REWRITE]` output is a genuine edit of `prev` rather than a false
 /// rewrite that silently swallows `draft` (`body == prev`, flight-recorder #9) or erases `prev`
 /// on a normal continuation (`#6`).
-pub(crate) fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bool {
+/// Returns `true` when Pass 2 `[REWRITE]` output is a valid, non-destructive rewrite of `prev`.
+#[must_use]
+pub fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bool {
     const DELETE_CUES: &[&str] = &[
         "删掉",
         "去掉",
@@ -670,7 +682,9 @@ pub(crate) fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bo
 ///    `prev="明天上午九点"`, `draft="十点"`, mis-tagged `[APPEND]明天上午十点`).
 ///
 /// Callers then retry Pass 2 cleanly with `prev = ""` (preserving all `rag_hits`).
-pub(crate) fn has_appended_prev_leak(prev: &str, draft: &str, body: &str) -> bool {
+/// Returns `true` when an `[APPEND]` body erroneously echoes `prev` content.
+#[must_use]
+pub fn has_appended_prev_leak(prev: &str, draft: &str, body: &str) -> bool {
     let to_sub = |s: &str| -> Vec<char> {
         s.chars()
             .filter(|c| c.is_alphanumeric())
@@ -758,7 +772,9 @@ pub(crate) fn has_appended_prev_leak(prev: &str, draft: &str, body: &str) -> boo
 /// Repairs a rare 4-bit decoder stutter hallucination where Pass 2 duplicates a CJK character
 /// (`XX`, e.g. `大相径径`) that appeared as a distinct bigram `XY` (`大相径庭`) in the Pass 1
 /// draft.
-pub(crate) fn repair_doubled_char_hallucination(draft: &str, body: &str) -> String {
+/// Repairs doubled-character hallucination artifacts relative to `draft`.
+#[must_use]
+pub fn repair_doubled_char_hallucination(draft: &str, body: &str) -> String {
     let b_chars: Vec<char> = body.chars().collect();
     if b_chars.len() < 3 {
         return body.to_string();
