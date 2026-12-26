@@ -136,10 +136,10 @@ impl EntityContextBus {
         let compact_key = if is_ascii {
             let key: String = trimmed
                 .bytes()
-                .filter(u8::is_ascii_alphabetic)
+                .filter(u8::is_ascii_alphanumeric)
                 .map(|b| char::from(b.to_ascii_lowercase()))
                 .collect();
-            if key.len() < 2 || key.len() > 28 {
+            if key.len() < 2 || key.len() > 28 || !key.bytes().any(|b| b.is_ascii_alphabetic()) {
                 return false;
             }
             key

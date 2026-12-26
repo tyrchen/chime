@@ -841,12 +841,12 @@ impl LatticeDecoder {
                     let user_bonus = if is_single_char && !is_full_span_edge {
                         0.0
                     } else {
-                        let raw_boost = user_store.score_boost(
+                        let raw_boost = crate::finite_or_zero(user_store.score_boost(
                             raw_slice,
                             &entry.surface,
                             app_bundle_id,
                             now_secs,
-                        );
+                        ));
                         if is_single_char && lone_initial {
                             // Stage-2 reranking never runs for a lone consonant, so there is no
                             // window to protect. A wider ceiling lets the pick count keep
