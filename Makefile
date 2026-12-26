@@ -98,20 +98,35 @@ swift-test:
 e2e:
 	@cargo test \
 		--test phonetics_e2e \
+		--test phonetics_deep_e2e \
 		--test decoder_e2e \
+		--test decoder_deep_e2e \
 		--test session_lifecycle_e2e \
+		--test session_lifecycle_deep_e2e \
 		--test route_a_context_e2e \
+		--test route_a_context_deep_e2e \
 		--test lexicon_io_e2e \
+		--test lexicon_io_deep_e2e \
 		--test user_store_evolution_e2e \
+		--test user_store_evolution_deep_e2e \
 		--test sync_config_e2e \
+		--test sync_config_deep_e2e \
 		--test metal_bi12l_e2e \
+		--test metal_bi12l_deep_e2e \
 		--test neural_pipeline_e2e \
+		--test neural_pipeline_deep_e2e \
 		--test audio_vad_e2e \
+		--test audio_vad_deep_e2e \
 		--test voice_rag_protocol_e2e \
+		--test voice_rag_protocol_deep_e2e \
 		--test voice_session_e2e \
+		--test voice_session_deep_e2e \
 		--test rewrite_itn_guards_e2e \
+		--test rewrite_itn_guards_deep_e2e \
 		--test ffi_abi_e2e \
-		--test cli_e2e
+		--test ffi_abi_deep_e2e \
+		--test cli_e2e \
+		--test cli_deep_e2e
 	@$(MAKE) swift-test
 
 build-models:

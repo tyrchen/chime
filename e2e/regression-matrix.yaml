@@ -1,5 +1,5 @@
-# Chime macOS / Cross-Layer Regression Matrix (`clade:VP-52`, `UMEM-01MA7VK4XNZJZ9AP5DZ6GJHEAV`)
-# Maps REG-001..REG-032 1:1 to Swift XCTest E2E and regression tests verified by `make swift-test` / `make e2e`.
+# Chime macOS / Cross-Layer Regression Matrix (`clade:VP-52`, `clade:VP-54`, `UMEM-01MA7VK4XNZJZ9AP5DZ6GJHEAV`)
+# Maps REG-001..REG-080 1:1 to Swift XCTest E2E and regression tests verified by `make swift-test` / `make e2e`.
 version: 1
 suite: ChimeIMETests
 entries:
@@ -163,3 +163,244 @@ entries:
     test: ClientInputTests/testControllerSlotStoreFullLifecycleClosure
     area: lifecycle-slot-store
     summary: ControllerSlotStore 8-dimension Full Lifecycle Closure invariants
+  - id: REG-033
+    e2e_id: E2E-977
+    test: EndToEndDeepLifecycleTests/testModifierToggleLeftShiftOnlyIgnoresRightShift
+    area: modifier-chords
+    summary: Left Shift toggle rule ignores Right Shift taps
+  - id: REG-034
+    e2e_id: E2E-978
+    test: EndToEndDeepLifecycleTests/testModifierToggleRightShiftOnlyIgnoresLeftShift
+    area: modifier-chords
+    summary: Right Shift toggle rule ignores Left Shift taps
+  - id: REG-035
+    e2e_id: E2E-979
+    test: EndToEndDeepLifecycleTests/testModifierToggleBothControlLeftAndRightTap
+    area: modifier-chords
+    summary: Both Control toggle rule recognizes left and right Control taps
+  - id: REG-036
+    e2e_id: E2E-980
+    test: EndToEndDeepLifecycleTests/testModifierToggleDisabledRuleNeverToggles
+    area: modifier-chords
+    summary: Disabled modifier toggle rule never flips language mode
+  - id: REG-037
+    e2e_id: E2E-981
+    test: EndToEndDeepLifecycleTests/testModifierToggleLongHoldDoesNotFlipLanguage
+    area: modifier-chords
+    summary: Long modifier hold past tap threshold does not flip language on release
+  - id: REG-038
+    e2e_id: E2E-982
+    test: EndToEndDeepLifecycleTests/testCapsLockNonCapsKeyCodeIgnored
+    area: modifier-caps-lock
+    summary: Caps Lock toggle state ignores non-CapsLock hardware key codes
+  - id: REG-039
+    e2e_id: E2E-983
+    test: EndToEndDeepLifecycleTests/testCapsLockCooldownSuppressesImmediateBounce
+    area: modifier-caps-lock
+    summary: Caps Lock cooldown suppresses immediate hardware bounce within window
+  - id: REG-040
+    e2e_id: E2E-984
+    test: EndToEndDeepLifecycleTests/testInputSourcePolicyDisabledResetPreservesInlineEnglish
+    area: input-source-policy
+    summary: Disabled Chinese auto-reset policy preserves inline English across switches
+  - id: REG-041
+    e2e_id: E2E-985
+    test: EndToEndDeepLifecycleTests/testInputSourcePolicyChineseModeNeedsNoReset
+    area: input-source-policy
+    summary: Input source activation policy does not fire redundant reset in Chinese mode
+  - id: REG-042
+    e2e_id: E2E-986
+    test: EndToEndDeepLifecycleTests/testVoiceTriggerHoldModeArmStartAndReleaseFinish
+    area: voice-trigger
+    summary: Voice trigger hold mode arms on press and finishes on release
+  - id: REG-043
+    e2e_id: E2E-987
+    test: EndToEndDeepLifecycleTests/testVoiceTriggerToggleModeStartAndStop
+    area: voice-trigger
+    summary: Voice trigger toggle mode arms on press, starts hands-free on clean release, and stops on next press
+  - id: REG-044
+    e2e_id: E2E-988
+    test: EndToEndDeepLifecycleTests/testMenuIconRendererAllSingleAndDoubleCharGlyphsValidTemplate
+    area: menu-bar-badge
+    summary: Menu bar badge renderer generates valid template images for single and double char glyphs
+  - id: REG-045
+    e2e_id: E2E-989
+    test: EndToEndDeepLifecycleTests/testSlotStoreTenControllersChurnAndActiveTracking
+    area: lifecycle-slot-store
+    summary: ControllerSlotStore tracks active key and session IDs across ten controllers churn
+  - id: REG-046
+    e2e_id: E2E-990
+    test: EndToEndDeepLifecycleTests/testSlotStoreReactivateExistingControllerReusesSession
+    area: lifecycle-slot-store
+    summary: Reactivating an existing controller reuses its session without reallocating
+  - id: REG-047
+    e2e_id: E2E-991
+    test: EndToEndDeepLifecycleTests/testBridgeShuangpinConfigSwitchAndDecodeViaFFI
+    area: ffi-bridge
+    summary: Switching Shuangpin scheme via FFI config JSON decodes Xiaohe keystrokes end to end
+  - id: REG-048
+    e2e_id: E2E-992
+    test: EndToEndDeepLifecycleTests/testBridgeToggleEnglishAndPunctuationViaFFI
+    area: ffi-bridge
+    summary: Inline English toggle roundtrip via CChimeFFI bridge
+  - id: REG-049
+    e2e_id: E2E-993
+    test: EndToEndDeepLifecycleTests/testBridgeConfusionCrudAndEvolutionStatusViaFFI
+    area: ffi-bridge
+    summary: Personal confusion CRUD and evolution status JSON roundtrip via CChimeFFI
+  - id: REG-050
+    e2e_id: E2E-994
+    test: EndToEndDeepLifecycleTests/testBridgeVoicePolishAndIntentClassifierViaFFI
+    area: ffi-bridge
+    summary: Voice polish text and selection intent classification via CChimeFFI
+  - id: REG-051
+    e2e_id: E2E-995
+    test: EndToEndDeepLifecycleTests/testSurroundingSyncStateTransitionsAcrossRealAndStubClients
+    area: surrounding-context
+    summary: Surrounding sync state handles empty initial fields and real client bilateral sync
+  - id: REG-052
+    e2e_id: E2E-996
+    test: EndToEndDeepLifecycleTests/testSurroundingRangeStartMiddleEndOfDocument
+    area: surrounding-context
+    summary: Surrounding range clears left context at document start and suppresses right probe at document end
+  - id: REG-053
+    e2e_id: E2E-997
+    test: EndToEndDeepLifecycleTests/testVoiceModelPackReinstallAndVersionOverwrite
+    area: voice-pack-storage
+    summary: Voice model pack clean reinstall, version overwrite, and full removal
+  - id: REG-054
+    e2e_id: E2E-998
+    test: EndToEndDeepLifecycleTests/testInputSourceRegistrarPreservesUnrelatedThirdPartySources
+    area: macos15-registration
+    summary: HIToolbox deduplication preserves unrelated third-party input sources
+  - id: REG-055
+    e2e_id: E2E-999
+    test: EndToEndDeepLifecycleTests/testVoiceResamplerPreservesDCAndSinusoidRange
+    area: voice-audio
+    summary: 48 kHz to 16 kHz voice resampler preserves DC offset and amplitude range
+  - id: REG-056
+    e2e_id: E2E-1000
+    test: EndToEndDeepLifecycleTests/testCandidateAppearanceScaleAcrossFontSizes13To48
+    area: appearance-geometry
+    summary: Candidate panel cell height and concentric radii scale cleanly across font sizes 13 to 48
+  - id: REG-057
+    e2e_id: E2E-1001
+    test: EndToEndDeepLifecycleTests/testMenuCustomGlyphResolutionIdempotency
+    area: menu-bar-badge
+    summary: Custom menu bar glyph sanitization is idempotent
+  - id: REG-058
+    e2e_id: E2E-1002
+    test: EndToEndDeepLifecycleTests/testResamplerIdentityAt16kHzTargetRate
+    area: voice-audio
+    summary: Voice resampler is identity at 16 kHz target rate
+  - id: REG-059
+    e2e_id: E2E-1003
+    test: EndToEndDeepLifecycleTests/testResamplerPolarityInversionSymmetry
+    area: voice-audio
+    summary: Voice resampler obeys polarity inversion symmetry
+  - id: REG-060
+    e2e_id: E2E-1004
+    test: EndToEndDeepLifecycleTests/testCornerStyleRadiiMonotonicWithPanelRadius
+    area: appearance-geometry
+    summary: Concentric corner radii are monotonic with panel radius
+  - id: REG-061
+    e2e_id: E2E-1005
+    test: EndToEndDeepLifecycleTests/testCornerStyleNonNegativeInvariantAcrossAllInputs
+    area: appearance-geometry
+    summary: Corner style radii remain finite and non-negative across extreme inputs
+  - id: REG-062
+    e2e_id: E2E-1006
+    test: EndToEndDeepLifecycleTests/testSurroundingRangeNeverExceedsDocumentLength
+    area: imk-safety
+    summary: Surrounding range left and right spans never exceed valid document length
+  - id: REG-063
+    e2e_id: E2E-1007
+    test: EndToEndDeepLifecycleTests/testSlotStoreDeactivateMissingControllerReturnsZero
+    area: lifecycle-slot-store
+    summary: Deactivating an unknown controller returns nil safely
+  - id: REG-064
+    e2e_id: E2E-1008
+    test: EndToEndDeepLifecycleTests/testInputSourceRegistrarSanitizeNilWhenNoDuplicatePresent
+    area: macos15-registration
+    summary: HIToolbox sanitizer returns nil when no duplicate entry exists
+  - id: REG-065
+    e2e_id: E2E-1009
+    test: EndToEndDeepLifecycleTests/testVoiceTriggerUnknownOrActivityDuringPressNeverLatches
+    area: voice-trigger
+    summary: Keyboard activity during voice trigger press prevents accidental hands-free latch
+  - id: REG-066
+    e2e_id: E2E-1010
+    test: EndToEndDeepLifecycleTests/testDiagnosticsSummaryDeterministicAndContainsVersion
+    area: diagnostics-privacy
+    summary: Diagnostics summary output is deterministic and non-empty
+  - id: REG-067
+    e2e_id: E2E-1011
+    test: EndToEndDeepLifecycleTests/testVoiceModelPackRemoveAllIsIdempotentOnEmptyRoot
+    area: voice-pack-storage
+    summary: VoiceModelPack.removeAll is idempotent on empty directories
+  - id: REG-068
+    e2e_id: E2E-1012
+    test: EndToEndDeepLifecycleTests/testBridgeValidNextPinyinKeysMatchesIdleZeroContract
+    area: ffi-bridge
+    summary: C-ABI valid_next_pinyin_keys returns zero when idle and valid continuation bitmask while composing
+  - id: REG-069
+    e2e_id: E2E-1013
+    test: EndToEndDeepLifecycleTests/testResamplerEmptyZeroAndNaNRatesSafe
+    area: voice-audio
+    summary: Voice resampler returns empty safely for empty buffers, zero rates, and NaN rates
+  - id: REG-070
+    e2e_id: E2E-1014
+    test: EndToEndDeepLifecycleTests/testResamplerVeryHighRate192kHzDownsamplesCleanly
+    area: voice-audio
+    summary: Voice resampler downsamples 192 kHz studio audio to 16 kHz with finite outputs
+  - id: REG-071
+    e2e_id: E2E-1015
+    issue: "#123"
+    test: EndToEndDeepLifecycleTests/testSurroundingRangeSelectionBeyondDocLengthClampedSafely
+    area: imk-safety
+    summary: Electron/WeChat stale documentLength smaller than selection keeps bounded left read and omits right probe
+  - id: REG-072
+    e2e_id: E2E-1016
+    test: EndToEndDeepLifecycleTests/testMenuIconRendererEmojiBidiAndZeroWidthSanitization
+    area: menu-bar-badge
+    summary: Menu icon renderer sanitizes emoji, BiDi controls, NUL, and zero-width characters
+  - id: REG-073
+    e2e_id: E2E-1017
+    test: EndToEndDeepLifecycleTests/testModifierToggleRapidAlternatingChordsNeverFlip
+    area: modifier-chords
+    summary: Rapid alternating modifier chords with non-modifier activity never flip language mode
+  - id: REG-074
+    e2e_id: E2E-1018
+    test: EndToEndDeepLifecycleTests/testVoiceModelPackIncompleteDirectoryRejected
+    area: voice-pack-storage
+    summary: VoiceModelPack rejects partial directories missing required files
+  - id: REG-075
+    e2e_id: E2E-1019
+    test: EndToEndDeepLifecycleTests/testSlotStoreUpdateMissingSlotIsSafeNoop
+    area: lifecycle-slot-store
+    summary: Updating a non-existent controller slot is a safe no-op
+  - id: REG-076
+    e2e_id: E2E-1020
+    test: EndToEndDeepLifecycleTests/testCapsLockRapid100TogglesRemainStable
+    area: modifier-caps-lock
+    summary: 100 consecutive spaced Caps Lock toggles remain deterministic and stable
+  - id: REG-077
+    e2e_id: E2E-1021
+    test: EndToEndDeepLifecycleTests/testVoiceTriggerDisarmedHoldReleaseIsNoop
+    area: voice-trigger
+    summary: Disarmed hold release never emits finishHold
+  - id: REG-078
+    e2e_id: E2E-1022
+    test: EndToEndDeepLifecycleTests/testBridgeNullAndInvalidSessionCallsSafeFromSwift
+    area: ffi-bridge
+    summary: Null handle and invalid session FFI calls return safe fallbacks from Swift
+  - id: REG-079
+    e2e_id: E2E-1023
+    test: EndToEndDeepLifecycleTests/testCornerStyleNaNPanelRadiusGuardedSafely
+    area: appearance-geometry
+    summary: NaN panelRadius is guarded so non-finite radii never leak to SwiftUI
+  - id: REG-080
+    e2e_id: E2E-1024
+    test: EndToEndDeepLifecycleTests/testInputSourceRegistrarEmptyLegacyListReturnsNil
+    area: macos15-registration
+    summary: Empty legacy HIToolbox enabled sources list returns nil without writes
