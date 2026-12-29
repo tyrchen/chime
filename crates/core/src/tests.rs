@@ -3147,3 +3147,60 @@ fn reg287_universal_polyphone_grounding_vetoes_false_word_readings_in_route_a_me
     );
     assert_eq!(merged_qiansheng[0].text, "千乘");
 }
+
+#[cfg(feature = "neural-mlx")]
+#[test]
+fn reg289_raw_canonical_pinyin_never_enters_candidates_even_if_historically_in_user_habits() {
+    let mut engine = make_reg_engine(ChimeConfig::default());
+    let now = 1_798_536_000_u64;
+
+    // Simulate historical pollution where `('shengji', 'shengji')` was recorded in `user_habits`.
+    engine
+        .user_store
+        .record_commit("shengji", "shengji", "com.mitchellh.ghostty", now - 30);
+
+    // 1. Stage-1 decode must NOT surface raw lowercase Pinyin `shengji` in candidates.
+    let s1 = engine.decode_stateless("shengji", "", "com.mitchellh.ghostty");
+    assert!(
+        !s1.iter().any(|c| c.text.eq_ignore_ascii_case("shengji")),
+        "raw canonical Pinyin `shengji` must not occupy Stage-1 candidates, got {:?}",
+        s1.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 2. Route-A merge must ALSO exclude raw canonical Pinyin `shengji` even if passed in.
+    let merged = engine.merge_route_a_candidates(
+        "com.mitchellh.ghostty",
+        "",
+        "shengji",
+        now,
+        &[
+            make_stage1_cand("升级", -3.45, MatchKind::Exact, 7),
+            make_stage1_cand("shengji", -1.31, MatchKind::Exact, 7),
+            make_stage1_cand("省级", -3.91, MatchKind::Exact, 7),
+            make_stage1_cand("生", -12.41, MatchKind::Exact, 5),
+        ],
+        vec![
+            make_neural_cand("升级", -4.22, 0.0, true, 7),
+            make_neural_cand("shengji", -6.00, 0.0, true, 7),
+            make_neural_cand("省级", -13.59, 0.0, true, 7),
+        ],
+    );
+    assert!(
+        !merged
+            .iter()
+            .any(|c| c.text.eq_ignore_ascii_case("shengji")),
+        "raw canonical Pinyin `shengji` must never occupy any candidate slot, got {:?}",
+        merged.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 3. Boundary counter-example: genuine non-Pinyin tech word (`tensa`) is still preserved.
+    engine
+        .user_store
+        .record_commit("tensa", "tensa", "com.mitchellh.ghostty", now - 10);
+    let s1_en = engine.decode_stateless("tensa", "", "com.mitchellh.ghostty");
+    assert!(
+        s1_en.iter().any(|c| c.text == "tensa"),
+        "non-Pinyin English/tech word `tensa` must remain in candidates, got {:?}",
+        s1_en.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+}

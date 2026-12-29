@@ -1474,3 +1474,8 @@ entries:
     test: chime_neural::tests::reg288_format_lm_left_context_preserves_turn_boundaries_without_smashing_lines
     area: turn-boundary-context
     summary: format_lm_left_context preserves Enter turn boundaries as Chinese period terminators instead of stripping trailing newlines into mid-clause smashes
+  - id: REG-289
+    e2e_id: E2E-4121
+    test: chime_core::tests::reg289_raw_canonical_pinyin_never_enters_candidates_even_if_historically_in_user_habits
+    area: candidate-hygiene
+    summary: Raw lowercase canonical non-English Pinyin (shengji) never enters Stage-1/Route-A candidates or user_habits since Return commits raw preedit directly

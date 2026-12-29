@@ -209,8 +209,17 @@ impl LatticeDecoder {
                     (lower_all.as_str(), direct)
                 }
             };
+        let is_raw_pinyin = raw_input.len() >= 2
+            && raw_input.bytes().all(|b| b.is_ascii_lowercase())
+            && chime_phonetics::can_segment_exact(raw_input)
+            && !lexicon.is_known_valid_english(raw_input);
         for (surf, weight) in custom_phrases {
             if is_single_syllable_input && surf.chars().count() > 1 {
+                continue;
+            }
+            // Never echo raw lowercase canonical Pinyin (`shengji`, `nihao`) from `user_habits`
+            // into numbered candidate slots: pressing Return always commits raw Pinyin verbatim.
+            if is_raw_pinyin && surf.eq_ignore_ascii_case(raw_input) {
                 continue;
             }
             // Guard against a single accidental Top-1 commit of a bound/archaic polyphone
@@ -944,8 +953,15 @@ impl LatticeDecoder {
             }
         }
 
-        // Always keep raw input fallback so user is never trapped.
-        if !full_candidates.iter().any(|c| c.text == raw_input) {
+        // Keep raw input fallback only when non-Pinyin/English or when no non-completion
+        // candidates exist; pure lowercase canonical Pinyin (`shengji`, `nihao`) is committed via
+        // Return directly and must not occupy candidate slots.
+        let has_non_completion = full_candidates
+            .iter()
+            .any(|c| c.kind != MatchKind::Completion);
+        if (!has_non_completion || !is_raw_pinyin)
+            && !full_candidates.iter().any(|c| c.text == raw_input)
+        {
             #[allow(clippy::cast_precision_loss)]
             let fallback_score = -15.0 - 2.5 * (n as f32);
             full_candidates.push(Candidate {

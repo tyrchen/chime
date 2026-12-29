@@ -292,6 +292,10 @@ impl ChimeEngine {
             })
             .count();
 
+        let is_raw_pinyin = raw_clone.len() >= 2
+            && raw_clone.bytes().all(|b| b.is_ascii_lowercase())
+            && chime_phonetics::can_segment_exact(raw_clone)
+            && !self.lexicon.is_known_valid_english(raw_clone);
         let mut stage1_full: Vec<Candidate> = Vec::new();
         let mut stage1_exact_texts: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -302,6 +306,9 @@ impl ChimeEngine {
         let mut raw_fallback: Vec<Candidate> = Vec::new();
         for cand in stage1_cands {
             if cand.consumed_bytes == raw_clone.len() {
+                if is_raw_pinyin && cand.text.eq_ignore_ascii_case(raw_clone) {
+                    continue;
+                }
                 if cand.kind == MatchKind::CodeSwitch && cand.text == raw_clone {
                     raw_fallback.push(cand.clone());
                 } else if cand.kind == MatchKind::Completion {
@@ -383,6 +390,9 @@ impl ChimeEngine {
             .collect();
 
         for nc in ncands {
+            if is_raw_pinyin && nc.text.eq_ignore_ascii_case(raw_clone) {
+                continue;
+            }
             let cand_kind = if nc.is_exact {
                 MatchKind::Exact
             } else if abbreviated {
