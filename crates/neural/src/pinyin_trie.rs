@@ -1434,10 +1434,10 @@ fn straddles_canonical_pinyin(lower: &str, s: usize, e: usize) -> bool {
 
 #[cfg(test)]
 #[allow(clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn test_index() -> TokenPinyinIndex {
+    pub(crate) fn test_index() -> TokenPinyinIndex {
         // Minimal vocabulary:
         // 0: "在", 1: "里", 2: "用", 3: "吧", 4: "vs", 5: "code", 6: "VS", 7: "Code", 8: "git", 9:
         // "push"

@@ -171,6 +171,7 @@ pub struct LoraMountSpec {
 /// Seven-class Chinese punctuation labels emitted by `MetalSmartPunctHead`.
 pub const SMART_PUNCT_LABELS: [&str; 7] = ["", "，", "。", "？", "！", "、", "；"];
 
+#[cfg(feature = "metal")]
 pub(crate) fn is_clean_ghost_piece(piece: &str) -> bool {
     if piece.is_empty() || piece.chars().any(char::is_control) {
         return false;

@@ -6,7 +6,9 @@ use std::cell::RefCell;
 use chime_metal::{MetalBi12lModel, MetalEagleHead, MetalLoraRouterHead, MetalSmartPunctHead};
 use half::f16;
 
-use crate::{LoraRouting, NeuralError, beam_decoder::BeamLmBackend, routing::is_clean_ghost_piece};
+use crate::{
+    LoraRouting, NeuralError, beam_decoder::MetalBeamBackend, routing::is_clean_ghost_piece,
+};
 
 #[derive(Debug)]
 pub(crate) struct MetalEngineState {
@@ -132,8 +134,8 @@ impl MetalEngineState {
 }
 
 impl MetalEngineState {
-    pub(crate) fn beam_backend(&self) -> BeamLmBackend<'_> {
-        BeamLmBackend(&self.model)
+    pub(crate) fn beam_backend(&self) -> MetalBeamBackend<'_> {
+        MetalBeamBackend(&self.model)
     }
 
     pub(crate) fn lora_count(&self) -> usize {

@@ -1,48 +1,65 @@
-//! On-device Causal Small Language Model (SLM) reranker powered by zero-MLX native Apple Metal 3.1
-//! (`chime-metal`) with persistent Prefix KV-Cache and actor-isolated background worker for sub-5ms
-//! rescoring.
+//! Pinyin-constrained Route A search and on-device reranking.
+//!
+//! The default `metal` feature provides the Apple Metal reranker and its worker.
+//! Disable default features to use [`beam_decoder::BeamLmBackend`] with a different
+//! model or to test the decoder without an Apple device.
 
 #![forbid(unsafe_code)]
 
 pub mod beam_decoder;
+#[cfg(feature = "metal")]
 mod metal_state;
 pub mod pinyin_trie;
 pub mod routing;
-#[cfg(test)]
+#[cfg(all(test, feature = "metal"))]
 mod tests;
+#[cfg(feature = "metal")]
 pub mod tier2;
+#[cfg(feature = "metal")]
 pub mod transformer;
 mod vocab;
+#[cfg(feature = "metal")]
 pub mod voice_rescue;
+#[cfg(feature = "metal")]
 pub mod worker;
 
+#[cfg(feature = "metal")]
 use std::{cell::RefCell, path::Path};
 
+#[cfg(feature = "metal")]
 use chime_metal::{MetalBi12lModel, MetalLoraRouterHead, MetalSmartPunctHead};
+#[cfg(feature = "metal")]
 pub use chime_metal::{MicroLoraTrainConfig, MicroLoraTrainStats};
+#[cfg(feature = "metal")]
 use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
 use thiserror::Error;
 
-use crate::{beam_decoder::decode_constrained_beam_with_backend, metal_state::MetalEngineState};
+#[cfg(feature = "metal")]
 pub use crate::{
-    beam_decoder::{
-        BeamCancelToken, BeamSearchConfig, DynamicEntity, NeuralBeamCandidate, RouteABeamCache,
-        apply_session_entity_bonus,
-    },
-    pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
-    routing::{LoraMountSpec, LoraRouting, SMART_PUNCT_LABELS},
+    beam_decoder::RouteABeamCache,
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
     transformer::{ModelConfig, QuantizationConfig, TinyModelBuilder},
-    vocab::CompactVocab,
     voice_rescue::{TokenSurprisal, VoiceLmRescueRequest, VoiceLmRescueResult, VoiceRescueEdit},
     worker::{
         AsyncRerankHandle, AsyncWakeCallback, GhostJob, GhostResult, RerankJob, RerankResult,
         RouteADecodeRequest, RouteAResult, VoiceLmRescueClient,
     },
 };
+#[cfg(feature = "metal")]
+use crate::{beam_decoder::decode_constrained_beam_with_backend, metal_state::MetalEngineState};
+pub use crate::{
+    beam_decoder::{
+        BeamCancelToken, BeamSearchConfig, DynamicEntity, NeuralBeamCandidate,
+        apply_session_entity_bonus,
+    },
+    pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
+    routing::{LoraMountSpec, LoraRouting, SMART_PUNCT_LABELS},
+    vocab::CompactVocab,
+};
 
 /// Returns `true` when an Apple Metal GPU device is available on this host.
 #[must_use]
+#[cfg(feature = "metal")]
 pub fn is_metal_available() -> bool {
     chime_metal::MetalContext::is_available()
 }
@@ -54,6 +71,7 @@ pub fn is_metal_available() -> bool {
 /// # Errors
 ///
 /// Returns [`NeuralError`] if `vocab.json`, `BI-12L` weights, or Metal training fails.
+#[cfg(feature = "metal")]
 pub fn train_personal_bi12l_lora(
     model_dir: &Path,
     sentences: &[String],
@@ -114,6 +132,7 @@ pub enum NeuralError {
     Safetensors(String),
 }
 
+#[cfg(feature = "metal")]
 impl From<chime_metal::MetalError> for NeuralError {
     fn from(err: chime_metal::MetalError) -> Self {
         Self::Safetensors(err.to_string())
@@ -122,6 +141,7 @@ impl From<chime_metal::MetalError> for NeuralError {
 
 /// Thread-confined native Apple Metal 3.1 Qwen3 reranker owned exclusively by the worker actor.
 #[derive(Debug)]
+#[cfg(feature = "metal")]
 pub struct SafetensorsReranker {
     config: ModelConfig,
     engine: Box<MetalEngineState>,
@@ -137,6 +157,7 @@ pub struct SafetensorsReranker {
     channel_cfg: ChannelConfig,
 }
 
+#[cfg(feature = "metal")]
 impl SafetensorsReranker {
     /// Returns the active Route A [`BeamSearchConfig`].
     #[must_use]
@@ -1564,6 +1585,7 @@ pub trait NeuralScoringPort {
     fn trim_memory(&mut self);
 }
 
+#[cfg(feature = "metal")]
 impl NeuralScoringPort for SafetensorsReranker {
     #[inline]
     fn score_batch_with_mode(

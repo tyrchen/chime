@@ -9,13 +9,17 @@ description = "Sub-10ms on-device Qwen2.5-arch Safetensors SLM reranker with Pre
 [lints]
 workspace = true
 
+[features]
+default = ["metal"]
+metal = ["dep:chime-metal", "dep:flume", "dep:half", "dep:pinyin", "dep:safetensors"]
+
 [dependencies]
-chime-metal = { workspace = true }
+chime-metal = { workspace = true, optional = true }
 chime-phonetics = { workspace = true }
-half = { workspace = true }
-flume = { workspace = true }
-pinyin = { workspace = true }
-safetensors = { workspace = true }
+half = { workspace = true, optional = true }
+flume = { workspace = true, optional = true }
+pinyin = { workspace = true, optional = true }
+safetensors = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 smallvec = { workspace = true }
@@ -23,3 +27,23 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[[test]]
+name = "eval_voice_homophone_rescue"
+required-features = ["metal"]
+
+[[test]]
+name = "neural_pipeline_deep_e2e"
+required-features = ["metal"]
+
+[[test]]
+name = "neural_pipeline_e2e"
+required-features = ["metal"]
+
+[[test]]
+name = "neural_pipeline_flight_e2e"
+required-features = ["metal"]
+
+[[test]]
+name = "neural_pipeline_matrix_e2e"
+required-features = ["metal"]
