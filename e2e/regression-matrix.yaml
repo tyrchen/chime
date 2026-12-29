@@ -1479,3 +1479,8 @@ entries:
     test: chime_core::tests::reg289_raw_canonical_pinyin_never_enters_candidates_even_if_historically_in_user_habits
     area: candidate-hygiene
     summary: Raw lowercase canonical non-English Pinyin (shengji) never enters Stage-1/Route-A candidates or user_habits since Return commits raw preedit directly
+  - id: REG-290
+    e2e_id: E2E-4122
+    test: chime_core::tests::reg290_long_sentence_fuzzy_and_calibrated_dynamic_entities_preserve_shenji
+    area: fuzzy-long-sentence-and-entity-calibration
+    summary: Calibrate Route-A CJK DynamicEntity boosts against lexicon frequency so everyday words (升级) never hijack longer fuzzy/contextual sentences (审计结果如何), extend is_lexically_grounded_cjk to 5+ chars, and separate Fuzzy from TypoCorrected in Stage-1 embedded prefix scoring

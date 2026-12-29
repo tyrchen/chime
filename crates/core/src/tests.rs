@@ -3204,3 +3204,164 @@ fn reg289_raw_canonical_pinyin_never_enters_candidates_even_if_historically_in_u
         s1_en.iter().map(|c| &c.text).collect::<Vec<_>>()
     );
 }
+
+#[cfg(feature = "neural-mlx")]
+#[test]
+fn reg290_long_sentence_fuzzy_and_calibrated_dynamic_entities_preserve_shenji() {
+    let mut cfg = ChimeConfig::default();
+    cfg.fuzzy.en_eng = true;
+    cfg.fuzzy.in_ing = true;
+    cfg.fuzzy.fuzzy_penalty = 0.35;
+    let mut engine = make_reg_engine(cfg);
+    engine
+        .lexicon
+        .insert_pinyin_word("升级", "sheng ji", -3.40, false);
+    engine
+        .lexicon
+        .insert_pinyin_word("省级", "sheng ji", -3.95, false);
+    engine
+        .lexicon
+        .insert_pinyin_word("生计", "sheng ji", -4.75, false);
+    engine
+        .lexicon
+        .insert_pinyin_word("审计", "shen ji", -4.24, false);
+    engine
+        .lexicon
+        .insert_pinyin_word("结果", "jie guo", -3.10, false);
+    engine
+        .lexicon
+        .insert_pinyin_word("如何", "ru he", -3.25, false);
+    engine
+        .lexicon
+        .insert_pinyin_word("金农", "jin nong", -6.30, false);
+    let now = 1_798_571_400_u64;
+
+    // 1. Exact repro: committing everyday common dictionary word `shengji -> 升级` 19 times and
+    //    recording it as a recent entity MUST NOT inject `升级` with a +4.2 nat dynamic entity
+    //    bonus into `shengjijieguoruhe`, whereas OOV personal names (`陈晓岚`) and rare domain
+    //    terms (`金农`, lp=-6.30) ARE preserved with calibrated boosts!
+    for i in 0..19 {
+        engine
+            .user_store
+            .record_commit("shengji", "升级", "com.mitchellh.ghostty", now - 600 + i);
+    }
+    engine.entity_bus.record_recent_entity("升级");
+    engine
+        .user_store
+        .record_commit("chenxiaolan", "陈晓岚", "com.mitchellh.ghostty", now - 60);
+    engine
+        .user_store
+        .record_commit("jinnong", "金农", "com.mitchellh.ghostty", now - 30);
+    engine.entity_bus.record_recent_entity("落墨");
+
+    let dyn_shengji =
+        engine.active_dynamic_entities("shengjijieguoruhe", "com.mitchellh.ghostty", now);
+    assert!(
+        !dyn_shengji.iter().any(|(_, surf, _)| surf == "升级"),
+        "everyday common word `升级` must not be injected as a Route-A DynamicEntity, got \
+         {dyn_shengji:?}"
+    );
+    let dyn_oov = engine.active_dynamic_entities(
+        "zhao_chenxiaolan_jinnong_luomo",
+        "com.mitchellh.ghostty",
+        now,
+    );
+    assert!(
+        dyn_oov
+            .iter()
+            .any(|(_, surf, boost)| surf == "陈晓岚" && *boost >= 2.1),
+        "OOV personal name `陈晓岚` must retain full DynamicEntity boost, got {dyn_oov:?}"
+    );
+    assert!(
+        dyn_oov
+            .iter()
+            .any(|(_, surf, boost)| surf == "金农" && *boost <= 1.20 && *boost > 0.0),
+        "rare domain term `金农` must receive a bounded calibrated boost (<=1.20), got {dyn_oov:?}"
+    );
+    assert!(
+        dyn_oov.iter().any(|(_, surf, _)| surf == "落墨"),
+        "recent OOV entity `落墨` must remain active in DynamicEntity, got {dyn_oov:?}"
+    );
+
+    // 2. Sibling: 6-char sentence `审计结果如何` is lexically grounded (`审计+结果+如何`), so
+    //    `merge_route_a_candidates` keeps fuzzy `审计结果如何` on Page 1 even as runner-up AND
+    //    Stage-1 partial prefixes preserve fuzzy `审计` for `shengjijieguoruhe`.
+    assert!(
+        chime_lexicon::is_lexically_grounded_cjk_sentence(&engine.lexicon, "审计结果如何"),
+        "valid 6-char sentence `审计结果如何` must be recognized as lexically grounded"
+    );
+    let s1_long = engine.decode_stateless("shengjijieguoruhe", "", "com.mitchellh.ghostty");
+    assert!(
+        s1_long
+            .iter()
+            .take(6)
+            .any(|c| c.text == "审计" && c.kind == MatchKind::Fuzzy),
+        "Stage-1 Page-1 prefixes for `shengjijieguoruhe` with en_eng=true must include fuzzy \
+         `审计`, got {:?}",
+        s1_long
+            .iter()
+            .take(6)
+            .map(|c| (&c.text, c.kind, c.score))
+            .collect::<Vec<_>>()
+    );
+
+    let merged_long = engine.merge_route_a_candidates(
+        "com.mitchellh.ghostty",
+        "好。",
+        "shengjijieguoruhe",
+        now,
+        &s1_long,
+        vec![
+            make_neural_cand("升级结果如何", -21.20, 0.0, true, 17),
+            make_neural_cand("审计结果如何", -21.30, -0.70, false, 17),
+            make_neural_cand("生计结果如何", -28.40, 0.0, true, 17),
+        ],
+    );
+    let top2: Vec<&str> = merged_long
+        .iter()
+        .take(2)
+        .map(|c| c.text.as_str())
+        .collect();
+    assert_eq!(
+        top2,
+        vec!["升级结果如何", "审计结果如何"],
+        "lexically grounded 6-char fuzzy sentence `审计结果如何` must stay on Page-1 Slot #2 when \
+         runner-up, got {:?}",
+        merged_long
+            .iter()
+            .take(6)
+            .map(|c| (&c.text, c.kind, c.score))
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Boundary counter-examples: forced 6-char gibberish stitch is NOT grounded, and disabling
+    //    `en_eng` prevents fuzzy `审计` from appearing in `shengjijieguoruhe` Stage-1 prefixes.
+    assert!(
+        !chime_lexicon::is_lexically_grounded_cjk_sentence(&engine.lexicon, "中果人明很号"),
+        "6-char forced gibberish stitch must not be classified as lexically grounded"
+    );
+    let mut strict_engine = make_reg_engine(ChimeConfig::default());
+    strict_engine
+        .lexicon
+        .insert_pinyin_word("升级", "sheng ji", -3.40, false);
+    strict_engine
+        .lexicon
+        .insert_pinyin_word("审计", "shen ji", -4.24, false);
+    strict_engine
+        .lexicon
+        .insert_pinyin_word("结果", "jie guo", -3.10, false);
+    strict_engine
+        .lexicon
+        .insert_pinyin_word("如何", "ru he", -3.25, false);
+    let s1_strict =
+        strict_engine.decode_stateless("shengjijieguoruhe", "", "com.mitchellh.ghostty");
+    assert!(
+        !s1_strict.iter().take(6).any(|c| c.text == "审计"),
+        "with en_eng=false, `审计` must not appear in `shengjijieguoruhe` prefixes, got {:?}",
+        s1_strict
+            .iter()
+            .take(6)
+            .map(|c| &c.text)
+            .collect::<Vec<_>>()
+    );
+}

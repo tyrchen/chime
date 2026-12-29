@@ -786,7 +786,7 @@ impl ChimeEngine {
                     .chars()
                     .all(|ch| ('\u{4E00}'..='\u{9FA5}').contains(&ch));
                 let is_grounded = !is_pure_cjk
-                    || chime_lexicon::is_lexically_grounded_cjk(&self.lexicon, &cand.text);
+                    || chime_lexicon::is_lexically_grounded_cjk_sentence(&self.lexicon, &cand.text);
                 let is_lexicon_exact = !is_polyphone_bad
                     && cand.kind == MatchKind::Exact
                     && (stage1_exact_texts.contains(&cand.text) || is_grounded);
