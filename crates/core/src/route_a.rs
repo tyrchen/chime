@@ -345,21 +345,32 @@ impl ChimeEngine {
         let merge_cfg = self.tuning.merge;
         let fusion_cfg = self.tuning.fusion;
         let has_left_ctx = !effective_left.trim().is_empty();
-        // Extract trailing 1..4 char token from `effective_left` for personal bigram lookup.
-        let prev_tail_2: String = effective_left
-            .trim_end()
-            .chars()
-            .rev()
-            .take(2)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        let prev_tail_1: String = effective_left
-            .trim_end()
-            .chars()
-            .last()
-            .map_or_default(|c| c.to_string());
+        let ended_with_turn_break = effective_left
+            .trim_end_matches([' ', '\t', '\r'])
+            .ends_with('\n');
+        // Extract trailing 1..2 char token from the CURRENT line of `effective_left` for personal
+        // bigram lookup (never bridge personal bigrams across an Enter turn boundary).
+        let (prev_tail_2, prev_tail_1) = if ended_with_turn_break {
+            (String::new(), String::new())
+        } else {
+            let t2: String = effective_left
+                .trim_end()
+                .chars()
+                .rev()
+                .take(2)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let t1: String = effective_left
+                .trim_end()
+                .chars()
+                .last()
+                .map_or_default(|c| c.to_string());
+            (t2, t1)
+        };
+        let mut polyphone_violations: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let stage1_top_score = stage1_full.first().map_or(0.0_f32, |c| c.score);
         let stage1_score_map: HashMap<&str, f32> = stage1_full
             .iter()
@@ -451,19 +462,44 @@ impl ChimeEngine {
                 .all(|ch| ('\u{4E00}'..='\u{9FA5}').contains(&ch));
             let is_grounded_nc = !is_pure_cjk_nc
                 || chime_lexicon::is_lexically_grounded_cjk(&self.lexicon, &nc.text);
+            let nc_committed = self
+                .user_store
+                .candidate_authority(&lookup_raw, &nc.text, now_epoch_secs)
+                .commit_count
+                > 0;
+            let nc_user_dict =
+                self.lexicon
+                    .is_user_dict_match(&lookup_raw, &nc.text, self.config.scheme);
+            // First-principles word-level Mandarin polyphone grounding (Rules A & B):
+            // veto contradictory dictionary word readings (`shengji -> 乘机`, `huiji -> 会计`,
+            // `yinxing -> 银行`, `yinle -> 音乐`, `moyou -> 没有`) and unlicensed secondary
+            // polyphone stitches (`moji -> 没记`, `zhixie -> 值解`, `shenji -> 参集/参记`) across
+            // all Mandarin polyphones, while exempting single chars and user-committed personal
+            // names (`解敏`, `单伟`, `曾强`).
+            let polyphone_verdict = if is_pure_cjk_nc
+                && char_cnt >= 2
+                && !nc_committed
+                && !nc_user_dict
+                && !abbreviated
+            {
+                chime_lexicon::evaluate_word_polyphone_grounding(
+                    &self.lexicon,
+                    raw_clone,
+                    &nc.text,
+                    self.config.scheme,
+                    self.config.fuzzy,
+                )
+            } else {
+                chime_lexicon::PolyphoneVerdict::clean()
+            };
+            if polyphone_verdict.exclude_from_front {
+                polyphone_violations.insert(nc.text.clone());
+            }
             let ctx_short_lex_adj = if has_left_ctx && is_pure_cjk_nc && (2..=3).contains(&char_cnt)
             {
-                if !is_grounded_nc
-                    && nc.is_exact
-                    && has_grounded_exact_stage1
-                    && self
-                        .user_store
-                        .candidate_authority(&lookup_raw, &nc.text, now_epoch_secs)
-                        .commit_count
-                        == 0
-                {
-                    if char_cnt == 2 { -1.75 } else { -1.20 }
-                } else if is_grounded_nc && char_cnt == 2 {
+                if !is_grounded_nc && nc.is_exact && has_grounded_exact_stage1 && !nc_committed {
+                    if char_cnt == 2 { -2.0 } else { -1.25 }
+                } else if is_grounded_nc && char_cnt == 2 && !polyphone_verdict.is_violation() {
                     0.20 * lex_rel
                 } else {
                     0.0
@@ -471,7 +507,7 @@ impl ChimeEngine {
             } else {
                 0.0
             };
-            let final_score = final_score + ctx_short_lex_adj;
+            let final_score = final_score + ctx_short_lex_adj + polyphone_verdict.penalty;
             min_neural_score = min_neural_score.min(final_score);
             merged_full.push(Candidate {
                 text: nc.text,
@@ -734,15 +770,18 @@ impl ChimeEngine {
             for cand in iter {
                 let delta = top_score - cand.score;
                 let is_protected = protected_texts.contains(&cand.text);
+                let is_polyphone_bad = polyphone_violations.contains(&cand.text);
                 let is_pure_cjk = cand
                     .text
                     .chars()
                     .all(|ch| ('\u{4E00}'..='\u{9FA5}').contains(&ch));
                 let is_grounded = !is_pure_cjk
                     || chime_lexicon::is_lexically_grounded_cjk(&self.lexicon, &cand.text);
-                let is_lexicon_exact = cand.kind == MatchKind::Exact
+                let is_lexicon_exact = !is_polyphone_bad
+                    && cand.kind == MatchKind::Exact
                     && (stage1_exact_texts.contains(&cand.text) || is_grounded);
-                let is_lexicon_fuzzy = cand.kind == MatchKind::Fuzzy
+                let is_lexicon_fuzzy = !is_polyphone_bad
+                    && cand.kind == MatchKind::Fuzzy
                     && (stage1_fuzzy_texts.contains(&cand.text) || is_grounded);
                 let max_delta = match top_full_chars {
                     0..=2 => 3.2,
@@ -750,26 +789,32 @@ impl ChimeEngine {
                     4 => 2.8,
                     _ => 2.5,
                 };
-                let qualifies_front = (is_protected && front.len() < 4)
-                    || (front.len() < max_front
-                        && cand.kind == MatchKind::Exact
-                        && if is_grounded {
-                            delta <= max_delta
-                                || (top_full_chars <= 2
-                                    && front.len() < 3
-                                    && cand.score > tail_base)
-                        } else if top_full_chars <= 3 {
-                            delta <= 1.5
-                        } else {
-                            delta <= 1.8 && front.len() < 2
-                        })
-                    || (front.len() < max_front
-                        && is_lexicon_fuzzy
-                        && (delta <= max_delta + 1.5
-                            || (top_full_chars <= 3
-                                && front.iter().filter(|f| f.kind == MatchKind::Fuzzy).count()
-                                    < 2
-                                && cand.score > tail_base)));
+                let qualifies_front = !is_polyphone_bad
+                    && ((is_protected && front.len() < 4)
+                        || (front.len() < max_front
+                            && cand.kind == MatchKind::Exact
+                            && if is_grounded {
+                                delta <= max_delta
+                                    || (top_full_chars <= 2
+                                        && front.len() < 3
+                                        && cand.score > tail_base)
+                            } else if top_full_chars <= 2 && has_grounded_exact_stage1 {
+                                delta <= 0.8
+                            } else if top_full_chars <= 3 {
+                                delta <= 1.5
+                            } else {
+                                delta <= 1.8 && front.len() < 2
+                            })
+                        || (front.len() < max_front
+                            && is_lexicon_fuzzy
+                            && (delta <= max_delta + 1.5
+                                || (top_full_chars <= 3
+                                    && front
+                                        .iter()
+                                        .filter(|f| f.kind == MatchKind::Fuzzy)
+                                        .count()
+                                        < 2
+                                    && cand.score > tail_base))));
                 if qualifies_front {
                     front.push(cand);
                 } else if (is_protected || is_lexicon_exact || is_lexicon_fuzzy)

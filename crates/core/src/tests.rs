@@ -2705,6 +2705,11 @@ fn make_reg_engine(cfg: ChimeConfig) -> ChimeEngine {
         ("升级", "sheng ji", -3.45),
         ("审计", "shen ji", -4.24),
         ("神机", "shen ji", -5.87),
+        ("乘机", "cheng ji", -4.60),
+        ("千乘", "qian sheng", -6.20),
+        ("墨迹", "mo ji", -5.50),
+        ("会计", "kuai ji", -4.10),
+        ("汇集", "hui ji", -4.80),
         ("省级", "sheng ji", -3.91),
         ("生计", "sheng ji", -4.65),
         ("深基", "shen ji", -6.20),
@@ -3049,4 +3054,96 @@ fn reg286_apply_route_a_result_preserves_rolling_context_when_ax_context_is_empt
         engine.sessions[pos].composing.all_candidates[0].text, "实时",
         "async Route-A delivery must use effective_left_context so `实时` beats habit `试试`"
     );
+}
+
+#[cfg(feature = "neural-mlx")]
+#[test]
+fn reg287_universal_polyphone_grounding_vetoes_false_word_readings_in_route_a_merge() {
+    let mut cfg = ChimeConfig::default();
+    cfg.fuzzy.en_eng = true;
+    cfg.fuzzy.fuzzy_penalty = 0.35;
+    let engine = make_reg_engine(cfg);
+    let now = 1_798_536_000_u64;
+
+    // 1. `shengji`: `乘机` (authoritative reading `cheng ji`, NOT `sheng ji`) must be vetoed and
+    //    excluded from Page 1 even if raw BI-12L scored it higher than `升级` and `审计`!
+    let merged_shengji = engine.merge_route_a_candidates(
+        "com.mitchellh.ghostty",
+        "好\n",
+        "shengji",
+        now,
+        &[
+            make_stage1_cand("升级", -3.45, MatchKind::Exact, 7),
+            make_stage1_cand("审计", -4.59, MatchKind::Fuzzy, 7),
+            make_stage1_cand("生", -12.41, MatchKind::Exact, 5),
+        ],
+        vec![
+            make_neural_cand("乘机", -11.44, 0.0, true, 7),
+            make_neural_cand("升级", -12.50, 0.0, true, 7),
+            make_neural_cand("审计", -13.10, -0.70, false, 7),
+        ],
+    );
+    assert_eq!(merged_shengji[0].text, "升级");
+    let pos_single = merged_shengji.iter().position(|c| c.text == "生").unwrap();
+    let pos_chengji = merged_shengji.iter().position(|c| c.text == "乘机");
+    assert!(
+        pos_chengji.is_none_or(|p| p > pos_single),
+        "false polyphone `乘机` must never appear on Page 1 for `shengji`, got {:?}",
+        merged_shengji.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 2. `moji`: unlicensed secondary polyphone stitch `没记` (`没=mo`) must lose to `墨迹`.
+    let merged_moji = engine.merge_route_a_candidates(
+        "com.mitchellh.ghostty",
+        "写字的",
+        "moji",
+        now,
+        &[
+            make_stage1_cand("墨迹", -5.50, MatchKind::Exact, 4),
+            make_stage1_cand("模", -12.55, MatchKind::Exact, 2),
+        ],
+        vec![
+            make_neural_cand("没记", -12.00, 0.0, true, 4),
+            make_neural_cand("墨迹", -14.00, 0.0, true, 4),
+        ],
+    );
+    assert_eq!(
+        merged_moji[0].text, "墨迹",
+        "grounded `墨迹` must beat unlicensed secondary-polyphone stitch `没记`"
+    );
+
+    // 3. `huiji`: contradictory dictionary reading `会计` (`kuai ji`, NOT `hui ji`) must be vetoed
+    //    so `汇集` wins #1.
+    let merged_huiji = engine.merge_route_a_candidates(
+        "com.mitchellh.ghostty",
+        "把数据",
+        "huiji",
+        now,
+        &[
+            make_stage1_cand("汇集", -4.80, MatchKind::Exact, 5),
+            make_stage1_cand("会", -11.00, MatchKind::Exact, 3),
+        ],
+        vec![
+            make_neural_cand("会计", -8.00, 0.0, true, 5),
+            make_neural_cand("汇集", -11.00, 0.0, true, 5),
+        ],
+    );
+    assert_eq!(
+        merged_huiji[0].text, "汇集",
+        "contradictory `会计` under `huiji` must be vetoed so `汇集` wins #1"
+    );
+
+    // 4. Attested classical compound `qiansheng -> 千乘` passes cleanly at #1!
+    let merged_qiansheng = engine.merge_route_a_candidates(
+        "com.mitchellh.ghostty",
+        "",
+        "qiansheng",
+        now,
+        &[
+            make_stage1_cand("千乘", -6.20, MatchKind::Exact, 9),
+            make_stage1_cand("千", -10.00, MatchKind::Exact, 4),
+        ],
+        vec![make_neural_cand("千乘", -10.00, 0.0, true, 9)],
+    );
+    assert_eq!(merged_qiansheng[0].text, "千乘");
 }

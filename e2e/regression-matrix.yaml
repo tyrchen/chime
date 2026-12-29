@@ -1464,3 +1464,13 @@ entries:
     test: chime_core::tests::reg286_apply_route_a_result_preserves_rolling_context_when_ax_context_is_empty
     area: async-context-sync
     summary: Asynchronous apply_route_a_result uses effective_left_context so rolling per-app context is preserved when AX left context is empty (Ghostty/terminals)
+  - id: REG-287
+    e2e_id: E2E-4119
+    test: chime_core::tests::reg287_universal_polyphone_grounding_vetoes_false_word_readings_in_route_a_merge
+    area: polyphone-grounding
+    summary: Universal word-level polyphone law vetoes contradictory dictionary word readings (shengji->乘机, huiji->会计) and unlicensed secondary stitches (moji->没记) while allowing attested compounds (qiansheng->千乘) and single chars
+  - id: REG-288
+    e2e_id: E2E-4120
+    test: chime_neural::tests::reg288_format_lm_left_context_preserves_turn_boundaries_without_smashing_lines
+    area: turn-boundary-context
+    summary: format_lm_left_context preserves Enter turn boundaries as Chinese period terminators instead of stripping trailing newlines into mid-clause smashes

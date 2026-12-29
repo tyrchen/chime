@@ -10,6 +10,7 @@ pub(crate) mod generated {
 }
 pub mod importers;
 pub mod poetry;
+pub mod polyphone;
 pub mod traits;
 pub mod user_store;
 pub mod variants;
@@ -37,6 +38,7 @@ pub use crate::{
         ImportStats, decode_dict_text_bytes, import_macos_text_replacements, parse_bdict_bytes,
         parse_rime_dict_yaml, parse_scel_bytes, parse_tsv_dict,
     },
+    polyphone::{PolyphoneVerdict, evaluate_word_polyphone_grounding},
     traits::{HabitMemoryPort, StaticLexiconLookup, is_lexically_grounded_cjk},
     user_store::{
         ConsolidatedEntity, ENTITY_CONSOLIDATION_INTERVAL_SECS, ENTITY_CONSOLIDATION_VERSION,
