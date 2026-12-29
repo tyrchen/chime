@@ -1444,3 +1444,23 @@ entries:
     test: EndToEndFlightLifecycleTests/testBrowserVoicePolicyAndDiagnosticsThreadSafeAcross8ConcurrentThreads
     area: concurrency-safety
     summary: ChimeBrowserClientPolicy and ChimeDiagnostics remain thread-safe across 8 concurrent threads
+  - id: REG-283
+    e2e_id: E2E-4115
+    test: chime_core::tests::reg283_fuzzy_shengji_preserves_shenji_on_page1_and_shenji_pref_beats_fuzzy_upgrade
+    area: fuzzy-pinyin-route-a
+    summary: Fuzzy en_eng match shengji->审计 retains MatchKind::Fuzzy on Page 1 without pruning, and exact shenji preference beats fuzzy 升级
+  - id: REG-284
+    e2e_id: E2E-4116
+    test: chime_core::tests::reg284_grounded_short_words_beat_ungrounded_split_nonwords_with_context
+    area: contextual-lexicon-grounding
+    summary: Grounded 2-3 char dictionary words (致谢, 苛刻) beat ungrounded split-token non-words (值写, 磕磕) when left context is active
+  - id: REG-285
+    e2e_id: E2E-4117
+    test: chime_core::tests::reg285_contextual_habit_yields_to_strong_context_but_keeps_standalone_and_oov_authority
+    area: contextual-personal-rerank
+    summary: Frequent in-dictionary habits yield to strong contextual neural winners (实时 > 试试) while keeping Page-1 visibility, standalone habit floor, and OOV authority
+  - id: REG-286
+    e2e_id: E2E-4118
+    test: chime_core::tests::reg286_apply_route_a_result_preserves_rolling_context_when_ax_context_is_empty
+    area: async-context-sync
+    summary: Asynchronous apply_route_a_result uses effective_left_context so rolling per-app context is preserved when AX left context is empty (Ghostty/terminals)

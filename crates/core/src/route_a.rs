@@ -295,6 +295,8 @@ impl ChimeEngine {
         let mut stage1_full: Vec<Candidate> = Vec::new();
         let mut stage1_exact_texts: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        let mut stage1_fuzzy_texts: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut stage1_completions: Vec<Candidate> = Vec::new();
         let mut middle_partial: Vec<Candidate> = Vec::new();
         let mut raw_fallback: Vec<Candidate> = Vec::new();
@@ -307,6 +309,8 @@ impl ChimeEngine {
                 } else {
                     if cand.kind == MatchKind::Exact {
                         stage1_exact_texts.insert(cand.text.clone());
+                    } else if cand.kind == MatchKind::Fuzzy {
+                        stage1_fuzzy_texts.insert(cand.text.clone());
                     }
                     stage1_full.push(cand.clone());
                 }
@@ -314,6 +318,24 @@ impl ChimeEngine {
                 middle_partial.push(cand.clone());
             }
         }
+        let fuzzy_cfg = self.config.fuzzy;
+        let has_fuzzy_rules = fuzzy_cfg.z_zh
+            || fuzzy_cfg.c_ch
+            || fuzzy_cfg.s_sh
+            || fuzzy_cfg.n_l
+            || fuzzy_cfg.f_h
+            || fuzzy_cfg.r_l
+            || fuzzy_cfg.an_ang
+            || fuzzy_cfg.en_eng
+            || fuzzy_cfg.in_ing
+            || fuzzy_cfg.ian_iang
+            || fuzzy_cfg.uan_uang;
+        let has_grounded_exact_stage1 = stage1_exact_texts.iter().any(|t| {
+            let cnt = t.chars().count();
+            (2..=3).contains(&cnt)
+                && t.chars().all(|ch| ('\u{4E00}'..='\u{9FA5}').contains(&ch))
+                && chime_lexicon::is_lexically_grounded_cjk(&self.lexicon, t)
+        });
 
         let mut merged_full: Vec<Candidate> = Vec::with_capacity(ncands.len() + stage1_full.len());
         let mut min_neural_score = f32::INFINITY;
@@ -350,13 +372,25 @@ impl ChimeEngine {
             .collect();
 
         for nc in ncands {
+            let cand_kind = if nc.is_exact {
+                MatchKind::Exact
+            } else if abbreviated {
+                MatchKind::Abbreviation
+            } else if stage1_fuzzy_texts.contains(&nc.text)
+                || (has_fuzzy_rules && nc.channel_cost > -2.05)
+            {
+                MatchKind::Fuzzy
+            } else {
+                MatchKind::TypoCorrected
+            };
+            let char_cnt = nc.text.chars().count();
+            let lex_rel = stage1_score_map
+                .get(nc.text.as_str())
+                .copied()
+                .unwrap_or(-6.0);
             let final_score = if fusion_cfg.enabled {
-                let is_no_ctx_short = !has_left_ctx && nc.text.chars().count() <= 2;
-                let lex_rel = stage1_score_map
-                    .get(nc.text.as_str())
-                    .copied()
-                    .unwrap_or(-6.0);
-                let user_habit = if nc.is_exact || abbreviated {
+                let is_no_ctx_short = !has_left_ctx && char_cnt <= 2;
+                let user_habit = if nc.is_exact || abbreviated || cand_kind == MatchKind::Fuzzy {
                     self.user_store.score_boost(
                         &lookup_raw,
                         &nc.text,
@@ -386,7 +420,9 @@ impl ChimeEngine {
                     nc.is_exact,
                 )
             } else {
-                let habit_bonus = if (nc.is_exact || abbreviated) && nc.text.chars().count() >= 2 {
+                let habit_bonus = if (nc.is_exact || abbreviated || cand_kind == MatchKind::Fuzzy)
+                    && char_cnt >= 2
+                {
                     (self.user_store.score_boost(
                         &lookup_raw,
                         &nc.text,
@@ -397,32 +433,51 @@ impl ChimeEngine {
                 } else {
                     0.0
                 };
-                let short_lex_bonus = if !has_left_ctx
-                    && nc.text.chars().count() <= 2
-                    && merge_cfg.short_no_ctx_lex_alpha > 0.0
-                {
-                    let lex_rel = stage1_score_map
-                        .get(nc.text.as_str())
-                        .copied()
-                        .unwrap_or(-6.0);
-                    merge_cfg.short_no_ctx_lex_alpha * lex_rel
-                } else {
-                    0.0
-                };
+                let short_lex_bonus =
+                    if !has_left_ctx && char_cnt <= 2 && merge_cfg.short_no_ctx_lex_alpha > 0.0 {
+                        merge_cfg.short_no_ctx_lex_alpha * lex_rel
+                    } else {
+                        0.0
+                    };
                 nc.score + habit_bonus + short_lex_bonus
             };
+            // Protect lexically grounded 2-3 char dictionary words (`致谢`, `苛刻`, `审计`, `显存`,
+            // `流式`, `墨迹`) against ungrounded split-token non-words (`值写`, `值解`, `磕磕`,
+            // `没祭`) AND break near-ties between common vs rare 2-char lexicon peers (`审计` vs
+            // `神机`) when `left_context` is active and `w_lex_prior == 0.0`.
+            let is_pure_cjk_nc = nc
+                .text
+                .chars()
+                .all(|ch| ('\u{4E00}'..='\u{9FA5}').contains(&ch));
+            let is_grounded_nc = !is_pure_cjk_nc
+                || chime_lexicon::is_lexically_grounded_cjk(&self.lexicon, &nc.text);
+            let ctx_short_lex_adj = if has_left_ctx && is_pure_cjk_nc && (2..=3).contains(&char_cnt)
+            {
+                if !is_grounded_nc
+                    && nc.is_exact
+                    && has_grounded_exact_stage1
+                    && self
+                        .user_store
+                        .candidate_authority(&lookup_raw, &nc.text, now_epoch_secs)
+                        .commit_count
+                        == 0
+                {
+                    if char_cnt == 2 { -1.75 } else { -1.20 }
+                } else if is_grounded_nc && char_cnt == 2 {
+                    0.20 * lex_rel
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let final_score = final_score + ctx_short_lex_adj;
             min_neural_score = min_neural_score.min(final_score);
             merged_full.push(Candidate {
                 text: nc.text,
                 score: final_score,
                 consumed_bytes: raw_clone.len(),
-                kind: if nc.is_exact {
-                    MatchKind::Exact
-                } else if abbreviated {
-                    MatchKind::Abbreviation
-                } else {
-                    MatchKind::TypoCorrected
-                },
+                kind: cand_kind,
             });
         }
         merged_full.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -437,18 +492,20 @@ impl ChimeEngine {
             .first()
             .map_or("", |c| c.text.as_str())
             .to_string();
-        let best_is_common_word = self
-            .lexicon
-            .lookup_cjk_static_log_prob(&best_neural_text)
-            .is_some_and(|lp| lp >= -4.85);
-        let personal_protection = |text: &str, kind: MatchKind| -> (Option<f32>, f32, f32) {
+        let best_neural_is_fuzzy = merged_full
+            .first()
+            .is_some_and(|c| c.kind == MatchKind::Fuzzy);
+        let best_neural_lp = self.lexicon.lookup_cjk_static_log_prob(&best_neural_text);
+        let best_neural_in_dict = best_neural_lp.is_some();
+        let best_is_common_word = best_neural_lp.is_some_and(|lp| lp >= -4.85);
+        let personal_protection = |text: &str, kind: MatchKind| -> (Option<f32>, f32, f32, bool) {
             if text.chars().count() < 2
                 || matches!(
                     kind,
                     MatchKind::CodeSwitch | MatchKind::Completion | MatchKind::Emoji
                 )
             {
-                return (None, 0.0, 0.0);
+                return (None, 0.0, 0.0, false);
             }
             let auth = self
                 .user_store
@@ -477,33 +534,34 @@ impl ChimeEngine {
                 };
                 #[allow(clippy::cast_precision_loss)]
                 let penalty = scale * (net_rej.min(4) as f32);
-                return (None, penalty, 0.0);
+                return (None, penalty, 0.0, false);
             }
+            let text_lp = self.lexicon.lookup_cjk_static_log_prob(text);
+            let in_dictionary = text_lp.is_some();
+            let text_is_common = text_lp.is_some_and(|lp| lp >= -4.85);
             let weight_bonus = (1.0 + auth.decayed_weight.max(0.0)).ln();
             if net_pref >= 1 {
-                let text_lp = self.lexicon.lookup_cjk_static_log_prob(text);
-                let in_dictionary = text_lp.is_some();
-                let text_is_common = text_lp.is_some_and(|lp| lp >= -4.85);
                 // Context-dependent dictionary homophone peers where an established common word
                 // competes (`同意 ⇄ 统一`, `上线 ⇄ 上限`, `回复 ⇄ 恢复`, `部署 ⇄ 步数`) receive a
                 // gentle tie-breaking nudge rather than a context-blind hard floor unless
-                // preference is overwhelming (`net_pref >= 4`). Rare/OOV personal entities
-                // (`颜楷`, `魏碑`, `落墨`, `张聚夫`, `瘦金体`) keep full hard-floor authority.
+                // preference is overwhelming (`net_pref >= 4`) or the current leader is a fuzzy
+                // match (`shenji -> 审计` must beat fuzzy `升级` once preferred).
                 if in_dictionary
                     && (text_is_common || best_is_common_word)
                     && net_pref < 4
                     && !is_user_dict
+                    && !(best_neural_is_fuzzy && kind == MatchKind::Exact)
                 {
                     #[allow(clippy::cast_precision_loss)]
                     let gentle_nudge = 0.25 + 0.10 * (net_pref.min(3) as f32);
-                    return (None, 0.0, gentle_nudge);
+                    return (None, 0.0, gentle_nudge, true);
                 }
                 #[allow(clippy::cast_precision_loss)]
                 let floor = best_neural_score
                     + 0.50
                     + 0.25 * (net_pref.min(6) as f32)
                     + weight_bonus * 0.20;
-                return (Some(floor), 0.0, 0.0);
+                return (Some(floor), 0.0, 0.0, true);
             }
             // Newly coined OOV personal phrases (e.g. a personal name absent from `core.imedict`):
             // `BI-12L` naturally penalizes unseen character combinations, so 1 recent commit
@@ -515,40 +573,57 @@ impl ChimeEngine {
                 && crate::voice_bridge::is_oov_personal_cjk_phrase(&self.lexicon, text)
             {
                 let floor = best_neural_score + 0.35 + weight_bonus * 0.15;
-                return (Some(floor), 0.0, 0.0);
+                return (Some(floor), 0.0, 0.0, true);
             }
             if (auth.commit_count >= 5 && auth.decayed_weight >= 2.0)
                 || (auth.commit_count >= 3
                     && auth.decayed_weight >= 1.2
                     && (is_user_dict || auth.is_custom_phrase || auth.is_consolidated))
             {
+                // When left context is active and `BI-12L` already selected another established
+                // exact dictionary word (`查看日志的 实时` vs historical habit `试试`, `触发` vs
+                // `出发`), apply a bounded contextual nudge and keep the habit visible on Page 1
+                // instead of blindly locking #1 against a strong contextual signal.
+                if has_left_ctx
+                    && !best_neural_is_fuzzy
+                    && text != best_neural_text
+                    && in_dictionary
+                    && best_neural_in_dict
+                    && !is_user_dict
+                {
+                    let contextual_nudge = (0.35 + weight_bonus * 0.25).min(1.25);
+                    return (None, 0.0, contextual_nudge, true);
+                }
                 let floor = best_neural_score + 0.25 + weight_bonus * 0.25;
-                return (Some(floor), 0.0, 0.0);
+                return (Some(floor), 0.0, 0.0, true);
             }
             if is_user_dict {
                 let floor = best_neural_score + 0.15 + weight_bonus * 0.15;
-                return (Some(floor), 0.0, 0.0);
+                return (Some(floor), 0.0, 0.0, true);
             }
             if (auth.commit_count >= 2 && auth.decayed_weight >= 1.2)
                 || (auth.is_custom_phrase && auth.is_consolidated)
             {
                 let floor = best_neural_score - 0.15 + weight_bonus * 0.10;
-                return (Some(floor), 0.0, 0.0);
+                return (Some(floor), 0.0, 0.0, true);
             }
-            (None, 0.0, 0.0)
+            (None, 0.0, 0.0, false)
         };
 
         let mut protected_texts: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         for cand in &mut merged_full {
-            let (floor_opt, rej_penalty, gentle_nudge) = personal_protection(&cand.text, cand.kind);
+            let (floor_opt, rej_penalty, gentle_nudge, keep_visible) =
+                personal_protection(&cand.text, cand.kind);
+            if keep_visible {
+                protected_texts.insert(cand.text.clone());
+            }
             if rej_penalty > 0.0 {
                 cand.score -= rej_penalty;
             } else if let Some(floor) = floor_opt {
                 if cand.score < floor {
                     cand.score = floor;
                 }
-                protected_texts.insert(cand.text.clone());
             } else if gentle_nudge > 0.0 {
                 cand.score += gentle_nudge;
             }
@@ -561,7 +636,8 @@ impl ChimeEngine {
             if merged_seen.contains(&s1.text) {
                 continue;
             }
-            let (floor_opt, rej_penalty, _gentle_nudge) = personal_protection(&s1.text, s1.kind);
+            let (floor_opt, rej_penalty, _gentle_nudge, _keep_visible) =
+                personal_protection(&s1.text, s1.kind);
             if rej_penalty == 0.0
                 && let Some(floor) = floor_opt
             {
@@ -666,28 +742,43 @@ impl ChimeEngine {
                     || chime_lexicon::is_lexically_grounded_cjk(&self.lexicon, &cand.text);
                 let is_lexicon_exact = cand.kind == MatchKind::Exact
                     && (stage1_exact_texts.contains(&cand.text) || is_grounded);
+                let is_lexicon_fuzzy = cand.kind == MatchKind::Fuzzy
+                    && (stage1_fuzzy_texts.contains(&cand.text) || is_grounded);
+                let max_delta = match top_full_chars {
+                    0..=2 => 3.2,
+                    3 => 2.2,
+                    4 => 2.8,
+                    _ => 2.5,
+                };
                 let qualifies_front = (is_protected && front.len() < 4)
                     || (front.len() < max_front
                         && cand.kind == MatchKind::Exact
                         && if is_grounded {
-                            let max_delta = match top_full_chars {
-                                0..=2 => 3.2,
-                                3 => 2.2,
-                                4 => 2.8,
-                                _ => 2.5,
-                            };
                             delta <= max_delta
+                                || (top_full_chars <= 2
+                                    && front.len() < 3
+                                    && cand.score > tail_base)
                         } else if top_full_chars <= 3 {
                             delta <= 1.5
                         } else {
                             delta <= 1.8 && front.len() < 2
-                        });
+                        })
+                    || (front.len() < max_front
+                        && is_lexicon_fuzzy
+                        && (delta <= max_delta + 1.5
+                            || (top_full_chars <= 3
+                                && front.iter().filter(|f| f.kind == MatchKind::Fuzzy).count()
+                                    < 2
+                                && cand.score > tail_base)));
                 if qualifies_front {
                     front.push(cand);
-                } else if (is_protected || is_lexicon_exact) && overflow_buf.len() < 48 {
-                    // Never drop genuine exact lexicon / user-habit words (e.g. `部署` after
-                    // Route A arrives): even when another homophone leads Page 1, every valid
-                    // dictionary homophone remains reachable on Page 2+ instead of disappearing!
+                } else if (is_protected || is_lexicon_exact || is_lexicon_fuzzy)
+                    && overflow_buf.len() < 48
+                {
+                    // Never drop genuine exact/fuzzy lexicon or user-habit words (e.g. `部署`,
+                    // `shengji -> 审计` under `en_eng=true`): even when another homophone leads
+                    // Page 1, every valid dictionary word remains reachable on Page 2+ instead of
+                    // disappearing!
                     overflow_buf.push(cand);
                 } else if overflow_buf.len() < 12 && delta <= if is_grounded { 7.5 } else { 5.5 } {
                     overflow_buf.push(cand);
