@@ -1484,3 +1484,8 @@ entries:
     test: chime_core::tests::reg290_long_sentence_fuzzy_and_calibrated_dynamic_entities_preserve_shenji
     area: fuzzy-long-sentence-and-entity-calibration
     summary: Calibrate Route-A CJK DynamicEntity boosts against lexicon frequency so everyday words (升级) never hijack longer fuzzy/contextual sentences (审计结果如何), extend is_lexically_grounded_cjk to 5+ chars, and separate Fuzzy from TypoCorrected in Stage-1 embedded prefix scoring
+  - id: REG-291
+    e2e_id: E2E-4123
+    test: chime_core::tests::reg291_expanded_grid_prunes_long_sentence_viterbi_spam_and_promotes_winning_prefix_and_fuzzy_chars
+    area: expanded-grid-hygiene-and-layout
+    summary: Prune Stage-1 Viterbi long-sentence spam from 5x5 overflow while preserving tight neural runner-ups and static idioms, promote #1 Route-A leading prefix word to Slot #2, interleave high-freq fuzzy single chars ahead of rare exact chars, and enforce single-line balanced 5x5 Swift grid layout without clipping

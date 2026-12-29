@@ -3365,3 +3365,124 @@ fn reg290_long_sentence_fuzzy_and_calibrated_dynamic_entities_preserve_shenji() 
             .collect::<Vec<_>>()
     );
 }
+
+#[cfg(feature = "neural-mlx")]
+#[test]
+fn reg291_expanded_grid_prunes_long_sentence_viterbi_spam_and_promotes_winning_prefix_and_fuzzy_chars()
+ {
+    let mut cfg = ChimeConfig::default();
+    cfg.fuzzy.en_eng = true;
+    cfg.fuzzy.in_ing = true;
+    cfg.fuzzy.fuzzy_penalty = 0.35;
+    let mut engine = make_reg_engine(cfg);
+    for (surf, py, lp) in [
+        ("升级", "sheng ji", -3.40),
+        ("省级", "sheng ji", -3.95),
+        ("生计", "sheng ji", -4.15),
+        ("审计", "shen ji", -4.24),
+        ("结果", "jie guo", -3.10),
+        ("出来", "chu lai", -3.20),
+        ("告诉", "gao su", -3.30),
+        ("生", "sheng", -2.30),
+        ("省", "sheng", -3.10),
+        ("眚", "sheng", -8.40),
+        ("审", "shen", -3.60),
+        ("床前明月光", "chuang qian ming yue guang", -4.20),
+    ] {
+        engine.lexicon.insert_pinyin_word(surf, py, lp, false);
+    }
+    let now = 1_798_572_700_u64;
+    let raw = "shengjijieguochulaigaosuwo";
+
+    // 1. Exact repro: Stage-1 Viterbi full-span tail spam (`审计结果出来告诉沃/窝/蜗/卧`,
+    //    `生技结果出来告诉我`) must be pruned on 5+ char sentences, while legitimate tight neural
+    //    runner-up (`升级结果出来告诉我`) stays reachable AND #1's leading prefix `审计` is
+    //    promoted right to Slot #2!
+    let s1 = vec![
+        make_stage1_cand("升级结果出来告诉我", -9.0, MatchKind::Exact, raw.len()),
+        make_stage1_cand("生技结果出来告诉我", -10.1, MatchKind::Exact, raw.len()),
+        make_stage1_cand("审计结果出来告诉沃", -10.5, MatchKind::Fuzzy, raw.len()),
+        make_stage1_cand("审计结果出来告诉窝", -10.6, MatchKind::Fuzzy, raw.len()),
+        make_stage1_cand("审计结果出来告诉蜗", -10.7, MatchKind::Fuzzy, raw.len()),
+        make_stage1_cand("审计结果出来告诉卧", -10.8, MatchKind::Fuzzy, raw.len()),
+        make_stage1_cand("升级", -9.05, MatchKind::Exact, 7),
+        make_stage1_cand("省级", -9.51, MatchKind::Exact, 7),
+        make_stage1_cand("生计", -9.71, MatchKind::Exact, 7),
+        make_stage1_cand("审计", -10.22, MatchKind::Fuzzy, 7),
+        make_stage1_cand("生", -12.41, MatchKind::Exact, 5),
+        make_stage1_cand("省", -12.45, MatchKind::Exact, 5),
+    ];
+    let merged = engine.merge_route_a_candidates(
+        "com.mitchellh.ghostty",
+        "",
+        raw,
+        now,
+        &s1,
+        vec![
+            make_neural_cand("审计结果出来告诉我", -22.50, -0.70, false, raw.len()),
+            make_neural_cand("升级结果出来告诉我", -27.20, 0.0, true, raw.len()),
+        ],
+    );
+    assert_eq!(merged[0].text, "审计结果出来告诉我");
+    assert_eq!(
+        merged[1].text,
+        "审计",
+        "leading word `审计` of #1 Route-A winner must promote to Slot #2, got {:?}",
+        merged.iter().take(8).map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert!(
+        merged.iter().any(|c| c.text == "升级结果出来告诉我"),
+        "tight neural runner-up `升级结果出来告诉我` must remain reachable"
+    );
+    for spam in [
+        "生技结果出来告诉我",
+        "审计结果出来告诉沃",
+        "审计结果出来告诉窝",
+        "审计结果出来告诉蜗",
+        "审计结果出来告诉卧",
+    ] {
+        assert!(
+            !merged.iter().any(|c| c.text == spam),
+            "Stage-1 Viterbi long-sentence spam `{spam}` must be pruned, got {:?}",
+            merged.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    // 2. Sibling: common fuzzy single char `审` sorts ahead of obscure exact single char `眚` while
+    //    common exact chars (`生`, `省`) still lead cleanly.
+    let s1_decode = engine.decode_stateless(raw, "", "com.mitchellh.ghostty");
+    let pos_sheng = s1_decode.iter().position(|c| c.text == "生");
+    let pos_shen = s1_decode.iter().position(|c| c.text == "审");
+    let pos_rare = s1_decode.iter().position(|c| c.text == "眚");
+    assert!(
+        pos_sheng.is_some() && pos_shen.is_some() && pos_rare.is_some(),
+        "expected 生/审/眚 in Stage-1 single-char candidates, got {:?}",
+        s1_decode.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+    assert!(pos_sheng < pos_shen && pos_shen < pos_rare);
+
+    // 3. Boundary counter-example: genuine whole-phrase 5-char static poem (`床前明月光`) in
+    //    Stage-1 is still preserved in overflow even when a neural competitor leads.
+    let raw_poem = "chuangqianmingyueguang";
+    let merged_poem = engine.merge_route_a_candidates(
+        "com.mitchellh.ghostty",
+        "",
+        raw_poem,
+        now,
+        &[
+            make_stage1_cand("床前明月光", -4.20, MatchKind::Exact, raw_poem.len()),
+            make_stage1_cand("床前", -9.00, MatchKind::Exact, 10),
+        ],
+        vec![make_neural_cand(
+            "窗前明月光",
+            -14.00,
+            0.0,
+            true,
+            raw_poem.len(),
+        )],
+    );
+    assert!(
+        merged_poem.iter().any(|c| c.text == "床前明月光"),
+        "whole-phrase static poem `床前明月光` must remain preserved in overflow"
+    );
+}

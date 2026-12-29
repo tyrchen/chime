@@ -736,14 +736,37 @@ impl LatticeDecoder {
             .sort_by(|a, b| b.end.cmp(&a.end).then_with(|| b.score.total_cmp(&a.score)));
 
         let prefix_cap = if top_full_chars <= 3 { 2 } else { 3 };
-        for pe in multi_prefix_edges.into_iter().take(prefix_cap) {
+        let mut added_fuzzy_prefix = false;
+        let mut kept_prefixes = 0usize;
+        for pe in multi_prefix_edges {
+            if kept_prefixes >= prefix_cap {
+                // If an explicitly enabled fuzzy prefix (`审计` inside `shengjijieguoruhe`)
+                // scored just behind the top-3 exact prefixes (`升级/省级/生计`), reserve 1 extra
+                // slot so the fuzzy prefix word remains reachable without crowding Page 1.
+                if added_fuzzy_prefix || pe.kind != MatchKind::Fuzzy {
+                    continue;
+                }
+                if !full_candidates.iter().any(|c| c.text == pe.surface) {
+                    full_candidates.push(Candidate {
+                        text: pe.surface.clone(),
+                        score: pe.score - 6.0,
+                        kind: pe.kind,
+                        consumed_bytes: pe.end,
+                    });
+                }
+                break;
+            }
             if !full_candidates.iter().any(|c| c.text == pe.surface) {
+                if pe.kind == MatchKind::Fuzzy {
+                    added_fuzzy_prefix = true;
+                }
                 full_candidates.push(Candidate {
                     text: pe.surface.clone(),
                     score: pe.score - 6.0,
                     kind: pe.kind,
                     consumed_bytes: pe.end,
                 });
+                kept_prefixes += 1;
             }
         }
 
@@ -768,12 +791,16 @@ impl LatticeDecoder {
                 }
             })
             .collect();
+        // Sort by calibrated score (fuzzy single chars already carry a `-1.65` nat penalty and
+        // high-frequency floor in `lattice.rs`, so common exact chars like `生/省/声/胜/盛/升`
+        // lead cleanly while common fuzzy chars like `什/身/深/神/审` surface on Page 1 of the
+        // 5x5 grid instead of being buried behind 40+ obscure exact characters).
         single_char_cands.sort_by(|a, b| {
-            let a_exact = u8::from(a.kind == MatchKind::Exact);
-            let b_exact = u8::from(b.kind == MatchKind::Exact);
-            b_exact
-                .cmp(&a_exact)
-                .then_with(|| b.score.total_cmp(&a.score))
+            b.score.total_cmp(&a.score).then_with(|| {
+                let a_exact = u8::from(a.kind == MatchKind::Exact);
+                let b_exact = u8::from(b.kind == MatchKind::Exact);
+                b_exact.cmp(&a_exact)
+            })
         });
 
         // Contextually rerank the top 28 leading single-character candidates in open-prefix mode

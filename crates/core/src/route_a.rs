@@ -827,13 +827,33 @@ impl ChimeEngine {
                                     && cand.score > tail_base))));
                 if qualifies_front {
                     front.push(cand);
+                } else if top_full_chars >= 5 {
+                    // On 5+ char sentences, NEVER flood the expanded 5x5 grid with unguided
+                    // Stage-1 Viterbi permutations (`审计结果出来告诉沃/窝/蜗/卧`, `生技结果...`).
+                    // Keep only explicit personal phrases, whole-phrase static idioms/poems, or
+                    // at most 3 tight neural runner-ups (`cand.score > tail_base`, `delta <= 7.0`).
+                    let is_whole_static_phrase = self
+                        .lexicon
+                        .lookup_cjk_static_log_prob(&cand.text)
+                        .is_some();
+                    if is_protected || is_whole_static_phrase {
+                        if overflow_buf.len() < 8 {
+                            overflow_buf.push(cand);
+                        }
+                    } else if !is_polyphone_bad
+                        && cand.score > tail_base
+                        && overflow_buf.len() < 3
+                        && delta <= 7.0
+                    {
+                        overflow_buf.push(cand);
+                    }
                 } else if (is_protected || is_lexicon_exact || is_lexicon_fuzzy)
                     && overflow_buf.len() < 48
                 {
-                    // Never drop genuine exact/fuzzy lexicon or user-habit words (e.g. `部署`,
-                    // `shengji -> 审计` under `en_eng=true`): even when another homophone leads
-                    // Page 1, every valid dictionary word remains reachable on Page 2+ instead of
-                    // disappearing!
+                    // Never drop genuine exact/fuzzy lexicon or user-habit words (`<= 4` chars,
+                    // e.g. `部署`, `shengji -> 审计` under `en_eng=true`): even when another
+                    // homophone leads Page 1, every valid dictionary word remains reachable on
+                    // Page 2+ instead of disappearing!
                     overflow_buf.push(cand);
                 } else if overflow_buf.len() < 12 && delta <= if is_grounded { 7.5 } else { 5.5 } {
                     overflow_buf.push(cand);
@@ -841,6 +861,24 @@ impl ChimeEngine {
             }
             (front, overflow_buf)
         };
+        // Promote the leading multi-char word of the #1 Route-A winner (`审计` inside
+        // `审计结果出来告诉我`) to the front of `middle_partial` so users can immediately partial-
+        // commit the winning prefix without hunting past lower-ranked homophones (`生计`).
+        if let Some(lead) = front_full.first()
+            && lead.text.chars().count() >= 4
+            && let Some(best_idx) = middle_partial
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.text.chars().count() >= 2 && lead.text.starts_with(c.text.as_str())
+                })
+                .max_by_key(|(_, c)| c.text.chars().count())
+                .map(|(i, _)| i)
+            && best_idx > 0
+        {
+            let promoted = middle_partial.remove(best_idx);
+            middle_partial.insert(0, promoted);
+        }
         interleave_partial_and_overflow(front_full, middle_partial, overflow, raw_fallback)
     }
 
