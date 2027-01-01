@@ -451,6 +451,12 @@ fn write_synthetic_eagle(dir: &Path, hidden: usize, inter: usize) {
 /// Builds a tiny synthetic `BidirListwiseJudge` Tier-2 directory (`judge_fp16.safetensors` +
 /// `config.json` + `vocab.json`, ~60 KB).
 fn write_synthetic_bidir_judge(dir: &Path) {
+    write_synthetic_bidir_judge_variant(dir, false);
+}
+
+/// Shared synthetic bidirectional judge builder supporting both legacy 2-layer MLP
+/// (`judge_fp16.safetensors`) and pure-`tensa` linear-head (`model.safetensors`, `tensa_v1`).
+fn write_synthetic_bidir_judge_variant(dir: &Path, tensa_linear: bool) {
     std::fs::create_dir_all(dir).unwrap();
     let hidden = 64usize;
     let inter = 128usize;
@@ -465,7 +471,7 @@ fn write_synthetic_bidir_judge(dir: &Path) {
     .collect();
     let vocab_size = vocab_list.len();
 
-    let cfg = serde_json::json!({
+    let mut cfg = serde_json::json!({
         "vocab_size": vocab_size,
         "hidden_size": hidden,
         "num_hidden_layers": 1,
@@ -481,6 +487,12 @@ fn write_synthetic_bidir_judge(dir: &Path) {
             "embed_bits": 8
         }
     });
+    if tensa_linear {
+        cfg["judge_format"] = serde_json::json!("tensa_v1");
+        cfg["judge_delta_scale"] = serde_json::json!(0.25);
+        cfg["candidate_marker_token_id"] = serde_json::json!(0);
+        cfg["max_seq_len"] = serde_json::json!(192);
+    }
     std::fs::write(
         dir.join("config.json"),
         serde_json::to_vec_pretty(&cfg).unwrap(),
@@ -596,22 +608,29 @@ fn write_synthetic_bidir_judge(dir: &Path) {
         &vec![1.0; hidden],
     );
 
-    // Score head: hidden(64) -> 16 -> 1
-    let d_mid = 16usize;
-    let w0: Vec<f32> = (0..d_mid * hidden)
-        .map(|i| ((i % 11) as f32 - 5.0) * 0.04)
-        .collect();
-    let b0 = vec![0.05_f32; d_mid];
-    let w2: Vec<f32> = (0..d_mid)
-        .map(|i| if i % 2 == 0 { 0.25 } else { -0.15 })
-        .collect();
-    let b2 = vec![0.0_f32];
-    push_f16(&mut t, "score_head.0.weight", vec![d_mid, hidden], &w0);
-    push_f16(&mut t, "score_head.0.bias", vec![d_mid], &b0);
-    push_f16(&mut t, "score_head.2.weight", vec![1, d_mid], &w2);
-    push_f16(&mut t, "score_head.2.bias", vec![1], &b2);
+    if tensa_linear {
+        let w: Vec<f32> = (0..hidden).map(|i| ((i % 7) as f32 - 3.0) * 0.08).collect();
+        push_f16(&mut t, "score_head.weight", vec![1, hidden], &w);
+        push_f16(&mut t, "score_head.bias", vec![1], &[0.02_f32]);
+        save_st(&dir.join("model.safetensors"), &t);
+    } else {
+        // Score head: hidden(64) -> 16 -> 1
+        let d_mid = 16usize;
+        let w0: Vec<f32> = (0..d_mid * hidden)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.04)
+            .collect();
+        let b0 = vec![0.05_f32; d_mid];
+        let w2: Vec<f32> = (0..d_mid)
+            .map(|i| if i % 2 == 0 { 0.25 } else { -0.15 })
+            .collect();
+        let b2 = vec![0.0_f32];
+        push_f16(&mut t, "score_head.0.weight", vec![d_mid, hidden], &w0);
+        push_f16(&mut t, "score_head.0.bias", vec![d_mid], &b0);
+        push_f16(&mut t, "score_head.2.weight", vec![1, d_mid], &w2);
+        push_f16(&mut t, "score_head.2.bias", vec![1], &b2);
 
-    save_st(&dir.join("judge_fp16.safetensors"), &t);
+        save_st(&dir.join("judge_fp16.safetensors"), &t);
+    }
 }
 
 /// Builds a tiny synthetic Causal Qwen3 Tier-2 directory (`model.safetensors` + HF BPE
@@ -3329,4 +3348,63 @@ fn e2e_1600_concurrency_6_threads_compact_vocab_and_tier2_guard_torture() {
     for h in handles {
         h.join().unwrap();
     }
+}
+
+#[test]
+fn e2e_1601_tensa_v1_linear_bidir_judge_and_negative_margin_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    write_synthetic_bidir_judge_variant(dir.path(), true);
+
+    let mut judge = Tier2Reranker::load_dir(dir.path(), Tier2Config::default())
+        .expect("tensa_v1 linear-head judge must auto-detect and load on Metal");
+    assert!(judge.is_bidir_judge());
+
+    // 1. Close-margin 4+ char candidates must escalate and yield finite scores.
+    let mut cands = vec![
+        make_beam_cand("端侧量化", -10.0, -10.0),
+        make_beam_cand("端侧亮化", -10.4, -10.4),
+        make_beam_cand("神经网络", -11.2, -11.2),
+    ];
+    let escalated = judge.rerank_candidates(
+        "今天",
+        "duancelianghua",
+        ShuangpinScheme::Full,
+        ScoringMode::ClosedSentence,
+        &mut cands,
+    );
+    assert!(escalated);
+    assert!(cands.iter().all(|c| c.score.is_finite()));
+    assert_eq!(judge.stats(), (1, 1));
+
+    // 2. Negative-margin post-processed Top-1 (`cands[0].score < cands[1].score`) must NOT
+    //    escalate.
+    let mut swapped = vec![
+        make_beam_cand("端侧量化", -11.5, -11.5),
+        make_beam_cand("端侧亮化", -10.8, -10.8),
+    ];
+    let escalated_swapped = judge.rerank_candidates(
+        "",
+        "duancelianghua",
+        ShuangpinScheme::Full,
+        ScoringMode::ClosedSentence,
+        &mut swapped,
+    );
+    assert!(!escalated_swapped);
+    assert_eq!(swapped[0].text, "端侧量化");
+    assert_eq!(judge.stats(), (1, 2));
+
+    // 3. Pure `{的, 地, 得}` pair remains guarded even under `tensa_v1`.
+    let mut dede = vec![
+        make_beam_cand("跑得快快", -5.0, -5.0),
+        make_beam_cand("跑的快快", -5.1, -5.1),
+    ];
+    assert!(!judge.should_escalate(&dede));
+    let _ = judge.rerank_candidates(
+        "",
+        "paodekuaikuai",
+        ShuangpinScheme::Full,
+        ScoringMode::ClosedSentence,
+        &mut dede,
+    );
+    assert_eq!(dede[0].text, "跑得快快");
 }
