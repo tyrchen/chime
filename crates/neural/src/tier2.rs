@@ -69,7 +69,7 @@ impl Tier2Config {
             return false;
         }
         let margin = cands[0].score - cands[1].score;
-        if !margin.is_finite() || margin >= self.margin_threshold {
+        if !margin.is_finite() || margin < 0.0 || margin >= self.margin_threshold {
             return false;
         }
         if self.guard_de_di_de
@@ -185,17 +185,49 @@ impl JudgeTokenizer {
     }
 }
 
-#[derive(Debug)]
-struct CpuScoreHead {
-    w0: Vec<f32>,
-    b0: Vec<f32>,
-    d_in: usize,
-    d_mid: usize,
-    w2: Vec<f32>,
-    b2: f32,
+#[derive(Debug, Default, Deserialize)]
+struct JudgeMetadataConfig {
+    #[serde(default)]
+    judge_format: Option<String>,
+    #[serde(default)]
+    judge_delta_scale: Option<f32>,
+    #[serde(default)]
+    candidate_marker_token_id: Option<u32>,
+    #[serde(default)]
+    max_seq_len: Option<usize>,
 }
 
-impl CpuScoreHead {
+/// Prompt packing and residual blending contract for [`BidirListwiseJudge`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum JudgeFormat {
+    /// Legacy `PyTorch` `Judge v3`–`v6` (`|keys|1:cand1|2:cand2...`, unscaled additive delta).
+    LegacyV6,
+    /// Pure-`tensa` `BidirReranker` (`context <m> query <m> cand1 <m> cand2...`, scaled residual
+    /// over `rel12`-clamped Tier-1 base scores).
+    TensaV1 {
+        marker_token_id: u32,
+        max_seq_len: usize,
+        delta_scale: f32,
+    },
+}
+
+#[derive(Debug)]
+enum JudgeScoreHead {
+    Mlp {
+        w0: Vec<f32>,
+        b0: Vec<f32>,
+        d_in: usize,
+        d_mid: usize,
+        w2: Vec<f32>,
+        b2: f32,
+    },
+    Linear {
+        w: Vec<f32>,
+        b: f32,
+    },
+}
+
+impl JudgeScoreHead {
     fn load(st_path: &Path) -> Result<Self, NeuralError> {
         let mut map = load_optional_tensors_f32(
             st_path,
@@ -204,58 +236,96 @@ impl CpuScoreHead {
                 "score_head.0.bias",
                 "score_head.2.weight",
                 "score_head.2.bias",
+                "score_head.weight",
+                "score_head.bias",
             ],
         )
         .map_err(|e| NeuralError::Safetensors(format!("score_head load failed: {e}")))?;
-        let (s0, w0) = map
-            .remove("score_head.0.weight")
-            .ok_or_else(|| NeuralError::Safetensors("missing score_head.0.weight".into()))?;
-        let (_, b0) = map
-            .remove("score_head.0.bias")
-            .ok_or_else(|| NeuralError::Safetensors("missing score_head.0.bias".into()))?;
-        let (s2, w2) = map
-            .remove("score_head.2.weight")
-            .ok_or_else(|| NeuralError::Safetensors("missing score_head.2.weight".into()))?;
-        let (_, b2_vec) = map
-            .remove("score_head.2.bias")
-            .ok_or_else(|| NeuralError::Safetensors("missing score_head.2.bias".into()))?;
-        if s0.len() != 2 || s2.len() != 2 || s2[0] != 1 || s2[1] != s0[0] {
-            return Err(NeuralError::Safetensors(format!(
-                "invalid score_head shapes: w0={s0:?}, w2={s2:?}"
-            )));
+
+        if let Some((s0, w0)) = map.remove("score_head.0.weight") {
+            let (_, b0) = map
+                .remove("score_head.0.bias")
+                .ok_or_else(|| NeuralError::Safetensors("missing score_head.0.bias".into()))?;
+            let (s2, w2) = map
+                .remove("score_head.2.weight")
+                .ok_or_else(|| NeuralError::Safetensors("missing score_head.2.weight".into()))?;
+            let (_, b2_vec) = map
+                .remove("score_head.2.bias")
+                .ok_or_else(|| NeuralError::Safetensors("missing score_head.2.bias".into()))?;
+            if s0.len() != 2 || s2.len() != 2 || s2[0] != 1 || s2[1] != s0[0] {
+                return Err(NeuralError::Safetensors(format!(
+                    "invalid score_head shapes: w0={s0:?}, w2={s2:?}"
+                )));
+            }
+            return Ok(Self::Mlp {
+                w0,
+                b0,
+                d_mid: s0[0],
+                d_in: s0[1],
+                w2,
+                b2: b2_vec.first().copied().unwrap_or(0.0),
+            });
         }
-        Ok(Self {
-            w0,
-            b0,
-            d_mid: s0[0],
-            d_in: s0[1],
-            w2,
-            b2: b2_vec.first().copied().unwrap_or(0.0),
-        })
+
+        if let Some((sw, w)) = map.remove("score_head.weight") {
+            let valid_shape =
+                (sw.len() == 2 && sw[0] == 1 && sw[1] > 0) || (sw.len() == 1 && sw[0] > 0);
+            if !valid_shape {
+                return Err(NeuralError::Safetensors(format!(
+                    "invalid linear score_head.weight shape: {sw:?}"
+                )));
+            }
+            let b = map
+                .remove("score_head.bias")
+                .and_then(|(_, v)| v.first().copied())
+                .unwrap_or(0.0);
+            return Ok(Self::Linear { w, b });
+        }
+
+        Err(NeuralError::Safetensors(
+            "missing score_head.0.weight or score_head.weight".into(),
+        ))
     }
 
     fn score_marker(&self, h_row: &[f32]) -> f32 {
-        let mut out = self.b2;
-        for m in 0..self.d_mid {
-            let w0_row = &self.w0[m * self.d_in..(m + 1) * self.d_in];
-            let mut acc = self.b0[m];
-            for (&x, &w) in h_row.iter().zip(w0_row.iter()) {
-                acc = x.mul_add(w, acc);
+        match self {
+            Self::Mlp {
+                w0,
+                b0,
+                d_in,
+                d_mid,
+                w2,
+                b2,
+            } => {
+                let mut out = *b2;
+                for m in 0..*d_mid {
+                    let w0_row = &w0[m * *d_in..(m + 1) * *d_in];
+                    let mut acc = b0[m];
+                    for (&x, &w) in h_row.iter().zip(w0_row.iter()) {
+                        acc = x.mul_add(w, acc);
+                    }
+                    let act = acc / (1.0_f32 + (-acc).exp());
+                    out = act.mul_add(w2[m], out);
+                }
+                out
             }
-            let act = acc / (1.0_f32 + (-acc).exp());
-            out = act.mul_add(self.w2[m], out);
+            Self::Linear { w, b } => h_row
+                .iter()
+                .zip(w.iter())
+                .fold(*b, |acc, (&x, &wt)| x.mul_add(wt, acc)),
         }
-        out
     }
 }
 
-/// Bidirectional Cross-Encoder Listwise Judge (`v0.24` 8L / `v0.26` 4L Compact, or `v0.28` 6L
-/// Full-BPE) running natively on AOT Metal 3.1.
+/// Bidirectional Cross-Encoder Listwise Judge (`v0.24`–`v0.28` `PyTorch` MLP or pure-`tensa`
+/// linear-head `BidirReranker`) running natively on AOT Metal 3.1.
 #[derive(Debug)]
 struct BidirListwiseJudge {
     backbone: Box<Mutex<MetalBidirQwen3>>,
-    head: CpuScoreHead,
+    head: JudgeScoreHead,
     tokenizer: JudgeTokenizer,
+    format: JudgeFormat,
+    vocab_size: usize,
 }
 
 impl BidirListwiseJudge {
@@ -271,21 +341,72 @@ impl BidirListwiseJudge {
         }
     }
 
+    fn resolve_format(model_dir: &Path, head: &JudgeScoreHead) -> JudgeFormat {
+        let meta: JudgeMetadataConfig = fs::read(model_dir.join("config.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let is_tensa = matches!(meta.judge_format.as_deref(), Some("tensa_v1"))
+            || matches!(head, JudgeScoreHead::Linear { .. });
+        if is_tensa {
+            let delta_scale = meta
+                .judge_delta_scale
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.25);
+            JudgeFormat::TensaV1 {
+                marker_token_id: meta.candidate_marker_token_id.unwrap_or(151_643),
+                max_seq_len: meta.max_seq_len.unwrap_or(192).clamp(16, 256),
+                delta_scale,
+            }
+        } else {
+            JudgeFormat::LegacyV6
+        }
+    }
+
     fn load_native_metal(model_dir: &Path, st_path: &Path) -> Result<Self, NeuralError> {
         let tokenizer = Self::load_tokenizer(model_dir)?;
         let backbone = MetalBidirQwen3::load(model_dir, Some(st_path), 256).map_err(|e| {
             NeuralError::Safetensors(format!("native metal judge load failed: {e}"))
         })?;
-        let head = CpuScoreHead::load(st_path)?;
+        let vocab_size = backbone.config().vocab_size;
+        let head = JudgeScoreHead::load(st_path)?;
+        let format = Self::resolve_format(model_dir, &head);
         let judge = Self {
             backbone: Box::new(Mutex::new(backbone)),
             head,
             tokenizer,
+            format,
+            vocab_size,
         };
-        let warm_ids =
-            encode_bidir_judge_input(&judge.tokenizer, "今天", "tianqi", &["天气", "甜气"]);
-        let _ = judge.eval_deltas_ids(&warm_ids.0, &warm_ids.1);
+        let (warm_ids, warm_markers) = judge.encode_group("今天", "tianqi", &["天气", "甜气"]);
+        let _ = judge.eval_deltas_ids(&warm_ids, &warm_markers);
         Ok(judge)
+    }
+
+    fn encode_group(
+        &self,
+        left_context: &str,
+        raw_input: &str,
+        texts: &[&str],
+    ) -> (Vec<u32>, Vec<usize>) {
+        match self.format {
+            JudgeFormat::LegacyV6 => {
+                encode_bidir_judge_input(&self.tokenizer, left_context, raw_input, texts)
+            }
+            JudgeFormat::TensaV1 {
+                marker_token_id,
+                max_seq_len,
+                ..
+            } => encode_tensa_reranker_group(
+                &self.tokenizer,
+                self.vocab_size,
+                max_seq_len,
+                marker_token_id,
+                left_context,
+                raw_input,
+                texts,
+            ),
+        }
     }
 
     fn score_deltas(
@@ -295,9 +416,39 @@ impl BidirListwiseJudge {
         cands: &[NeuralBeamCandidate],
     ) -> Result<Vec<f32>, NeuralError> {
         let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
-        let (ids, markers) =
-            encode_bidir_judge_input(&self.tokenizer, left_context, raw_input, &texts);
+        let (ids, markers) = self.encode_group(left_context, raw_input, &texts);
         self.eval_deltas_ids(&ids, &markers)
+    }
+
+    fn combine_scores(
+        &self,
+        cands: &[NeuralBeamCandidate],
+        deltas: &[f32],
+    ) -> Vec<(usize, f32, f32)> {
+        match self.format {
+            JudgeFormat::LegacyV6 => cands
+                .iter()
+                .zip(deltas.iter())
+                .enumerate()
+                .map(|(idx, (cand, &delta))| (idx, cand.score + delta, cand.lm_log_prob))
+                .collect(),
+            JudgeFormat::TensaV1 { delta_scale, .. } => {
+                let top0 = cands.first().map_or(0.0, |c| c.score);
+                cands
+                    .iter()
+                    .zip(deltas.iter())
+                    .enumerate()
+                    .map(|(idx, (cand, &delta))| {
+                        let rel = (cand.score - top0).clamp(-12.0, 0.0);
+                        (
+                            idx,
+                            delta.mul_add(delta_scale, top0 + rel),
+                            cand.lm_log_prob,
+                        )
+                    })
+                    .collect()
+            }
+        }
     }
 
     fn eval_deltas_ids(&self, ids: &[u32], markers: &[usize]) -> Result<Vec<f32>, NeuralError> {
@@ -381,6 +532,73 @@ fn encode_bidir_judge_input(
     (ids, markers)
 }
 
+/// Encodes `(left_context, raw_input, cands)` identically to
+/// `tensa_lm_train::reranker::tokenize_reranker_group`:
+/// `[context_ids, marker_id, query_ids, marker_id, cand_0..., marker_id, cand_1..., ...]`.
+fn encode_tensa_reranker_group(
+    tokenizer: &JudgeTokenizer,
+    vocab_size: usize,
+    max_seq_len: usize,
+    marker_id: u32,
+    left_context: &str,
+    raw_input: &str,
+    cands: &[&str],
+) -> (Vec<u32>, Vec<usize>) {
+    let k = cands.len();
+    if k == 0 || max_seq_len == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let vocab_u32 = u32::try_from(vocab_size.max(1)).unwrap_or(u32::MAX);
+    let enc = |s: &str| -> Vec<u32> {
+        if s.is_empty() {
+            return Vec::new();
+        }
+        tokenizer
+            .encode(s)
+            .into_iter()
+            .map(|id| id % vocab_u32)
+            .collect()
+    };
+
+    let ctx = left_context.trim();
+    let query = raw_input.trim();
+    let mut prefix: Vec<u32> = Vec::with_capacity(64);
+    if !ctx.is_empty() {
+        prefix.extend(enc(ctx));
+        prefix.push(marker_id);
+    }
+    if !query.is_empty() {
+        prefix.extend(enc(query));
+    }
+
+    let cand_toks: Vec<Vec<u32>> = cands.iter().map(|c| enc(c)).collect();
+    let reserve_for_cands = (k * 2).min(max_seq_len);
+    let max_prefix = max_seq_len.saturating_sub(reserve_for_cands);
+    prefix.truncate(max_prefix);
+
+    let mut token_ids = prefix;
+    let remaining_total = max_seq_len.saturating_sub(token_ids.len());
+    let per_cand_budget = (remaining_total / k).max(1);
+    let mut slot_positions = Vec::with_capacity(k);
+
+    for (idx, c_ids) in cand_toks.iter().enumerate() {
+        let remaining_cands = k - idx;
+        let avail = max_seq_len.saturating_sub(token_ids.len());
+        if avail < remaining_cands {
+            slot_positions.push(token_ids.len().saturating_sub(1));
+            continue;
+        }
+        slot_positions.push(token_ids.len());
+        token_ids.push(marker_id);
+        let max_body = per_cand_budget
+            .saturating_sub(1)
+            .min(avail.saturating_sub(remaining_cands));
+        token_ids.extend_from_slice(&c_ids[..c_ids.len().min(max_body)]);
+    }
+
+    (token_ids, slot_positions)
+}
+
 fn load_compact_vocab(path: &Path) -> Result<CompactVocab, NeuralError> {
     let bytes = fs::read(path)?;
     if let Ok(list) = serde_json::from_slice::<Vec<String>>(&bytes) {
@@ -430,8 +648,11 @@ impl Tier2Reranker {
             model_dir.join("model.safetensors"),
         ];
         if let Some(st_path) = judge_candidates.into_iter().find(|p| p.is_file()) {
-            let is_judge = load_optional_tensors_f32(&st_path, &["score_head.0.weight"])
-                .is_ok_and(|m| m.contains_key("score_head.0.weight"));
+            let is_judge =
+                load_optional_tensors_f32(&st_path, &["score_head.0.weight", "score_head.weight"])
+                    .is_ok_and(|m| {
+                        m.contains_key("score_head.0.weight") || m.contains_key("score_head.weight")
+                    });
             if is_judge {
                 let judge = BidirListwiseJudge::load_native_metal(model_dir, &st_path)?;
                 return Ok(Self {
@@ -546,12 +767,7 @@ impl Tier2Reranker {
                 let Ok(deltas) = judge.score_deltas(left_context, raw_input, &cands[..k]) else {
                     return false;
                 };
-                cands[..k]
-                    .iter()
-                    .zip(deltas.iter())
-                    .enumerate()
-                    .map(|(idx, (cand, &delta))| (idx, cand.score + delta, cand.lm_log_prob))
-                    .collect()
+                judge.combine_scores(&cands[..k], &deltas)
             }
             Tier2Engine::CausalLm(causal) => {
                 let Some(t2_lps) = score_causal_tier2(
@@ -763,5 +979,70 @@ mod tests {
         let legacy_json = r#"{"margin_threshold":2.2,"alpha":0.45,"top_k":5,"closure_weight":0.25,"guard_de_di_de":true}"#;
         let parsed: Tier2Config = serde_json::from_str(legacy_json).expect("legacy Tier2Config");
         assert_eq!(parsed.min_candidate_chars, 4);
+    }
+
+    #[test]
+    fn negative_margin_does_not_escalate_postprocessed_top1() {
+        let mk = |text: &str, score: f32| NeuralBeamCandidate {
+            text: text.to_owned(),
+            score,
+            channel_cost: 0.0,
+            lm_log_prob: score,
+            is_exact: true,
+            consumed_bytes: text.len(),
+        };
+        let cfg = Tier2Config::default();
+        // When Tier-1 post-processing promotes `他` over `她` without rewriting raw scores,
+        // `cands[0].score < cands[1].score` yields a negative margin; Tier-2 must NOT escalate
+        // and revert that promotion.
+        let swapped = [
+            mk("酷爱运动的他每天坚持晨跑", -35.31),
+            mk("酷爱运动的她每天坚持晨跑", -34.69),
+        ];
+        assert!(!cfg.should_escalate_candidates(&swapped));
+
+        // Zero margin (exact tie) MUST still escalate.
+        let tied = [
+            mk("酷爱运动的他每天坚持晨跑", -35.0),
+            mk("酷爱运动的她每天坚持晨跑", -35.0),
+        ];
+        assert!(cfg.should_escalate_candidates(&tied));
+    }
+
+    #[test]
+    fn tensa_reranker_group_encoding_and_linear_head_match_contract() {
+        let tokens: Vec<String> = ["<bos>", "<unk>", "今", "天", "t", "q", "气", "甜"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let vocab = JudgeTokenizer::Compact(CompactVocab::from_tokens(&tokens));
+        let marker = 99_u32;
+        let (ids, slots) =
+            encode_tensa_reranker_group(&vocab, 128, 32, marker, "今天", "tq", &["天气", "甜气"]);
+        assert_eq!(slots.len(), 2);
+        // Layout: [今, 天, marker, t, q, marker(slot0), 天, 气, marker(slot1), 甜, 气]
+        assert_eq!(ids[2], marker);
+        assert_eq!(ids[slots[0]], marker);
+        assert_eq!(ids[slots[1]], marker);
+        assert!(slots[1] > slots[0]);
+
+        let head = JudgeScoreHead::Linear {
+            w: vec![2.0, -1.0, 0.5],
+            b: 0.25,
+        };
+        assert!((head.score_marker(&[1.0, 3.0, 4.0]) - 1.25).abs() < 1e-6);
+
+        // Truncation keeps at least one marker token per candidate even under tight `max_seq_len`.
+        let (tight_ids, tight_slots) = encode_tensa_reranker_group(
+            &vocab,
+            128,
+            6,
+            marker,
+            "今天今天今天",
+            "tqtqtq",
+            &["天气", "甜气", "今天"],
+        );
+        assert!(tight_ids.len() <= 6);
+        assert_eq!(tight_slots.len(), 3);
     }
 }
