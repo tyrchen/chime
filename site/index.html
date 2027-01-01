@@ -155,7 +155,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.46.1 · BI-12L r2 e8_l8 14B 蒸馏底座 + Metal 4.1 NAX + 词级多音字与动态实体校准）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.47.0 · BI-12L r2 e8_l8 底座 + Metal 4.1 NAX + 纯 tensa Judge v11 双向重排器）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -254,13 +254,21 @@
                 <td class="num">67.5 ms (-19.4%)</td>
                 <td class="num">80.27% (同口径)</td>
               </tr>
+              <tr>
+                <td><code>v0.46.0–v0.46.1</code> · <code>BI-12L r2 (e8_l8)</code> 14B Exact-SNLM 列表蒸馏 8-bit 键盘底座 + Metal 4.1 NAX + 词级多音字与动态实体校准（单模型 / +旧版 PyTorch <code>Judge v6 Q4</code>）</td>
+                <td class="num">229.6 MB (+402.7 MB 可选)</td>
+                <td class="num">95.71% (+0.16 pp)</td>
+                <td class="num">95.64% / 95.84% (+J6)</td>
+                <td class="num">42.7 ms (dev p50)</td>
+                <td class="num">80.45% / 80.27% (+J6)</td>
+              </tr>
               <tr class="highlight">
-                <td><code>v0.46.0–v0.46.1</code> · <strong><code>BI-12L r2 (e8_l8)</code> 14B Exact-SNLM 列表蒸馏 8-bit 键盘底座 + Metal 4.1 NAX + 词级多音字与动态实体校准（单模型 / +可选 <code>Judge v6 Q4</code>）</strong></td>
-                <td class="num"><strong>229.6 MB</strong> (+402.7 MB 可选)</td>
-                <td class="num"><strong>95.71%</strong> (+0.16 pp)</td>
-                <td class="num"><strong>95.64%</strong> / <strong>95.84% (+J6)</strong></td>
-                <td class="num"><strong>42.7 ms</strong> (dev p50)</td>
-                <td class="num"><strong>80.45%</strong> (+18 题)</td>
+                <td><code>v0.47.0</code> · <strong><code>BI-12L r2 (e8_l8)</code> + 首个 100% 纯 <code>tensa</code>（零 PyTorch）双向 <code>Judge v11 (1.7B 8L Q4)</code> Tier-2 + 负 <code>margin</code> 保护（<code>10.0%</code> 升级）</strong></td>
+                <td class="num"><strong>229.6 MB</strong> (+383 MiB 可选)</td>
+                <td class="num"><strong>96.10%</strong> (+5/-0 零回退)</td>
+                <td class="num"><strong>95.84%</strong> (MRR 0.9695)</td>
+                <td class="num"><strong>3.1 ms</strong> (Tier-2 p50)</td>
+                <td class="num"><strong>80.51%</strong> (+6 / 超 J6 +24 句)</td>
               </tr>
             </tbody>
           </table>
@@ -270,9 +278,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.46.1 全栈零 MLX 原生 Metal 3.1 / 4.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
+                <th>v0.47.0 全栈零 MLX 原生 Metal 3.1 / 4.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.46.1 全栈零 MLX 原生 Metal</th>
+                <th class="num">v0.47.0 全栈零 MLX 原生 Metal</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -437,7 +445,7 @@
                 <td class="num"><strong>短句 35 ms 极速 · 长句 &lt;=50% 占空比</strong></td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.43.0–v0.46.1</code> · <strong>Tensa 0.17 <code>tensa-qwen3-asr</code> 零 <code>unsafe</code> Metal 4.1 底座 + 浏览器零卡死纯 HUD 语音预览 + Typeless 混合双模免提语音 + 异形词规范化 + 第一性原理统一中文数字 ITN（含古文无量词守卫 E5、SI 词头/钟点保护、算式中文标点保真与 35ms 快通）与数字守恒校验</strong></td>
+                <td><code>v0.43.0–v0.47.0</code> · <strong>Tensa 0.17 <code>tensa-qwen3-asr</code> 零 <code>unsafe</code> Metal 4.1 底座 + 浏览器零卡死纯 HUD 语音预览 + Typeless 混合双模免提语音 + 异形词规范化 + 第一性原理统一中文数字 ITN（含古文无量词守卫 E5、SI 词头/钟点保护、算式中文标点保真与 35ms 快通）与数字守恒校验</strong></td>
                 <td class="num"><strong>0 额外权重</strong></td>
                 <td class="num"><strong>100 条门禁 100/100</strong></td>
                 <td class="num"><strong>反误伤 0.00% (0/27)</strong></td>
@@ -514,23 +522,23 @@
           <article class="pack-card">
             <div class="pack-top">
               <div>
-                <span class="routing-tag routing-dev">Optional Tier-2 · &lt;500 MB</span>
-                <h3>chime-tier2-bi16l-14b-e4l4</h3>
-                <p class="pack-subtitle" data-i18n="p3.sub">14B 蒸馏 BI-16L 4-bit QAT 超级本地重排器</p>
+                <span class="routing-tag routing-dev">Optional Tier-2 · Pure Tensa Q4</span>
+                <h3>chime-tier2-judge-v11-17b-8l-q4</h3>
+                <p class="pack-subtitle" data-i18n="p3.sub">首个纯 Rust tensa 14B 蒸馏 8L 双向交叉重排器（Judge v11 Q4）</p>
               </div>
-              <span class="pack-version" id="ver-tier2">481 MB</span>
+              <span class="pack-version" id="ver-tier2">v0.47.0 · 352 MB</span>
             </div>
             <p class="pack-body" data-i18n="p3.body">
-              由 <code>Qwen3-14B-Base</code> 在线蒸馏并经精确 Group-64 4-bit QAT（量化损仅 <code>0.0049 nats</code>）压缩至 481 MB，体积不到 4B 模型的 1/4 却在盲测上追平 <strong>94.36%</strong>（<code>dev_suite 96.26%</code>）。解压后在偏好设置「词库与 AI → 本地 Tier-2」指向解压目录即可启用，5 分钟空闲自动卸载释放内存。
+              首个 100% 纯 Rust <code>tensa</code>（零 PyTorch）训练上线的双向列表重排器：8 层跳层 <code>Qwen3-1.7B-Base</code> 经 19.4K 零泄露真实束 + <code>Qwen3-14B-Base</code> BF16 残差锚定 KL 蒸馏与延迟 Group-64 Q4-QAT（解压 383 MiB、<code>p50 = 3.1 ms</code>）。全 4 套基准零回退正收益：<code>dev_suite 96.10%</code>、盲测 <code>test_holdout 95.84%</code>、<code>v27_stress 93.07%</code>、10k 大盲测 <strong>80.51%</strong>（超旧版 <code>Judge v6</code> +24 句）。解压至 <code>~/Library/Application Support/Chime/models/tier2</code> 即可启用，5 分钟空闲自动卸载。
             </p>
             <ul class="pack-specs">
-              <li><strong>model.safetensors</strong>: 16L 4-bit QAT (481.3 MB · 44.7K 无损中文词表)</li>
-              <li><strong>默认黄金配比</strong>: <code>margin = 2.2</code> / <code>alpha = 0.45</code> (触发率 14.8%)</li>
-              <li><strong>延迟开销</strong>: 盲测 <code>p50 = 93.4 ms</code>（几乎零额外延迟）</li>
+              <li><strong>model.safetensors</strong>: 8L Strided Qwen3-1.7B Q4-g64 (383 MiB · 纯 <code>tensa</code> 训练)</li>
+              <li><strong>默认门控与融合</strong>: <code>min_chars = 4</code> / <code>margin = 2.2</code> / <code>scale = 0.25</code> (触发率 10.0%)</li>
+              <li><strong>延迟开销</strong>: M5 Pro 原生 Metal <code>p50 = 3.1 ms</code>（BF16 → Q4 零掉点）</li>
             </ul>
             <div class="pack-footer">
-              <a class="btn btn-primary btn-sm" id="dl-tier2" href="https://github.com/tyrchen/chime/releases/latest/download/chime-tier2-bi16l-14b-e4l4.zip" data-i18n="packs.dlTier2">
-                下载 chime-tier2-bi16l-14b-e4l4.zip
+              <a class="btn btn-primary btn-sm" id="dl-tier2" href="https://github.com/tyrchen/chime/releases/download/v0.47.0/chime-tier2-judge-v11-17b-8l-q4.zip" data-i18n="packs.dlTier2">
+                下载 chime-tier2-judge-v11-17b-8l-q4.zip
               </a>
             </div>
           </article>
@@ -633,8 +641,24 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.46.1</span>
+                <span class="release-tag">v0.47.0</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-31</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.47.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>首个纯 Rust tensa（零 PyTorch）双向 Tier-2 重排器 Judge v11 Q4 与负 margin 保护修复</h3>
+            <ul class="release-list">
+              <li><strong>原生 <code>tensa_v1</code> 双向 Tier-2 引擎与负 <code>margin</code> 修复（<code>PR #187</code>）</strong>：在 <code>crates/neural/src/tier2.rs</code> 支持纯 <code>tensa</code> 线性 <code>score_head</code>、分组编码与 <code>rel12</code> 缩放残差融合（完全兼容旧版 2 层 MLP <code>Judge v3–v6</code>）；修复 Tier-1 后处理（如「他/她」代词先验）导致 <code>cands[0].score &lt; cands[1].score</code> 时 Tier-2 误触发并翻回旧候选的隐患，补齐单测与 Apple Metal 端到端集成测试。</li>
+              <li><strong>首个 100% 纯 <code>tensa</code> 训练上线模型 <code>Judge v11 (1.7B 8L Q4)</code></strong>：基于 19.4K 零泄露 <code>v0.46.1</code> 真实束 + <code>Qwen3-14B-Base</code> BF16 残差锚定 KL 蒸馏（<code>bsw = 0.50</code>）+ 延迟 Q4-QAT（<code>352 MB</code> 压缩 / <code>383 MiB</code> 解压，M5 Pro 原生 Metal <code>p50 = 3.1 ms</code>，BF16→Q4 零掉点）。</li>
+              <li><strong>全 4 套官方基准同时正收益</strong>：<code>dev_suite</code> <strong>96.10% (+5/-0 零回退)</strong>、盲测 <code>test_holdout</code> <strong>95.84% (+2)</strong>、技术压测 <code>v27_stress_1000</code> <strong>93.07% (+4)</strong>，10,000 句大盲测 <code>test_holdout_10k</code> 跃升至 <strong>80.51% (+6)</strong>，一举扭转旧版 PyTorch <code>Judge v6</code> 的 <code>80.27% (-18)</code> 倒退（净超 <strong>+24 句</strong>）。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.46.1</span>
                 <span class="release-date">2026-12-29</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.46.1" target="_blank" rel="noopener">GitHub ↗</a>

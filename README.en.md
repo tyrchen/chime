@@ -12,7 +12,14 @@
 
 **Chime** is a 100% offline, zero-telemetry neural Chinese Pinyin IME and offline bilingual voice dictation engine for **macOS 14+ on Apple Silicon**, written in **Rust**, **Full-Stack Zero-MLX Native Metal 3.1 (zero C++ dependencies)**, and **Swift 6**.
 
-In **`v0.46.1`** (**Tensa 0.17.1 Native Metal 4 / 4.1 NAX Acceleration + Universal Word-Level Polyphone Grounding + Calibrated Dynamic Entity Priors, Long-Sentence Fuzzy Preservation & 5×5 Grid / Pill Typography Polish**):
+In **`v0.47.0`** (**First 100% Pure-Rust `tensa` (Zero-PyTorch) Bidirectional Tier-2 Reranker `Judge v11 (1.7B 8L Q4)` + Native `tensa_v1` Linear Judge Engine & Negative-Margin Guard Fix**):
+- **Native `tensa_v1` Linear Bidirectional Tier-2 Engine & Negative-Margin Guard (`PR #187`)**:
+  - Adds native Metal support in `crates/neural/src/tier2.rs` for pure-`tensa` bidirectional rerankers (`score_head.weight`/`bias` linear head, bit-exact `tensa_lm_train::reranker::tokenize_reranker_group` packing, and `rel12`-clamped scaled residual blending configurable via `config.json` `judge_delta_scale`, default `0.25`) while keeping 100% backward compatibility with legacy PyTorch 2-layer MLP `Judge v3`–`v6` packs.
+  - Fixes a Tier-1 → Tier-2 handoff regression in `Tier2Config::should_escalate_candidates`: when Tier-1 post-processing (e.g., pronoun priors) promotes `cands[0]` above `cands[1]` without rewriting raw scores (`cands[0].score < cands[1].score`), the negative margin is now guarded so Tier-2 never escalates and reverts that promotion; verified with new Rust unit tests and Apple Metal E2E tests.
+- **New Optional Bidirectional Tier-2 Pack `Judge v11 (1.7B 8L Q4)` (`chime-tier2-judge-v11-17b-8l-q4.zip`, `352 MB` zip / `383 MiB` unzipped)**:
+  - Chime's first production neural model trained **100% end-to-end in pure Rust `tensa` (zero PyTorch)**: 8-layer strided `Qwen3-1.7B-Base` trained on 19.4K zero-leakage `v0.46.1` Route-A real beam groups with `Qwen3-14B-Base` BF16 residual-anchored KL distillation (`bsw = 0.50` avoiding gradient starvation) and delayed Group-64 Q4-QAT (`0.0%` benchmark overlap, `0.00%` BF16→Q4 quantization drop).
+  - Strictly positive across all 4 official benchmarks on Apple M5 Pro Native Rust Metal 4.1 (`p50 = 3.1 ms`): **`dev_suite` `96.10% (+5/-0 zero regressions)`**, blind **`test_holdout` `95.84% (+2)`**, stress **`v27_stress_1000` `93.07% (+4)`**, and 10,000-sentence blind **`test_holdout_10k` `80.51% (+6)`** — reversing PyTorch `Judge v6`'s `80.27% (-18)` regression for a **`+24`-sentence (`+0.24 pp`)** lead on Blind-10K.
+- **Continued `v0.46.1`** (**Tensa 0.17.1 Native Metal 4 / 4.1 NAX Acceleration + Universal Word-Level Polyphone Grounding + Calibrated Dynamic Entity Priors, Long-Sentence Fuzzy Preservation & 5×5 Grid / Pill Typography Polish**):
 - **Tensa 0.17.1 Native Metal 4 / 4.1 NAX Hardware Acceleration (`PR #176`)**:
   - Upgrades the full zero-MLX stack to `tensa 0.17.1`, enabling native Metal 4 / 4.1 NAX acceleration on M4/M5 & macOS 26 while staying 100% compatible with M1–M5 on macOS 14.0+.
 - **Universal Word-Level Polyphone Grounding, Turn-Boundary Context & Calibrated Fuzzy Ranking (`PR #178`)**:
@@ -100,11 +107,11 @@ In **`v0.46.1`** (**Tensa 0.17.1 Native Metal 4 / 4.1 NAX Acceleration + Univers
 
 - **Website & Interactive Live Demo**: [https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
 - **Research Paper (PDF)**: [*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf) ([Typst sources in `paper/`](paper/))
-- **Latest macOS Installer, Edit-Tagger, Dual Voice Packs & Cartridges (`v0.46.1`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **Latest macOS Installer, Edit-Tagger, Dual Voice Packs & Cartridges (`v0.47.0`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## Download & Installation (`v0.46.1`)
+## Download & Installation (`v0.47.0`)
 
 Requires **macOS 14.0 (Sonoma) / macOS 15 (Sequoia) / macOS 26 (Tahoe) or newer** on **Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`)**.
 
@@ -125,9 +132,9 @@ brew uninstall --cask tyrchen/tap/chime
 
 | Artifact | Direct Download | Size | Notes |
 | :--- | :--- | ---: | :--- |
-| **macOS Full Installer (`.pkg`)** | [**`Chime-v0.46.1-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `203 MB` | Bundles **Tensa 0.17.1 Full-Stack Zero-MLX / Zero-`unsafe` Native Metal 3.1 / 4.1 NAX engine (0 C++ deps)** + **`v0.46.1` Universal Word-Level Polyphone Grounding + Calibrated Dynamic Entity Priors + Long-Sentence Fuzzy & 5×5 Grid Polish** + **`v0.46.0` `BI-12L r2 (e8_l8)` 14B Exact-SNLM 8-bit Keyboard Backbone (`229.6 MB`) + Tier-2 `min_candidate_chars = 4` Escalation Gate** + Browser Voice Freeze / IMK-AX Deadlock Cure + Exact Lexicon Candidate Preservation + 4,100+ Orthogonal Full-Stack E2E Verified + Nightly Flywheel + 3-stage orthogonal voice pipeline + `EAGLE-1L` + SmartPunct + `78 KB` streaming Causal Neural VAD v2 (`M1–M5` / `macOS 14.0+`); installs to `~/Library/Input Methods/Chime.app` for **passwordless `14.3 MB` slim future updates and automatic model/pack syncing** |
-| **Portable App Bundle (`.zip`)** | [**`Chime-v0.46.1-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `203 MB` | Unzip, drag `Chime.app` into `~/Library/Input Methods/`, and open once |
-| **Slim App Auto-Update Bundle** | [**`Chime-app-v0.46.1-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.46.1/Chime-app-v0.46.1-macos-arm64.zip) | `14.3 MB` | App binary & resources only, used by the built-in silent updater |
+| **macOS Full Installer (`.pkg`)** | [**`Chime-v0.47.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `203 MB` | Bundles **Tensa 0.17.1 Full-Stack Zero-MLX / Zero-`unsafe` Native Metal 3.1 / 4.1 NAX engine (0 C++ deps)** + **`v0.47.0` Pure-`tensa` Bidirectional Tier-2 Engine (`tensa_v1` linear head) & Negative-Margin Guard** + **`v0.46.1` Universal Word-Level Polyphone Grounding + Calibrated Dynamic Entity Priors + Long-Sentence Fuzzy & 5×5 Grid Polish** + **`v0.46.0` `BI-12L r2 (e8_l8)` 14B Exact-SNLM 8-bit Keyboard Backbone (`229.6 MB`) + Tier-2 `min_candidate_chars = 4` Escalation Gate** + Browser Voice Freeze / IMK-AX Deadlock Cure + Exact Lexicon Candidate Preservation + 4,100+ Orthogonal Full-Stack E2E Verified + Nightly Flywheel + 3-stage orthogonal voice pipeline + `EAGLE-1L` + SmartPunct + `78 KB` streaming Causal Neural VAD v2 (`M1–M5` / `macOS 14.0+`); installs to `~/Library/Input Methods/Chime.app` for **passwordless `14.3 MB` slim future updates and automatic model/pack syncing** |
+| **Portable App Bundle (`.zip`)** | [**`Chime-v0.47.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `203 MB` | Unzip, drag `Chime.app` into `~/Library/Input Methods/`, and open once |
+| **Slim App Auto-Update Bundle** | [**`Chime-app-v0.47.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.47.0/Chime-app-v0.47.0-macos-arm64.zip) | `14.3 MB` | App binary & resources only, used by the built-in silent updater |
 | **Standalone Base Keyboard Model (`v0.46.0` · `BI-12L r2 e8_l8`)** | [**`chime-base-model-v0.46.0.zip`**](https://github.com/tyrchen/chime/releases/download/v0.46.0/chime-base-model-v0.46.0.zip) | `189 MB` | 14B Exact-SNLM listwise distilled 8-bit layer backbone (`229.6 MB` unzipped) + `EAGLE-1L` / `SmartPunct` / `LoraRouter` heads; auto-synced silently by the built-in updater |
 | **Bidirectional Voice Edit-Tagger (`v0.28.4`)** | [**`chime-voice-edit-tagger-v0.28.4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.28.4/chime-voice-edit-tagger-v0.28.4.zip) | `74.4 MB` | 6-layer bidirectional `Qwen3-0.6B` 51K lossless-vocab 4-bit Native Metal 3.1 Pass 2 tagger (`~4.3 ms`, mathematically zero hallucination/truncation); 1-click install in **Settings → Voice Input** |
 | **Unified Polish & Rewrite LoRA (`v0.40.0` · `v16`)** | [**`chime-rewrite-lora-qwen3-1.7b-r16-v16.zip`**](https://github.com/tyrchen/chime/releases/download/v0.40.0/chime-rewrite-lora-qwen3-1.7b-r16-v16.zip) | `15.3 MB` | Rank-16 `v16` universal Chinese spoken-number ITN + open-domain homophone/swallowed-syllable polish LoRA mounted on the single resident `Qwen3-1.7B` rewrite worker (`93.3%` semantic numeric ITN, `0%` false edits on both negative suites, `KEEP p50 23 ms`) |
@@ -135,7 +142,7 @@ brew uninstall --cask tyrchen/tap/chime
 | **Mac Pro Voice Pack (`1.7B`, `v0.38.0` 8-bit Audio)** | [**`chime-voice-pro-1.7b-a8e4d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.38.0/chime-voice-pro-1.7b-a8e4d4-g64.zip) | `1.12 GB` | Mac flagship tier: `Qwen3-ASR-1.7B` 8-bit audio encoder (`a8e4d4-g64`) + auto-synced `acoustic_enc_a8e4d4_r24` LoRA for high-fidelity Mandarin tones & code-switching; 1-click toggle in **Settings → Voice Input** |
 | **Classical Poetry & Guwen Pack (`v0.41.0`)** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.41.0/classics-poetry.imepack.zip) | `15 MB` | `266,816` classical entries + `231,593` `Tab` chains + 12L SNLM-anchored Rank-8 LoRA (`4.14 MB`) |
 | **Developer Bilingual Pack (`v0.41.0`)** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.41.0/tech-developer.imepack.zip) | `3.9 MB` | `5,686` Systems/AI/Cloud bilingual entries + exact casing + voice hotword biasing + 12L SNLM-anchored Rank-8 LoRA (`4.14 MB`) |
-| **Optional Bidir Tier-2 (`v0.46.0` · `Judge v6 1.7B 8L Q4`)** | [**`chime-tier2-judge-v6-17b-8l-q4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.46.0/chime-tier2-judge-v6-17b-8l-q4.zip) | `348 MB` | 8-layer bidirectional `Qwen3-1.7B` Q4 cross-encoder (`402.7 MB` unzipped) paired with `min_candidate_chars = 4` gating (`10.1%` escalation) reaching **`95.84%`** blind `test_holdout`; unzip into `~/Library/Application Support/Chime/models/tier2` or pick in Settings (5-min idle auto-unload) |
+| **Optional Bidir Tier-2 (`v0.47.0` · Pure-`tensa` `Judge v11 1.7B 8L Q4`)** | [**`chime-tier2-judge-v11-17b-8l-q4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.47.0/chime-tier2-judge-v11-17b-8l-q4.zip) | `352 MB` | First 100% pure-Rust `tensa` trained 8-layer bidirectional `Qwen3-1.7B` Q4 cross-encoder (`383 MiB` unzipped, `p50 3.1 ms`) with `min_candidate_chars = 4` and negative-margin guard — net positive across all 4 suites: **`95.84%`** blind `test_holdout`, **`93.07%`** `v27_stress_1000`, and **`80.51%`** blind `test_holdout_10k` (**+24 sentences** over PyTorch `Judge v6`); unzip into `~/Library/Application Support/Chime/models/tier2` or pick in Settings (5-min idle auto-unload) |
 | **SHA-256 Checksums** | [**`SHA256SUMS.txt`**](https://github.com/tyrchen/chime/releases/latest/download/SHA256SUMS.txt) | `1 KB` | Release integrity checksums across installers, edit-tagger, LoRA, dual voice packs, cartridges, and Tier-2 |
 
 > **Apple Notarized + Passwordless Slim Upgrades + Dual-Tier Automatic Model Sync (`v0.26.0`)**:
@@ -218,11 +225,12 @@ Keystrokes + Sliding 96-Char Context + Host Bundle ID
 | **`v0.35.0` · `v0.30.0` BI-12L + Learned Fusion + Shared Prefix KV + Polyphone Priors (MLX)** | **`139.6 MB`** | **`95.0%+`** | **`95.47%`** (`MRR 0.9711`) | **`95.54%`** (`p50 88.0 ms`, `polyphone 100%`) | — | **`82.07%`** (`Hit@5 91.25%`) |
 | **`v0.36.0–v0.45.6` · Tensa 0.12 Full-Stack Zero-MLX / Zero-`unsafe` Native Metal 3.1 (`v0.30.0` BI-12L `e8_l4` + Browser Voice Freeze Cure & Exact Candidate Preservation + 4,098 Flight-Recorder Orthogonal E2E + `Rewrite-LoRA v16` · 0 C++ Deps)** | `139.6 MB` | `95.0%+` | `95.55%` (`Hit@3 98.81%`) | `95.54%` (`p50 67.5 ms`, `-89.7%` CPU) | — | `80.27%` *(apples-to-apples `v0.45.6+`)* |
 | **`v0.46.0–v0.46.1` · `BI-12L r2 (e8_l8)` 14B Exact-SNLM Listwise 8-Bit Backbone + Metal 4.1 NAX + Word-Level Polyphone & Dynamic Entity Calibration (Solo)** | **`229.6 MB`** | **`95.0%+`** | **`95.71%`** (**`+0.16 pp`**, `MRR 0.9718`) | **`95.64%`** (**`Hit@5 98.22%`**, `MRR 0.9685`) | — | **`80.45%`** (**`+18 cases`**, `MRR 0.8411`) |
-| **`v0.46.0–v0.46.1` · + Optional `Judge v6 (1.7B 8L Q4)` Tier-2 (`min_chars=4`, `10.1%` esc.)** | **`229.6 MB` (+402.7 MB)** | **`96.7%+`** | — | **`95.84%`** (**`+0.30 pp`**, `MRR 0.9695`) | — | **`80.27%`** (`p50 64.5 ms`) |
+| `v0.46.0–v0.46.1` · + Optional `Judge v6 (1.7B 8L Q4)` Tier-2 (PyTorch, `min_chars=4`, `10.1%` esc.) | `229.6 MB` (+402.7 MB) | `96.7%+` | — | `95.84%` (`+0.30 pp`, `MRR 0.9695`) | — | `80.27%` (`-18`) |
+| **`v0.47.0` · + Optional `Judge v11 (1.7B 8L Q4)` Tier-2 (100% Pure-`tensa` + Negative-Margin Guard, `10.0%` esc.)** | **`229.6 MB` (+383 MiB)** | **`96.7%+`** | **`96.10%`** (**`+5/-0`**) | **`95.84%`** (**`MRR 0.9695`**) | — | **`80.51%`** (**`+6 / +24 over v6`**, `p50 3.1 ms`) |
 
-### `v0.46.1` Full-Stack Zero-MLX Native Metal 3.1 / 4.1 vs `v0.35.0` MLX Measured Benchmarks (Apple M5 Pro)
+### `v0.47.0` Full-Stack Zero-MLX Native Metal 3.1 / 4.1 vs `v0.35.0` MLX Measured Benchmarks (Apple M5 Pro)
 
-| Benchmark / Metric | `v0.35.0` MLX Baseline | `v0.46.1` Full-Stack Zero-MLX Native Metal | Improvement |
+| Benchmark / Metric | `v0.35.0` MLX Baseline | `v0.47.0` Full-Stack Zero-MLX Native Metal | Improvement |
 | :--- | ---: | ---: | :--- |
 | **Blind `test_holdout` (1,010 cases, `beam=6`) Acc@1 / Hit@3** | `95.25% / 97.23%` | **`95.35% / 97.43%`** | **`+0.10% / +0.20%`** (`MRR 0.9627 → 0.9640`) |
 | **Blind `test_holdout` Latency `p50 / p95 / p99`** | `83.8 / 302.2 / 383.8 ms` | **`67.5 / 226.3 / 264.1 ms`** | **`-19.4% / -25.1% / -31.2%`** (`dev_suite p50 40.7 ms`) |
@@ -231,7 +239,7 @@ Keystrokes + Sliding 96-Char Context + Host Bundle ID
 | **`Chime.app` Main Binary / Slim Update Zip / `mlx.metallib`** | `28 MB` / `18.2 MB` / `1.4 MB` | **`11 MB` / `13.2 MB` / `0 B`** | **`-61%` binary, zero `libc++`, `~6.7×` faster release build** |
 | **Offline Voice (`Pro 1.7B` + Stream VAD + Pass 2 `SPEC_K=7`)** | VAD `25 ms` · P1 `229 ms` · P2 `173 ms` | **VAD `0.05 ms` · P1 `47–119 ms` · P2 `93–152 ms`** | **`300×+` VAD, `2–3×` voice E2E speedup (100% lossless)** |
 
-### Offline Bilingual Voice ASR & Chime Deliver Protocol v1 Progression (`v0.19.0 → v0.46.1` · Wave 5 → Tensa 0.17 Zero-`unsafe` Metal 4.1 Engine + Browser Freeze-Free HUD Preview + 3-Stage Orthogonal Voice Pipeline + Unified Numeric ITN + Dual-Mode Hands-Free & Variant Normalization + `Rewrite-LoRA v16`)
+### Offline Bilingual Voice ASR & Chime Deliver Protocol v1 Progression (`v0.19.0 → v0.47.0` · Wave 5 → Tensa 0.17 Zero-`unsafe` Metal 4.1 Engine + Browser Freeze-Free HUD Preview + 3-Stage Orthogonal Voice Pipeline + Unified Numeric ITN + Dual-Mode Hands-Free & Variant Normalization + `Rewrite-LoRA v16`)
 
 | Release & Model (`120K`-Vocab `Qwen3-ASR`) | Size | `FLEURS` CER ↓ | `ASCEND` Real CS ↓ | Biased Tech / Grad | `Deliver-75` (`Act` / `FR` / `Sil`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
