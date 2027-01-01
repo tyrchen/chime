@@ -120,7 +120,7 @@ const I18N_EN = {
   "arch.c4Title": "Dual-Tier Same-Model Voice: 75/75 Deliver & 2–3x Lower Code-Switch Error",
   "arch.c4Body": "Default Wave 15 Standard (0.6B, 460 MB) is distilled from Pro 1.7B with Joint Encoder-Decoder QAT, slashing real-speech ASCEND CER 2.1x to 8.10%; optional Mac Pro 1.7B (853 MB) reaches 4.71% FLEURS and 5.79% ASCEND — all running on Chime's zero-MLX native Metal 3.1 engine with 75/75 Deliver-75, lifetime Phonetic RAG, and pluggable Dual-Path LoRA.",
   "bench.eyebrow": "Strict Zero-Leakage Official Benchmarks (22,328 Pinyin + Full Voice Ablation Matrix)",
-  "bench.title": "End-to-End Accuracy & Memory Progression (v0.10.0 → v0.46.1 · BI-12L r2 e8_l8 14B Backbone, Metal 4.1 NAX & Word-Level Polyphone Calibration)",
+  "bench.title": "End-to-End Accuracy & Memory Progression (v0.10.0 → v0.47.0 · BI-12L r2 e8_l8 Backbone, Metal 4.1 NAX & Pure-Tensa Judge v11 Tier-2)",
   "bench.desc": "Keyboard suites span 22,328 prompts including two strictly blind holdouts (1,010 curated + 10,000 open-domain); voice suites span FLEURS, real-speech ASCEND code-switching, Bilingual-Tech-30, Deliver-75, and W12-Grad24.",
   "packs.eyebrow": "Prebuilt .imepack, Tier-2 & Dual-Tier Voice Hub",
   "packs.title": "Official 12L SNLM Cartridges, <500 MB Tier-2 & Dual-Tier Voice Packs",
@@ -129,15 +129,15 @@ const I18N_EN = {
   "p1.body": "Includes Tang/Song poetry, Shijing, Chuci, Four Books, classic prose masterpieces, 30K idioms, and 14K allegorical sayings, paired with 231,593 stateful Tab verse continuation chains and a 12L SNLM-anchored Rank-8 classical Chinese LoRA (4.14 MB).",
   "p2.sub": "Systems Programming, AI & Cloud-Native Bilingual Pack",
   "p2.body": "Tuned for daily engineering workflows across Rust, Swift 6, Apple Silicon, MLX, Kubernetes, and distributed systems — preserving exact casing (macOS, GitHub, PostgreSQL) with a 12L SNLM-anchored Rank-8 developer LoRA (4.14 MB) auto-activated in terminals and IDEs.",
-  "p3.sub": "14B-Distilled BI-16L 4-bit QAT Compact Reranker",
-  "p3.body": "Distilled online from Qwen3-14B-Base with Group-64 4-bit QAT (0.0049 nats quant gap) into just 481 MB — surpassing 2.27 GB 4B at 94.55% blind holdout (96.10% dev_suite). Unzip and select in Settings → Lexicon & AI → Tier-2; auto-unloads after 5 min idle.",
+  "p3.sub": "First Pure-Rust Tensa 14B-Distilled 8L Bidir Cross-Encoder (Judge v11 Q4)",
+  "p3.body": "Chime's first production neural model trained 100% end-to-end in pure Rust tensa (zero PyTorch): 8-layer strided Qwen3-1.7B-Base distilled from Qwen3-14B-Base BF16 with residual-anchored KL KD and delayed Group-64 Q4-QAT (383 MiB unzipped, 3.1 ms p50 on M5 Pro). Net positive across all 4 suites: 96.10% dev_suite, 95.84% blind test_holdout, 93.07% v27_stress_1000, and 80.51% blind test_holdout_10k (+24 sentences over PyTorch Judge v6). Unzip into ~/Library/Application Support/Chime/models/tier2; auto-unloads after 5 min idle.",
   "p4.sub": "Default Tier · Lossless 51.6K Vocab Shrink (486 MB) & 100% Punctuation",
   "p4.body": "Battle-tested Wave 10 Joint Encoder-Decoder QAT (a8e8d4-g64) with lossless 51.6K bilingual vocabulary compaction (486 MB, ~10% faster Metal logits): 100% punctuation stability, 0.85% biased bilingual tech CER, automatic PR #33 ITN, false-start rollback, and 0/10 silence echo.",
   "p5.sub": "Optional Mac Pro Tier · 8-Bit Audio Encoder a8e4d4 + Auto-Synced Acoustic LoRA (1.12 GB)",
   "p5.body": "Full 28-layer Qwen3-ASR-1.7B with 8-bit audio encoder quantization (a8e4d4-g64) and bit-exact auto-synced acoustic_enc_a8e4d4_r24 LoRA, paired with v0.38.0 zero-extra-RAM BI-12L Bayesian homophone rescue (92.5% open-domain recall, 0.00% false-edit rate) for superior Mandarin tone and code-switching accuracy.",
   "packs.dlClassics": "Download classics-poetry.imepack.zip",
   "packs.dlTech": "Download tech-developer.imepack.zip",
-  "packs.dlTier2": "Download chime-tier2-bi16l-14b-e4l4.zip",
+  "packs.dlTier2": "Download chime-tier2-judge-v11-17b-8l-q4.zip",
   "packs.dlVoice": "Download Standard Voice Pack (486 MB)",
   "packs.dlVoicePro": "Download Mac Pro 1.7B Pack (1.12 GB)",
   "diy.eyebrow": "Bring Your Own Private LoRA",
@@ -326,9 +326,9 @@ fetch("releases-manifest.json?ts=" + Date.now())
       const dt = document.getElementById("dl-tech");
       if (dt) dt.href = `${baseDl}/tech-developer.imepack.zip`;
       const vt2 = document.getElementById("ver-tier2");
-      if (vt2) vt2.textContent = `${pVer} · 481 MB`;
+      if (vt2) vt2.textContent = "v0.47.0 · 352 MB";
       const dt2 = document.getElementById("dl-tier2");
-      if (dt2) dt2.href = `${baseDl}/chime-tier2-bi16l-14b-e4l4.zip`;
+      if (dt2) dt2.href = "https://github.com/tyrchen/chime/releases/download/v0.47.0/chime-tier2-judge-v11-17b-8l-q4.zip";
     }
     if (manifest.classics_sha256) {
       document.getElementById("sha-classics").textContent = manifest.classics_sha256.slice(0, 16) + "…";
