@@ -12,7 +12,12 @@
 
 **Chime** 是一款专为 **macOS 14+（Apple Silicon）** 打造的 **100% 本地离线、零遥测**中文神经拼音与离线双语语音输入法，使用 **Rust**、**全栈零 MLX 原生 Metal 3.1 推理引擎（0 C++ 依赖）** 与 **Swift 6** 原生 `InputMethodKit` 编写。
 
-在 **`v0.47.0`**（**首个 100% 纯 Rust `tensa`（零 PyTorch）训练上线的双向 Tier-2 重排器 `Judge v11 (1.7B 8L Q4)` + 原生 `tensa_v1` 线性重排引擎与负 `margin` 保护修复**）中：
+在 **`v0.47.1`**（**Mac Pro `1.7B a8e4d4` 跨家族难例挖掘 + 零幻觉标点恢复 + 在线 KL 自蒸馏双点位声学 LoRA（`acoustic_enc_a8e4d4_r24`）全历史新 SOTA，已安装 Pro 用户自动后台静默升级**）中：
+- **全新通用 Mac Pro 声学 LoRA `acoustic_enc_a8e4d4_r24`（`v0.47.1`，`9.88 MB` 压缩 / `10.77 MB` 单文件，100% 开源多说话人语料、`clade:RES-332`）**：
+  - **跨架构难例挖掘（Cross-Family Mining）+ 零幻觉标点恢复**：使用 `FireRedASR2-AED` 与 `Qwen3-ASR-1.7B a8e4d4` 在 9,400 条公开多说话人真实语音（`CAiRE/ASCEND` + `AISHELL-1` + `FLEURS ZH/EN`）上联合筛出 `1,958` 条跨架构声学硬骨头与 `2,517` 条难例；通过 `Qwen2.5-3B` 字符守恒标点恢复（`norm_chars` 严格等式门禁，0% 词幻觉）根治旧版 `v0.33.0` 的标点崩塌（`H9`）。
+  - **双点位在线 Top-32 KL 自蒸馏 + 100% 无损秩拼接 Soup（`0.40×v0.33 + 0.60×v2`）**：在 `audio_tower.layers.{12..23}`（Rank-24）与 `model.layers.{20..27}`（Rank-8）联合训练并结合 14% 静音/底噪回放，随后沿 rank 维精确无损拼接为单文件（`max_fp16_abs_err = 0.000000`），零代码改动热加载，老 Pro 用户自动静默升级。
+  - **Apple M5 Pro 原生 Rust Metal 4.1 洁净室盲测创全历史新高**：`ASCEND-test 200` 综合错词率降至 **`10.51%`**（裸底座 `11.55%` / `0.6B` `14.14%`），中文 **`7.92%`**，英文 **`19.38%`**（相对旧版 `v0.33` `-5.0 pp`，超越 2.1B `Cohere Transcribe 2.0 Full` 的 `21.88%`），标点保留率由 `v0.33` 的 **`73.0%` 恢复至 `99.0% (+26 pp)`**，静音与底噪回声 **`0/16`**。
+- **延续 `v0.47.0`**（**首个 100% 纯 Rust `tensa`（零 PyTorch）训练上线的双向 Tier-2 重排器 `Judge v11 (1.7B 8L Q4)` + 原生 `tensa_v1` 线性重排引擎与负 `margin` 保护修复**）：
 - **原生 `tensa_v1` 双向 Tier-2 重排引擎与负 `margin` 保护修复（`PR #187`）**：
   - 在 `crates/neural/src/tier2.rs` 新增对纯 `tensa` 训练双向重排器的原生支持（`score_head.weight/bias` 线性头、与 `tensa_lm_train::reranker::tokenize_reranker_group` 逐 token 对齐的分组编码，以及 `config.json` 可配 `judge_delta_scale` 的 `rel12` 残差融合），100% 向后兼容既有 PyTorch 2 层 MLP `Judge v3`–`v6`。
   - 修复 Tier-1 → Tier-2 负 `margin` 倒退缺陷：当 Tier-1 后处理（如「他/她」代词先验）将 `cands[0]` 提拔至首位但未改写原始分值（`cands[0].score < cands[1].score`）时，`should_escalate_candidates` 不再误触发升级或把已提拔候选错误翻回；补齐 Rust 单测与 Apple Metal 端到端集成测试。
@@ -107,11 +112,11 @@
 
 - **在线交互体验与下载中心**：[https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
 - **学术论文预印本（PDF）**：[*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf)（Typst 源码位于 [`paper/`](paper/)）
-- **最新发布版本（`v0.47.0`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **最新发布版本（`v0.47.1`）**：[GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## 下载与安装（`v0.47.0`）
+## 下载与安装（`v0.47.1`）
 
 系统要求：**macOS 14.0（Sonoma）/ macOS 15（Sequoia）/ macOS 26（Tahoe）及以上**，搭载 **Apple Silicon（`M1` / `M2` / `M3` / `M4` / `M5`）** 的 Mac。
 
@@ -132,14 +137,15 @@ brew uninstall --cask tyrchen/tap/chime
 
 | 发布产物 | 下载直链 | 体积 | 说明 |
 | :--- | :--- | ---: | :--- |
-| **macOS 全功能安装包（`.pkg`）** | [**`Chime-v0.47.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `203 MB` | 内置 **Tensa 0.17.1 全栈零 MLX / 零 `unsafe` 原生 Metal 3.1 / Metal 4.1 NAX 引擎（零 C++ 主二进制）** + **`v0.47.0` 纯 `tensa` 双向 Tier-2 引擎（`tensa_v1` 线性头）与负 `margin` 保护修复** + **`v0.46.1` 通用词级多音字约束 + Route-A 动态实体词频校准 + 模糊音长短句与 5×5 面板精修** + **`v0.46.0` `BI-12L r2 (e8_l8)` 14B 列表蒸馏 8-bit 键盘底座（`229.6 MB`）+ Tier-2 `min_candidate_chars = 4` 长度门控** + 浏览器语音输入防卡死 + 精确词典候选永不消失 + 4,100+ 项正交全栈 E2E 验收 + 端侧夜间自进化飞轮 + 三阶段正交语音管线 + `EAGLE-1L` + 智能标点头 + `78 KB` 流式因果神经 VAD v2（兼容 `M1–M5` / `macOS 14.0+`）；安装至 `~/Library/Input Methods/Chime.app`，此后升级走 **`14.3 MB` 瘦身差分包**，**无需密码/指纹、静默完成且自动同步更新已安装模型与卡带** |
-| **便携版应用包（`.zip`）** | [**`Chime-v0.47.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `203 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
-| **瘦身增量应用包（自动更新）** | [**`Chime-app-v0.47.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.47.0/Chime-app-v0.47.0-macos-arm64.zip) | `14.3 MB` | 仅包含 App 二进制与资源，供内置更新器静默差分升级使用 |
+| **macOS 全功能安装包（`.pkg`）** | [**`Chime-v0.47.1-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `203 MB` | 内置 **Tensa 0.17.1 全栈零 MLX / 零 `unsafe` 原生 Metal 3.1 / Metal 4.1 NAX 引擎（零 C++ 主二进制）** + **`v0.47.1` Pro `1.7B a8e4d4` 跨家族难例蒸馏无损 Soup 声学 LoRA（`ASCEND 10.51%` / `EN 19.38%` / 标点 `99%`）自动同步** + **`v0.47.0` 纯 `tensa` 双向 Tier-2 引擎（`tensa_v1` 线性头）与负 `margin` 保护修复** + **`v0.46.1` 通用词级多音字约束 + Route-A 动态实体词频校准 + 模糊音长短句与 5×5 面板精修** + **`v0.46.0` `BI-12L r2 (e8_l8)` 14B 列表蒸馏 8-bit 键盘底座（`229.6 MB`）+ Tier-2 `min_candidate_chars = 4` 长度门控** + 浏览器语音输入防卡死 + 精确词典候选永不消失 + 4,100+ 项正交全栈 E2E 验收 + 端侧夜间自进化飞轮 + 三阶段正交语音管线 + `EAGLE-1L` + 智能标点头 + `78 KB` 流式因果神经 VAD v2（兼容 `M1–M5` / `macOS 14.0+`）；安装至 `~/Library/Input Methods/Chime.app`，此后升级走 **`14.3 MB` 瘦身差分包**，**无需密码/指纹、静默完成且自动同步更新已安装模型与卡带** |
+| **便携版应用包（`.zip`）** | [**`Chime-v0.47.1-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `203 MB` | 解压后将 `Chime.app` 拖入 `~/Library/Input Methods/` 双击即可自动注册 |
+| **瘦身增量应用包（自动更新）** | [**`Chime-app-v0.47.1-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.47.1/Chime-app-v0.47.1-macos-arm64.zip) | `14.3 MB` | 仅包含 App 二进制与资源，供内置更新器静默差分升级使用 |
 | **独立键盘基础模型包（`v0.46.0` · `BI-12L r2 e8_l8`）** | [**`chime-base-model-v0.46.0.zip`**](https://github.com/tyrchen/chime/releases/download/v0.46.0/chime-base-model-v0.46.0.zip) | `189 MB` | 14B Exact-SNLM 列表蒸馏 + 8-bit Transformer 层（解压 `229.6 MB`）+ `EAGLE-1L` / `SmartPunct` / `LoraRouter` 侧挂头；老用户自动更新时由内置更新器静默校验同步 |
 | **双向语音润色引擎（`v0.28.4`）** | [**`chime-voice-edit-tagger-v0.28.4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.28.4/chime-voice-edit-tagger-v0.28.4.zip) | `74.4 MB` | 6 层双向 `Qwen3-0.6B` 51K 无损词表 4-bit 原生 Metal 3.1 编辑标注引擎，Pass 2 耗时 **`~4.3 ms`**、数学零幻觉/零截断；可在 **偏好设置 → 语音输入** 一键按需安装 |
 | **统一润色 & 改写 LoRA（`v0.40.0` · `v16`）** | [**`chime-rewrite-lora-qwen3-1.7b-r16-v16.zip`**](https://github.com/tyrchen/chime/releases/download/v0.40.0/chime-rewrite-lora-qwen3-1.7b-r16-v16.zip) | `15.3 MB` | Rank-16 `v16` 通用中文数字 ITN + 开放域同音/吞音纠错统一语音润色 LoRA，挂载于单一常驻 `Qwen3-1.7B` 改写进程（数字 ITN 语义 `93.3%`、双负样本 `0%` 误改、`KEEP p50 23 ms`） |
 | **标准版离线语音包（0.6B · 默认推荐）** | [**`chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.23.0/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip) | `456 MB` | 默认推荐：`Wave 15` 联合编解码 QAT（`a4e8d4-g64`），结合 `v0.38.0` 零额外内存 `BI-12L` 同音贝叶斯救援，双语技术词偏置 + 自动 ITN 与句首重说回退、零静音回声；推荐在 **偏好设置 → 语音输入** 一键安装 |
-| **Mac Pro 1.7B 语音包（`v0.38.0` · 8-bit 音频编码器）** | [**`chime-voice-pro-1.7b-a8e4d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.38.0/chime-voice-pro-1.7b-a8e4d4-g64.zip) | `1.12 GB` | Mac 大模型旗舰档：`Qwen3-ASR-1.7B` 8-bit 音频编码器（`a8e4d4-g64`）+ 自动同步 `acoustic_enc_a8e4d4_r24` 声学 LoRA，高保真声调与中英混说精度；在 **偏好设置 → 语音输入** 一键切换 |
+| **Mac Pro 1.7B 语音包（`v0.38.0` · 8-bit 音频编码器）** | [**`chime-voice-pro-1.7b-a8e4d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.38.0/chime-voice-pro-1.7b-a8e4d4-g64.zip) | `1.12 GB` | Mac 大模型旗舰档：`Qwen3-ASR-1.7B` 8-bit 音频编码器（`a8e4d4-g64`）+ 自动同步 `v0.47.1` `acoustic_enc_a8e4d4_r24` 跨家族无损 Soup LoRA，高保真声调与中英混说精度；在 **偏好设置 → 语音输入** 一键切换 |
+| **Mac Pro `1.7B a8e4d4` 跨家族声学 LoRA（`v0.47.1`）** | [**`chime-voice-pro-acoustic-a8e4d4-r24.zip`**](https://github.com/tyrchen/chime/releases/download/v0.47.1/chime-voice-pro-acoustic-a8e4d4-r24.zip) | `9.88 MB` | 100% 通用多说话人公开语料训练的 `FireRed` 跨家族难例挖掘 + 零幻觉标点恢复 + 在线 KL 自蒸馏双点位 LoRA，与 `v0.33` 无损拼接为单文件（`ASCEND 10.51%` / `ZH 7.92%` / `EN 19.38%` / 标点 `99.0%` / `SIL 0/16`）；已安装 Pro `1.7B` 用户自动后台校验同步 |
 | **古诗词曲赋与古文卡带（`v0.41.0`）** | [**`classics-poetry.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.41.0/classics-poetry.imepack.zip) | `15 MB` | `266,816` 古典词条 + `231,593` 条全篇 `Tab` 续写链 + 12L SNLM 锚定 Rank-8 古文 LoRA（`4.14 MB`） |
 | **开发者中英双语卡带（`v0.41.0`）** | [**`tech-developer.imepack.zip`**](https://github.com/tyrchen/chime/releases/download/v0.41.0/tech-developer.imepack.zip) | `3.9 MB` | `5,686` 条系统/AI/云原生中英术语 + 精确驼峰大小写 + 语音热词联防 + 12L SNLM 锚定 Rank-8 技术 LoRA（`4.14 MB`） |
 | **可选双向 Tier-2（`v0.47.0` · 纯 `tensa` `Judge v11 1.7B 8L Q4`）** | [**`chime-tier2-judge-v11-17b-8l-q4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.47.0/chime-tier2-judge-v11-17b-8l-q4.zip) | `352 MB` | 首个 100% 纯 Rust `tensa` 训练的 8 层双向 `Qwen3-1.7B` Q4 交叉重排器（解压 `383 MiB`、`p50 3.1 ms`），配 `min_candidate_chars = 4` 与负 `margin` 保护，全 4 套基准零回退正收益：盲测 `test_holdout` **`95.84%`**、压测 `v27_stress_1000` **`93.07%`**、10k 大盲测 **`80.51%`**（净胜旧版 `Judge v6` **+24 句**）；解压后放到 `~/Library/Application Support/Chime/models/tier2` 或在偏好设置选择目录即可（5 分钟空闲自动卸载） |
@@ -238,7 +244,7 @@ brew uninstall --cask tyrchen/tap/chime
 | **`Chime.app` 主二进制 / 瘦身更新包 / `mlx.metallib`** | `28 MB` / `18.2 MB` / `1.4 MB` | **`11 MB` / `13.2 MB` / `0 B`** | **主二进制 `-61%`、零 `libc++` 依赖、全量构建提速 `~6.7×`** |
 | **离线语音（`Pro 1.7B` + 流式 VAD + Pass 2 `SPEC_K=7`）** | VAD `25 ms` · P1 `229 ms` · P2 `173 ms` | **VAD `0.05 ms` · P1 `47–119 ms` · P2 `93–152 ms`** | **VAD `300×+`、语音全链路提速 `2–3×`（100% 数学无损）** |
 
-### 离线双语语音 ASR & Chime Deliver Protocol v1 演进（`v0.19.0 → v0.47.0` · Wave 5 → Tensa 0.17 零 `unsafe` Metal 4.1 底座 + 浏览器零卡死 HUD 语音预览 + 三阶段正交语音管线 + 统一中文数字 ITN 引擎 + 双模免提触发 & 异形词规范 + `Rewrite-LoRA v16`）
+### 离线双语语音 ASR & Chime Deliver Protocol v1 演进（`v0.19.0 → v0.47.1` · Wave 5 → Tensa 0.17 零 `unsafe` Metal 4.1 底座 + Pro `1.7B a8e4d4` 跨家族蒸馏无损 Soup 声学 LoRA 新 SOTA + 三阶段正交语音管线 + 统一中文数字 ITN）
 
 | 版本与模型配置（120K 词表 `Qwen3-ASR`） | 模型体积 | `FLEURS` CER ↓ | `ASCEND` 实声混说 ↓ | 技术词有偏置 CER / 召回 | `Deliver-75` (`Act` / `FR` / `Sil`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -257,6 +263,7 @@ brew uninstall --cask tyrchen/tap/chime
 | **`v0.41.1` · 语音管线纯减法三阶段正交重构（`-2,090` 行）+ `chime replay-gate` 四维门禁** | **`-2,090` 行代码** | **100 条门禁 `100/100`** | **反误伤 `0.00%` (`0/27`)** | **DB 挖掘 `100%` (`36/36`)** | **实声温态 `P50 108 ms` · 长句 `P95 192 ms`** |
 | `v0.42.0` · 静音 0% GPU 休眠 + 长语音占空比节流 + 蓝牙 HFP/SCO 自恢复 + IMK 兼容加固 | 0 额外权重 | 100 条门禁 `100/100` | 反误伤 `0.00%` (`0/27`) | 尾静音预览 `0%` GPU | 短句 `<8s` 保持 `35 ms` 节拍 · 长句 `<=50%` 占空比 |
 | **`v0.43.0–v0.45.6` · Tensa 0.12 `tensa-qwen3-asr` + 浏览器零卡死 HUD 预览 + Typeless 混合双模 + 异形词规范化 + 统一确定性中文数字 ITN（含古文无量词守卫 E5、SI 词头/钟点保护、算式中文标点保真与短句快通）与数字守恒律** | **0 额外权重** | **100 条门禁 `100/100`** | **反误伤 `0.00%` (`0/27`)** | **1 词法器 + 3 原语 `<0.1 ms`** | **算术/比例/SI/多位数零漏转、古文熟语 35ms 快通** |
+| **`v0.47.1` · Pro `1.7B a8e4d4` 跨家族难例挖掘（`FireRedASR2-AED`）+ 零幻觉标点恢复 + 在线 KL 双点位 LoRA 无损 Soup（`acoustic_enc_a8e4d4_r24`，`clade:RES-332`）** | **`+9.88 MB LoRA (.zip)`** | **FLEURS Val `3.53%` (`-1.69 pp`)** | **ASCEND-test `10.51%`（ZH `7.92%` · EN `19.38%`）** | **标点 `99.0%`（`+26 pp` vs `v0.33`）** | **静音回声 `0/16` · Metal 4.1 `200/200` 零误差一致** |
 
 - **`v0.22.0` 实测亮点（Apple Silicon Metal 纯 Rust）**：
   - **双档离线语音自由切换（460 MB 标准版 vs 853 MB Mac Pro 旗舰版）**：在「偏好设置 → 语音输入」中支持一键切换两档模型；`Wave 15 0.6B` 经 `Pro 1.7B` 教师知识蒸馏后比 `v0.21` 体积缩小 `90 MB`（`550 → 460 MB`），同时真实人声中英混说（`ASCEND`）CER 从 `17.22%` 暴降 **2.1×** 至 **`8.10%`**、`Deliver-75` 达 **`75/75 (100%)`**、`Deliver CER` 降至 **`5.58%`**；Mac 旗舰 **`Pro 1.7B`** 进一步压至 `FLEURS 4.71%`、`ASCEND 5.79%`、`Deliver CER 5.04%`（`24/24` 毕业测试满分）。

@@ -155,7 +155,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.47.0 · BI-12L r2 e8_l8 底座 + Metal 4.1 NAX + 纯 tensa Judge v11 双向重排器）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.47.1 · BI-12L r2 + 纯 tensa Judge v11 + Pro 1.7B 跨家族无损 Soup 声学 LoRA）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -452,6 +452,14 @@
                 <td class="num"><strong>1 词法器 + 3 原语 &lt;0.1 ms</strong></td>
                 <td class="num"><strong>算术/比例/SI/多位数零漏转零丢数</strong></td>
               </tr>
+              <tr class="highlight">
+                <td><code>v0.47.1</code> · <strong>Pro 1.7B <code>a8e4d4</code> 跨家族难例挖掘（<code>FireRedASR2-AED</code>）+ 零幻觉标点恢复 + 在线 KL 双点位 LoRA 无损 Soup（<code>acoustic_enc_a8e4d4_r24</code>，100% 通用多说话人语料）</strong></td>
+                <td class="num"><strong>+9.88 MB LoRA</strong></td>
+                <td class="num"><strong>FLEURS 3.53% (-1.69 pp)</strong></td>
+                <td class="num"><strong>ASCEND 10.51% (ZH 7.92% · EN 19.38%)</strong></td>
+                <td class="num"><strong>标点 99.0% (+26 pp)</strong></td>
+                <td class="num"><strong>静音 0/16 · 200/200 无损一致</strong></td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -577,7 +585,7 @@
               <span class="pack-version" id="ver-voice-pro">1.12 GB</span>
             </div>
             <p class="pack-body" data-i18n="p5.body">
-              基于 <code>Qwen3-ASR-1.7B</code> 8-bit 音频编码器（<code>a8e4d4-g64</code>），自动同步位精确匹配的 <code>acoustic_enc_a8e4d4_r24</code> 声学 LoRA，并联动 <code>v0.38.0</code> 零额外内存 <code>BI-12L</code> 拼音贝叶斯同音救援（开放域修复 <strong>92.5%</strong>、负样本误改 <strong>0.00%</strong>）。在「偏好设置 → 语音输入」中可随时一键切换。
+              基于 <code>Qwen3-ASR-1.7B</code> 8-bit 音频编码器（<code>a8e4d4-g64</code>），自动后台静默同步 <code>v0.47.1</code> <code>acoustic_enc_a8e4d4_r24</code> 跨家族无损 Soup 声学 LoRA（<code>9.88 MB</code>，盲测 <code>ASCEND 10.51%</code>、<code>EN 19.38%</code>、标点 <code>99.0%</code>、静音 <code>0/16</code>），并联动零额外内存 <code>BI-12L</code> 拼音贝叶斯同音救援（开放域修复 <strong>92.5%</strong>、负样本误改 <strong>0.00%</strong>）。在「偏好设置 → 语音输入」中可随时一键切换。
             </p>
             <ul class="pack-specs">
               <li><strong>model.safetensors</strong>: 1.7B Audio 8-bit · Embed 4-bit · Decoder 4-bit (G64)</li>
@@ -641,8 +649,24 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.47.0</span>
+                <span class="release-tag">v0.47.1</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2027-01-01</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.47.1" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>Mac Pro 1.7B 跨家族难例挖掘 + 零幻觉标点恢复 + 无损 Soup 声学 LoRA 全历史新 SOTA（自动静默同步）</h3>
+            <ul class="release-list">
+              <li><strong>全新通用 <code>acoustic_enc_a8e4d4_r24</code> 声学 LoRA（<code>9.88 MB</code> 压缩，<code>clade:RES-332</code>）</strong>：100% 基于公开多说话人真实语料（<code>CAiRE/ASCEND</code> + <code>AISHELL-1</code> + <code>FLEURS ZH/EN</code>），联合 <code>FireRedASR2-AED</code> 与 <code>Qwen3-ASR-1.7B a8e4d4</code> 挖掘 <strong>1,958 条跨架构声学硬骨头</strong>与 2,517 条难例；通过 <code>Qwen2.5-3B</code> 字符守恒标点恢复（0% 词幻觉）根治旧版 <code>v0.33.0</code> 标点崩塌（H9）。</li>
+              <li><strong>双点位在线 Top-32 KL 自蒸馏 + 100% 无损秩拼接 Soup（<code>0.40×v0.33 + 0.60×v2</code>）</strong>：联合训练编码器 <code>L12..23</code>（Rank-24）与解码器 <code>L20..27</code>（Rank-8）并配 14% 静音/底噪干扰回放，最终沿 rank 维数学无损拼接为单文件（<code>max_fp16_abs_err = 0.000000</code>），已安装 Pro <code>1.7B a8e4d4</code> 用户自动后台校验并热升级。</li>
+              <li><strong>Apple M5 Pro 原生 Metal 4.1 洁净室盲测新 SOTA</strong>：<code>ASCEND-test 200</code> 综合错词率降至 <strong>10.51%</strong>（中文 <strong>7.92%</strong>、英文 <strong>19.38%</strong>，反超 2.1B <code>Cohere Transcribe 2.0 Full</code> 的 <code>21.88%</code>），标点率由 <code>v0.33</code> 的 <strong>73.0% 跃升至 99.0% (+26 pp)</strong>，静音回声 <strong>0/16</strong>。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.47.0</span>
                 <span class="release-date">2026-12-31</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.47.0" target="_blank" rel="noopener">GitHub ↗</a>
